@@ -260,6 +260,11 @@
 .entry-day.on.has::after { background: #fff; }
 
 .entry-list { padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+/* Saved sets still on the way: dimmed and closed to input until they arrive. */
+.entry-list.is-loading { opacity: .55; pointer-events: none; transition: opacity .15s; }
+.entry-loading { animation: entry-pulse 1.2s ease-in-out infinite; }
+@keyframes entry-pulse { 50% { opacity: .5; } }
+@media (prefers-reduced-motion: reduce) { .entry-loading { animation: none; } }
 /* A coach's note in the workout reads as a note, always visible, with no letter or tick. */
 .entry-note { border-left: 3px solid #c9b16a; background: #fbf7ea; color: #4b4331; border-radius: 6px; padding: 8px 12px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.45; }
 .ui-page .ex.ex-note .ex-note-text { color: var(--ui-muted); -webkit-line-clamp: unset; display: block; }

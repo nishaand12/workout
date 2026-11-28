@@ -758,3 +758,5 @@ class ScheduleItem(BaseModel):
     items_total: int = 0
     items_done: int = 0
     started: bool = False
+    # The day's full workout, when asked for with ?workouts=true.
+    workout: Optional[WorkoutDetailResponse] = None

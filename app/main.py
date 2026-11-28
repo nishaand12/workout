@@ -49,6 +49,9 @@ from app import teambuildr
 
 logger = logging.getLogger(__name__)
 
+# A date in a query string, YYYY-MM-DD. Schedules are stored and compared in this form.
+DATE_PATTERN = r"^\d{4}-\d{2}-\d{2}$"
+
 def ensure_schema_migrations():
     """Add columns create_all will not add onto tables that already exist.
 
@@ -216,12 +219,33 @@ def ensure_schema_migrations():
                 "ALTER TABLE personal_records ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE"
             )
 
+    # Postgres does not index a foreign key on its own, and create_all adds no index to a table
+    # that already exists. Without these, every set save and schedule read scans the whole
+    # table. Names match what index=True gives a new database, so both end up the same.
+    for table, column in INDEXED_COLUMNS:
+        if table in tables:
+            statements.append(f"CREATE INDEX IF NOT EXISTS ix_{table}_{column} ON {table} ({column})")
+
     for statement in statements:
         try:
             with engine.begin() as conn:
                 conn.execute(text(statement))
         except Exception as exc:
             logger.warning(f"Schema migration notice: {exc}")
+
+INDEXED_COLUMNS = (
+    ("set_logs", "session_id"),
+    ("set_logs", "workout_exercise_id"),
+    ("workout_sessions", "workout_id"),
+    ("workout_sessions", "user_id"),
+    ("workout_exercises", "workout_id"),
+    ("workout_exercises", "exercise_id"),
+    ("workout_assignments", "workout_id"),
+    ("workout_assignments", "user_id"),
+    ("workout_assignments", "group_id"),
+    ("personal_records", "exercise_id"),
+    ("groups", "coach_id"),
+)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -1367,10 +1391,14 @@ def get_calendar_schedule(
     user_id: Optional[int] = Query(None),
     group_id: Optional[int] = Query(None),
     calendar_id: Optional[int] = Query(None),
+    start: Optional[str] = Query(None, pattern=DATE_PATTERN, description="First day, YYYY-MM-DD"),
+    end: Optional[str] = Query(None, pattern=DATE_PATTERN, description="Last day, YYYY-MM-DD"),
     db: Session = Depends(get_db),
     viewer: Optional[crud.User] = Depends(get_current_user),
 ):
-    return crud.get_calendar_schedule(db, viewer, user_id=user_id, group_id=group_id, calendar_id=calendar_id)
+    return crud.get_calendar_schedule(
+        db, viewer, user_id=user_id, group_id=group_id, calendar_id=calendar_id, start=start, end=end,
+    )
 
 @app.get("/api/calendar/week-notes", response_model=List[WeekNoteEntry])
 def list_week_notes(
@@ -1488,13 +1516,19 @@ def redeem_join_code(body: JoinCodeRedeem, db: Session = Depends(get_db), curren
     return crud.redeem_join_code(db, current_user, body.code)
 
 @app.get("/api/my/schedule", response_model=List[ScheduleItem])
-def my_schedule(db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
-    return crud.schedule_for_athlete(db, current_user)
+def my_schedule(
+    start: Optional[str] = Query(None, pattern=DATE_PATTERN, description="First day, YYYY-MM-DD"),
+    end: Optional[str] = Query(None, pattern=DATE_PATTERN, description="Last day, YYYY-MM-DD"),
+    workouts: bool = Query(False, description="Include each day's full workout"),
+    db: Session = Depends(get_db),
+    current_user: crud.User = Depends(require_auth),
+):
+    return crud.schedule_for_athlete(db, current_user, start=start, end=end, with_workouts=workouts)
 
 @app.post("/api/my/note", response_model=ScheduleItem)
 def my_note(body: AthleteNoteRequest, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
     session = crud.write_athlete_note(db, current_user, body.workout_id, body.note)
-    rows = crud.schedule_for_athlete(db, current_user)
+    rows = crud.schedule_for_athlete(db, current_user, workout_id=session.workout_id)
     match = next((row for row in rows if row["workout_id"] == session.workout_id), None)
     if not match:
         raise HTTPException(status_code=404, detail="Workout not found on your schedule.")

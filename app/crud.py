@@ -11,7 +11,7 @@ from typing import List, Optional, Tuple
 from zoneinfo import ZoneInfo
 import httpx
 from fastapi import HTTPException
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy import and_, or_, desc, asc, func
 
 from app.models import Exercise, ExerciseChain, ExerciseChainMember, Workout, WorkoutExercise, WorkoutSession, SetLog, PersonalRecord, User, Group, WorkoutAssignment, Gym, JoinCode, GymItem, GymHiddenExercise, CoachHiddenExercise, CoachHiddenChain, WeekNote, Calendar, Phase, Question, QuestionnaireItem
@@ -1307,7 +1307,7 @@ def get_workouts(db: Session, skip: int = 0, limit: int = 500, program: Optional
     return workouts
 
 def get_workout(db: Session, workout_id: int):
-    w = db.query(Workout).filter(Workout.id == workout_id).first()
+    w = db.query(Workout).options(workout_detail_loads()).filter(Workout.id == workout_id).first()
     if w:
         w.exercise_count = len(w.exercises)
     return w
@@ -1611,9 +1611,13 @@ def get_or_create_active_session(db: Session, workout_id: int, user_id: Optional
     )
     if user_id is not None:
         query = query.filter(WorkoutSession.user_id == user_id)
-    session = query.order_by(desc(WorkoutSession.start_time)).first()
+    # The response carries the set logs and the whole workout. Load them through the session:
+    # a workout held only in a local would be dropped from the identity map before the
+    # response is built, and then read again one exercise at a time.
+    loads = (selectinload(WorkoutSession.set_logs), selectinload(WorkoutSession.workout).options(workout_detail_loads()))
+    session = query.options(*loads).order_by(desc(WorkoutSession.start_time)).first()
 
-    workout = db.query(Workout).filter(Workout.id == workout_id).first()
+    workout = session.workout if session else db.query(Workout).options(workout_detail_loads()).filter(Workout.id == workout_id).first()
     if not workout:
         return None
 
@@ -1649,7 +1653,7 @@ def get_or_create_active_session(db: Session, workout_id: int, user_id: Optional
                 )
                 db.add(set_log)
         db.commit()
-        db.refresh(session)
+        session = db.query(WorkoutSession).options(*loads).filter(WorkoutSession.id == session.id).first()
 
     return session
 
@@ -2371,15 +2375,19 @@ def scrub_visible_brand(db: Session):
             changed = True
         return updated
 
-    for exercise in db.query(Exercise).all():
+    # This runs at every start, so it reads only rows that still hold the name, not whole tables.
+    def holding(model, *columns):
+        return db.query(model).filter(or_(*(column.ilike("%teambuildr%") for column in columns))).all()
+
+    for exercise in holding(Exercise, Exercise.default_notes):
         exercise.default_notes = rewrite(exercise.default_notes)
-    for workout in db.query(Workout).all():
+    for workout in holding(Workout, Workout.description, Workout.title, Workout.program_name):
         workout.description = rewrite(workout.description)
         workout.title = rewrite(workout.title)
         workout.program_name = rewrite(workout.program_name)
-    for record in db.query(PersonalRecord).all():
+    for record in holding(PersonalRecord, PersonalRecord.notes):
         record.notes = rewrite(record.notes)
-    for assignment in db.query(WorkoutAssignment).all():
+    for assignment in holding(WorkoutAssignment, WorkoutAssignment.notes):
         assignment.notes = rewrite(assignment.notes)
     if changed:
         db.commit()
@@ -2807,7 +2815,7 @@ def list_join_codes(db: Session, user: User) -> List[JoinCode]:
         query = query.filter(JoinCode.kind == "team", JoinCode.team_id.in_(team_ids or [-1]))
     else:
         return []
-    return query.order_by(JoinCode.id.asc()).all()
+    return query.options(joinedload(JoinCode.team)).order_by(JoinCode.id.asc()).all()
 
 
 def delete_join_code(db: Session, user: User, code_id: int) -> bool:
@@ -2861,7 +2869,7 @@ def clone_workout_for_gym(db: Session, workout: Workout, coach: User) -> Workout
 
 def gym_workout_summaries(db: Session, user: User) -> List[dict]:
     """Return saved workouts in this gym plus global library templates, with athlete assignment history."""
-    gym_workouts = db.query(Workout).filter(
+    gym_workouts = db.query(Workout).options(workout_detail_loads()).filter(
         or_(Workout.gym_id == user.gym_id, Workout.gym_id.is_(None))
     ).order_by(desc(Workout.id)).all()
     w_ids = [w.id for w in gym_workouts]
@@ -3154,23 +3162,45 @@ def bulk_add_gym_athletes(db: Session, actor: User, team_id: int, items: list,
     return {"added_count": len(created), "users": created}
 
 
+def workout_detail_loads():
+    """Load what a WorkoutDetailResponse reads (its exercises and their library rows) in two
+    queries for any number of workouts, instead of a few queries per workout."""
+    return selectinload(Workout.exercises).joinedload(WorkoutExercise.exercise)
+
+
+def _assignment_loads():
+    return selectinload(WorkoutAssignment.workout).options(workout_detail_loads())
+
+
+def _in_window(query, start: Optional[str], end: Optional[str]):
+    """Assignments scheduled from start to end, both YYYY-MM-DD and both included. Either may be left open."""
+    if start:
+        query = query.filter(WorkoutAssignment.scheduled_date >= start)
+    if end:
+        query = query.filter(WorkoutAssignment.scheduled_date <= end)
+    return query
+
+
 def get_calendar_schedule(
     db: Session,
     viewer: Optional[User],
     user_id: Optional[int] = None,
     group_id: Optional[int] = None,
     calendar_id: Optional[int] = None,
+    start: Optional[str] = None,
+    end: Optional[str] = None,
 ) -> List[dict]:
-    """Return full scheduled workouts (with exercises) for a calendar, a group, or an athlete."""
+    """Return full scheduled workouts (with exercises) for a calendar, a group, or an athlete,
+    optionally only the days from start to end."""
     if calendar_id:
         calendar = get_calendar(db, calendar_id)
         if not calendar:
             raise HTTPException(status_code=404, detail="Calendar not found")
         if viewer is not None and not calendar_visible(db, viewer, calendar):
             raise HTTPException(status_code=403, detail="You cannot open that calendar.")
-        rows = db.query(WorkoutAssignment).filter(
+        rows = _in_window(db.query(WorkoutAssignment).filter(
             WorkoutAssignment.calendar_id == calendar.id
-        ).order_by(WorkoutAssignment.scheduled_date.asc(), WorkoutAssignment.id.desc()).all()
+        ), start, end).options(_assignment_loads()).order_by(WorkoutAssignment.scheduled_date.asc(), WorkoutAssignment.id.desc()).all()
         by_date = {}
         for a in rows:
             if not a.workout or not a.scheduled_date or a.scheduled_date in by_date:
@@ -3192,9 +3222,9 @@ def get_calendar_schedule(
         if viewer is not None:
             if viewer.gym_id != team.gym_id:
                 raise HTTPException(status_code=403, detail="That group is in another gym.")
-        rows = db.query(WorkoutAssignment).filter(
+        rows = _in_window(db.query(WorkoutAssignment).filter(
             WorkoutAssignment.group_id == group_id
-        ).order_by(WorkoutAssignment.scheduled_date.asc(), WorkoutAssignment.id.desc()).all()
+        ), start, end).options(_assignment_loads()).order_by(WorkoutAssignment.scheduled_date.asc(), WorkoutAssignment.id.desc()).all()
         by_date = {}
         for a in rows:
             if not a.workout or not a.scheduled_date:
@@ -3219,9 +3249,9 @@ def get_calendar_schedule(
     if viewer is not None and not access.can_see_user(db, viewer, target_user):
         raise HTTPException(status_code=403, detail="You cannot view that athlete's schedule.")
 
-    direct_rows = db.query(WorkoutAssignment).filter(
+    direct_rows = _in_window(db.query(WorkoutAssignment).filter(
         _athlete_rows_clause(target_user)
-    ).order_by(WorkoutAssignment.scheduled_date.asc(), WorkoutAssignment.id.desc()).all()
+    ), start, end).options(_assignment_loads()).order_by(WorkoutAssignment.scheduled_date.asc(), WorkoutAssignment.id.desc()).all()
 
     moved_off = rescheduled_away_dates(db, target_user.id)
     group_ids = [g.id for g in target_user.groups]
@@ -3230,9 +3260,9 @@ def get_calendar_schedule(
 
     group_rows = []
     if group_ids:
-        group_rows = db.query(WorkoutAssignment).filter(
+        group_rows = _in_window(db.query(WorkoutAssignment).filter(
             WorkoutAssignment.group_id.in_(group_ids)
-        ).order_by(WorkoutAssignment.scheduled_date.asc(), WorkoutAssignment.id.desc()).all()
+        ), start, end).options(_assignment_loads()).order_by(WorkoutAssignment.scheduled_date.asc(), WorkoutAssignment.id.desc()).all()
 
     by_date = {}
     for a in direct_rows:
@@ -3350,7 +3380,13 @@ def ensure_personal_calendar(db: Session, user: Optional[User], commit: bool = T
     return calendar
 
 
-def calendar_visible(db: Session, viewer: User, calendar: Optional[Calendar], athlete_ids: Optional[set] = None) -> bool:
+def calendar_visible(
+    db: Session,
+    viewer: User,
+    calendar: Optional[Calendar],
+    athlete_ids: Optional[set] = None,
+    followers: Optional[List[User]] = None,
+) -> bool:
     """Admins see every calendar in the gym. A coach sees their own, and any that one of their athletes follows."""
     if not calendar or not viewer or not viewer.gym_id or calendar.gym_id != viewer.gym_id:
         return False
@@ -3360,7 +3396,9 @@ def calendar_visible(db: Session, viewer: User, calendar: Optional[Calendar], at
         return False
     if athlete_ids is None:
         athlete_ids = set(access.athlete_ids_for(db, viewer))
-    return any(u.id in athlete_ids for u in calendar_athletes(db, calendar.id))
+    if followers is None:
+        followers = calendar_athletes(db, calendar.id)
+    return any(u.id in athlete_ids for u in followers)
 
 
 def require_calendar(db: Session, viewer: User, calendar_id: int) -> Calendar:
@@ -3372,12 +3410,20 @@ def require_calendar(db: Session, viewer: User, calendar_id: int) -> Calendar:
     return calendar
 
 
-def calendar_payload(db: Session, calendar: Calendar) -> dict:
-    athletes = calendar_athletes(db, calendar.id)
-    days = db.query(WorkoutAssignment.scheduled_date).filter(
-        WorkoutAssignment.calendar_id == calendar.id,
-        WorkoutAssignment.scheduled_date != "",
-    ).distinct().count()
+def calendar_payload(
+    db: Session,
+    calendar: Calendar,
+    athletes: Optional[List[User]] = None,
+    days: Optional[int] = None,
+) -> dict:
+    """A calendar for the app. list_calendars passes athletes and days it already counted."""
+    if athletes is None:
+        athletes = calendar_athletes(db, calendar.id)
+    if days is None:
+        days = db.query(WorkoutAssignment.scheduled_date).filter(
+            WorkoutAssignment.calendar_id == calendar.id,
+            WorkoutAssignment.scheduled_date != "",
+        ).distinct().count()
     return {
         "id": calendar.id,
         "name": calendar.name,
@@ -3393,8 +3439,26 @@ def calendar_payload(db: Session, calendar: Calendar) -> dict:
 def list_calendars(db: Session, viewer: User) -> List[dict]:
     access.require_gym(viewer)
     athlete_ids = set(access.athlete_ids_for(db, viewer)) if access.is_coach(viewer) else set()
-    rows = db.query(Calendar).filter(Calendar.gym_id == viewer.gym_id).order_by(Calendar.name.asc(), Calendar.id.asc()).all()
-    return [calendar_payload(db, c) for c in rows if calendar_visible(db, viewer, c, athlete_ids)]
+    rows = db.query(Calendar).options(joinedload(Calendar.coach)).filter(
+        Calendar.gym_id == viewer.gym_id
+    ).order_by(Calendar.name.asc(), Calendar.id.asc()).all()
+    ids = [c.id for c in rows]
+    followers = {}
+    days = {}
+    if ids:
+        for person in db.query(User).filter(User.calendar_id.in_(ids)).order_by(User.name.asc()).all():
+            followers.setdefault(person.calendar_id, []).append(person)
+        days = dict(db.query(
+            WorkoutAssignment.calendar_id, func.count(func.distinct(WorkoutAssignment.scheduled_date))
+        ).filter(
+            WorkoutAssignment.calendar_id.in_(ids),
+            WorkoutAssignment.scheduled_date != "",
+        ).group_by(WorkoutAssignment.calendar_id).all())
+    return [
+        calendar_payload(db, c, followers.get(c.id, []), days.get(c.id, 0))
+        for c in rows
+        if calendar_visible(db, viewer, c, athlete_ids, followers.get(c.id, []))
+    ]
 
 
 def create_calendar(db: Session, viewer: User, name: str) -> Calendar:
@@ -4393,23 +4457,43 @@ def latest_athlete_note(db: Session, user_id: int) -> str:
     ).order_by(desc(WorkoutSession.id)).first()
     return row.athlete_note if row else ""
 
-def person_payload(db: Session, user: User) -> dict:
-    led = [t.name for t in access.leads_teams(db, user)]
-    calendar = get_calendar(db, user.calendar_id)
-    return {
+def person_payloads(db: Session, people: List[User]) -> List[dict]:
+    """People for the app, in a fixed handful of queries however many there are."""
+    if not people:
+        return []
+    ids = [p.id for p in people]
+    led = {}
+    for team in db.query(Group).filter(Group.coach_id.in_(ids)).order_by(Group.name.asc()).all():
+        led.setdefault(team.coach_id, []).append(team.name)
+    team_ids = {p.team_id for p in people if p.team_id}
+    team_names = dict(db.query(Group.id, Group.name).filter(Group.id.in_(team_ids)).all()) if team_ids else {}
+    calendar_ids = {p.calendar_id for p in people if p.calendar_id}
+    calendar_names = dict(db.query(Calendar.id, Calendar.name).filter(Calendar.id.in_(calendar_ids)).all()) if calendar_ids else {}
+    # Each person's most recent note: the newest session that has one.
+    newest = db.query(func.max(WorkoutSession.id)).filter(
+        WorkoutSession.user_id.in_(ids),
+        WorkoutSession.athlete_note.isnot(None),
+        WorkoutSession.athlete_note != "",
+    ).group_by(WorkoutSession.user_id)
+    notes = dict(db.query(WorkoutSession.user_id, WorkoutSession.athlete_note).filter(WorkoutSession.id.in_(newest)).all())
+    return [{
         "id": user.id,
         "name": user.name,
         "email": user.email,
         "roles": list(user.roles),
         "team_id": user.team_id,
-        "team_name": user.team_name,
+        "team_name": team_names.get(user.team_id),
         "load_unit": "lbs" if str(getattr(user, "load_unit", "") or "").lower() == "lbs" else "kg",
         "distance_unit": normalize_distance_unit(getattr(user, "distance_unit", None)),
-        "led_teams": led,
-        "latest_note": latest_athlete_note(db, user.id),
+        "led_teams": led.get(user.id, []),
+        "latest_note": notes.get(user.id, ""),
         "calendar_id": user.calendar_id,
-        "calendar_name": calendar.name if calendar else None,
-    }
+        "calendar_name": calendar_names.get(user.calendar_id),
+    } for user in people]
+
+
+def person_payload(db: Session, user: User) -> dict:
+    return person_payloads(db, [user])[0]
 
 
 def gym_context(db: Session, user: User) -> dict:
@@ -4437,17 +4521,21 @@ def gym_context(db: Session, user: User) -> dict:
     else:
         raise HTTPException(status_code=403, detail="Athlete accounts do not have coach tools.")
     codes = list_join_codes(db, user)
+    team_ids = [t.id for t in teams]
+    team_sizes = dict(db.query(User.team_id, func.count(User.id)).filter(
+        User.team_id.in_(team_ids)
+    ).group_by(User.team_id).all()) if team_ids else {}
     return {
         "gym_id": gym.id,
         "gym_name": gym.name,
-        "coaches": [person_payload(db, p) for p in coaches],
-        "athletes": [person_payload(db, p) for p in athletes if p.id != user.id or "athlete" in p.roles],
+        "coaches": person_payloads(db, coaches),
+        "athletes": person_payloads(db, [p for p in athletes if p.id != user.id or "athlete" in p.roles]),
         "teams": [{
             "id": t.id,
             "name": t.name,
             "coach_id": t.coach_id,
             "coach_name": t.coach.name if t.coach else "",
-            "athlete_count": db.query(User).filter(User.team_id == t.id).count(),
+            "athlete_count": team_sizes.get(t.id, 0),
         } for t in teams],
         "codes": [{
             "id": c.id,
@@ -4546,29 +4634,66 @@ def workout_progress(workout, session) -> dict:
     return {"items_total": total, "items_done": done, "started": bool(done_sets)}
 
 
-def schedule_for_athlete(db: Session, user: User) -> List[dict]:
+def schedule_for_athlete(
+    db: Session,
+    user: User,
+    start: Optional[str] = None,
+    end: Optional[str] = None,
+    workout_id: Optional[int] = None,
+    with_workouts: bool = False,
+) -> List[dict]:
+    """The athlete's scheduled days, optionally only from start to end (YYYY-MM-DD) or only one
+    workout. with_workouts adds each day's full workout, so the app needs no request per day.
+
+    Everything is read in a fixed handful of queries, however many days there are.
+    """
     if "athlete" not in user.roles and (user.role or "") not in ("athlete", "student"):
         raise HTTPException(status_code=403, detail="Only an athlete can open their schedule.")
-    rows = []
-    direct = db.query(WorkoutAssignment).filter(_athlete_rows_clause(user)).all()
+    loads = (
+        _assignment_loads(),
+        joinedload(WorkoutAssignment.coach),
+        joinedload(WorkoutAssignment.group).joinedload(Group.coach),
+    )
+
+    def scoped(query):
+        query = _in_window(query, start, end)
+        if workout_id is not None:
+            query = query.filter(WorkoutAssignment.workout_id == workout_id)
+        return query.options(*loads)
+
+    direct = scoped(db.query(WorkoutAssignment).filter(_athlete_rows_clause(user))).all()
     team_rows = []
     if user.team_id:
-        team_rows = db.query(WorkoutAssignment).filter(WorkoutAssignment.group_id == user.team_id).all()
+        team_rows = scoped(db.query(WorkoutAssignment).filter(WorkoutAssignment.group_id == user.team_id)).all()
+
+    assignments = []
     seen = set()
     for assignment in direct + team_rows:
         key = (assignment.workout_id, assignment.scheduled_date, assignment.user_id or 0, assignment.group_id or 0)
         if key in seen:
             continue
         seen.add(key)
+        assignments.append(assignment)
+
+    # The athlete's latest session on each workout, with its set logs.
+    latest = {}
+    workout_ids = sorted({a.workout_id for a in assignments})
+    if workout_ids:
+        sessions = db.query(WorkoutSession).filter(
+            WorkoutSession.user_id == user.id,
+            WorkoutSession.workout_id.in_(workout_ids),
+        ).options(selectinload(WorkoutSession.set_logs)).order_by(desc(WorkoutSession.id)).all()
+        for session in sessions:
+            latest.setdefault(session.workout_id, session)
+
+    rows = []
+    for assignment in assignments:
         workout = assignment.workout
-        session = db.query(WorkoutSession).filter(
-            WorkoutSession.workout_id == assignment.workout_id,
-            WorkoutSession.user_id == user.id
-        ).order_by(desc(WorkoutSession.id)).first()
+        session = latest.get(assignment.workout_id)
         coach = assignment.coach
         if not coach and assignment.group and assignment.group.coach:
             coach = assignment.group.coach
-        rows.append({
+        row = {
             "assignment_id": assignment.id,
             "workout_id": assignment.workout_id,
             "title": workout.title if workout else "",
@@ -4577,7 +4702,10 @@ def schedule_for_athlete(db: Session, user: User) -> List[dict]:
             "athlete_note": (session.athlete_note or "") if session else "",
             "exercise_count": len(workout.exercises) if workout else 0,
             **workout_progress(workout, session),
-        })
+        }
+        if with_workouts:
+            row["workout"] = workout
+        rows.append(row)
     rows.sort(key=lambda r: (r["scheduled_date"], r["assignment_id"]))
     return rows
 
