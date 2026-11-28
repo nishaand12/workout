@@ -97,6 +97,8 @@ state.gymContext = { athletes: [], calendars: [{ id: 11, name: "Fall block", ath
 state.athleteId = "cal:11";
 state.calendars = { "cal:11": {} };
 state.calendarLoaded = { "cal:11": true };
+// Every day of this calendar is loaded: the app reads a calendar a span of dates at a time.
+state.calendarRanges = { "cal:11": [{ start: "2000-01-01", end: "2099-12-31" }] };
 state.serverExercises = [
   { id: 1, name: "Plank", category: "Strength", default_sets: 2, default_reps: "10" },
   { id: 2, name: "Squat", category: "Strength", default_sets: 3, default_reps: "5", default_time: "20" },

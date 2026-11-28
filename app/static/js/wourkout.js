@@ -427,6 +427,10 @@ const state = {
   gymActivity: null,
   calendarLoaded: {},
   calendarLoading: {},
+  calendarRanges: {},
+  myRange: null,
+  sessionLoading: null,
+  coachSessionLoading: null,
   hiddenExerciseIds: [],
   hiddenChainIds: [],
   showHiddenLibrary: false,
@@ -446,8 +450,9 @@ function ensureDay(date, athleteId = state.athleteId) {
   const c = state.calendars[athleteId] || (state.calendars[athleteId] = {});
   if (!c[date]) {
     c[date] = blankDay(date);
-    if (state.calendarLoaded[athleteId]) c[date].hydrated = true;
+    if (calRangeHas(athleteId, date)) c[date].hydrated = true;
   }
+  if (!c[date].hydrated) wantCalendarDate(athleteId, date);
   return c[date];
 }
 function findItem(day, id) {
@@ -1362,65 +1367,194 @@ function installBuildAutosave() {
   window.addEventListener("pagehide", () => flushAutosaves());
 }
 
-async function loadCalendarSchedule(targetId) {
-  if (!targetId || targetId === "none") return;
+// A calendar is read a span of dates at a time, not all at once, so the request stays the same
+// size however long the programme runs. state.calendarRanges[targetId] lists the spans loaded,
+// sorted and merged. A day counts as known (hydrated) only inside one, and nothing saves a day
+// that is not known, so a day outside them is never written over blind. Asking for a day
+// outside them (ensureDay) reads its weeks.
+const CAL_BACK_DAYS = 28;
+// Past the last day asked for, read beyond the furthest recurring copy (8 weeks), so a recurring
+// day always sees what is already on the weeks it copies to.
+const CAL_AHEAD_DAYS = 84;
+const calendarQueue = {};
+function calRanges(targetId) {
+  return (state.calendarRanges && state.calendarRanges[targetId]) || [];
+}
+function calRangeHas(targetId, start, end) {
+  const last = end || start;
+  return calRanges(targetId).some((r) => r.start <= start && r.end >= last);
+}
+function addCalRange(targetId, start, end) {
+  if (!state.calendarRanges) state.calendarRanges = {};
+  const merged = [];
+  calRanges(targetId).concat([{ start, end }]).sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0)).forEach((r) => {
+    const prev = merged[merged.length - 1];
+    if (prev && r.start <= addDays(prev.end, 1)) {
+      if (r.end > prev.end) prev.end = r.end;
+    } else merged.push({ start: r.start, end: r.end });
+  });
+  state.calendarRanges[targetId] = merged;
+}
+// The parts of start..end not loaded yet.
+function uncoveredSpans(targetId, start, end) {
+  const spans = [];
+  let cursor = start;
+  calRanges(targetId).forEach((r) => {
+    if (r.end < cursor || r.start > end) return;
+    if (r.start > cursor) spans.push({ start: cursor, end: addDays(r.start, -1) });
+    if (r.end >= cursor) cursor = addDays(r.end, 1);
+  });
+  if (cursor <= end) spans.push({ start: cursor, end });
+  return spans;
+}
+function calendarQueryFor(targetId) {
+  if (!targetId || targetId === "none") return "";
   const person = targetById(targetId);
-  if (!person) return;
-  let query = "";
-  if (person.isCalendar && person.calendarId) {
-    query = "?calendar_id=" + encodeURIComponent(person.calendarId);
-  } else if (person.serverId) {
-    query = "?user_id=" + encodeURIComponent(person.serverId);
-  } else {
-    return;
-  }
-  loadWeekNotes(targetId, query);
-  loadPhases(targetId, query);
-  const gen = (loadCalendarSchedule.gen[targetId] = (loadCalendarSchedule.gen[targetId] || 0) + 1);
+  if (!person) return "";
+  if (person.isCalendar && person.calendarId) return "calendar_id=" + encodeURIComponent(person.calendarId);
+  if (person.serverId) return "user_id=" + encodeURIComponent(person.serverId);
+  return "";
+}
+function calendarAnchor() {
+  if (state.view === "entry" && state.entryDate) return state.entryDate;
+  if (state.view === "whiteboard" && state.boardDate) return state.boardDate;
+  return state.weekStart || APP_TODAY;
+}
+// Reads for one calendar run one after another, so each sees what the last one loaded.
+function queueCalendarLoad(targetId, task) {
+  const prev = calendarQueue[targetId] || Promise.resolve();
+  const run = prev.then(task);
+  calendarQueue[targetId] = run.catch(() => {});
+  return run;
+}
+// Days read for start..end take the place of what is held for them, except a day being edited.
+function applyCalendarEntries(targetId, entries, start, end, started) {
+  if (!state.calendars[targetId]) state.calendars[targetId] = {};
+  const calObj = state.calendars[targetId];
+  const seen = {};
+  (entries || []).forEach((entry) => {
+    if (!entry.workout || !entry.scheduled_date) return;
+    const date = entry.scheduled_date;
+    seen[date] = true;
+    const local = calObj[date];
+    if (local && local.hydrated && local.edited) return;
+    if (local && local.savedAt && local.savedAt > started) return;
+    if (local && local.edited && !local.hydrated) {
+      calObj[date] = mergeShellEdit(targetId, date, local, entry);
+      return;
+    }
+    const w = entry.workout;
+    calObj[date] = blankDay(date, {
+      title: builderTitle(w),
+      weekLabel: w.description || weekName(date),
+      items: workoutToDayItems(w),
+      savedFor: targetId,
+      savedWorkoutId: w.id,
+      assignmentId: entry.assignment_id
+    });
+    calObj[date].hydrated = true;
+  });
+  Object.keys(calObj).forEach((date) => {
+    if (date < start || date > end || seen[date]) return;
+    const local = calObj[date];
+    if (!local || local.hydrated) return;
+    local.hydrated = true;
+    // Edited before its weeks arrived, on a day with nothing saved: keep the edit and save it.
+    if (local.edited) {
+      storeDraft(targetId, date, local);
+      scheduleAutosave(targetId, date);
+    }
+  });
+}
+async function fetchCalendarSpan(targetId, start, end) {
+  const query = calendarQueryFor(targetId);
+  if (!query) return false;
   const started = Date.now();
-  state.calendarLoading[targetId] = true;
+  state.calendarLoading[targetId] = (state.calendarLoading[targetId] || 0) + 1;
   try {
-    const entries = await api("GET", "/api/calendar/schedule" + query);
-    if (loadCalendarSchedule.gen[targetId] !== gen) return;
+    const entries = await api("GET", "/api/calendar/schedule?" + query + "&start=" + start + "&end=" + end);
+    applyCalendarEntries(targetId, entries, start, end, started);
+    addCalRange(targetId, start, end);
     state.calendarLoaded[targetId] = true;
-    if (!state.calendars[targetId]) state.calendars[targetId] = {};
-    const calObj = state.calendars[targetId];
-    const seen = {};
-    (entries || []).forEach((entry) => {
-      if (!entry.workout || !entry.scheduled_date) return;
-      const date = entry.scheduled_date;
-      seen[date] = true;
-      const local = calObj[date];
-      if (local && local.hydrated && local.edited) return;
-      if (local && local.savedAt && local.savedAt > started) return;
-      if (local && local.edited && !local.hydrated) {
-        calObj[date] = mergeShellEdit(targetId, date, local, entry);
-        return;
-      }
-      const w = entry.workout;
-      calObj[date] = blankDay(date, {
-        title: builderTitle(w),
-        weekLabel: w.description || weekName(date),
-        items: workoutToDayItems(w),
-        savedFor: targetId,
-        savedWorkoutId: w.id,
-        assignmentId: entry.assignment_id
-      });
-      calObj[date].hydrated = true;
-    });
-    Object.keys(calObj).forEach((date) => {
-      if (!seen[date] && calObj[date] && !calObj[date].hydrated) calObj[date].hydrated = true;
-    });
     applyDrafts(targetId);
     render();
+    return true;
   } catch (err) {
     console.error("Failed to load calendar schedule:", err);
-    if (loadCalendarSchedule.gen[targetId] === gen) applyDrafts(targetId);
+    applyDrafts(targetId);
+    return false;
   } finally {
-    if (loadCalendarSchedule.gen[targetId] === gen) state.calendarLoading[targetId] = false;
+    state.calendarLoading[targetId] = Math.max(0, (state.calendarLoading[targetId] || 1) - 1);
   }
 }
-loadCalendarSchedule.gen = {};
+// Read (or read again) a calendar: the weeks around the day being looked at, and every span
+// already loaded, so what is on screen is fresh.
+async function loadCalendarSchedule(targetId, anchor) {
+  const query = calendarQueryFor(targetId);
+  if (!query) return;
+  const week = sundayOf(anchor || calendarAnchor());
+  let start = addDays(week, -CAL_BACK_DAYS);
+  let end = addDays(week, CAL_AHEAD_DAYS + 6);
+  // Build shows a run of weeks around the one picked: read all of them in this same request.
+  if (!anchor && state.view === "build" && state.buildOrigin && state.buildWeekCount) {
+    if (state.buildOrigin < start) start = state.buildOrigin;
+    const lastShown = addDays(state.buildOrigin, state.buildWeekCount * 7 - 1);
+    if (addDays(lastShown, CAL_AHEAD_DAYS) > end) end = addDays(lastShown, CAL_AHEAD_DAYS);
+  }
+  calRanges(targetId).forEach((r) => {
+    if (r.start < start) start = r.start;
+    if (r.end > end) end = r.end;
+  });
+  // The same read already on its way (say, sign-in and then opening Build) is not sent twice.
+  const key = start + ":" + end;
+  const running = loadCalendarSchedule.running[targetId];
+  if (running && running.key === key) return running.promise;
+  loadWeekNotes(targetId, "?" + query);
+  loadPhases(targetId, "?" + query);
+  const promise = queueCalendarLoad(targetId, () => fetchCalendarSpan(targetId, start, end));
+  loadCalendarSchedule.running[targetId] = { key, promise };
+  promise.finally(() => {
+    if (loadCalendarSchedule.running[targetId] && loadCalendarSchedule.running[targetId].promise === promise) delete loadCalendarSchedule.running[targetId];
+  });
+  return promise;
+}
+loadCalendarSchedule.running = {};
+// Whether start..end still has to be read before it may be written: the calendar is one this
+// page reads from the server, and those days are not loaded yet.
+function calendarNeedsLoad(targetId, start, end) {
+  if (!calendarQueryFor(targetId)) return false;
+  if (!state.calendarLoaded[targetId] && !state.calendarLoading[targetId]) return false;
+  return !calRangeHas(targetId, start, end || start);
+}
+// Make sure start..end of a calendar is loaded, with weeks either side. Resolves to whether it is.
+function ensureCalendarRange(targetId, start, end) {
+  const last = end || start;
+  if (!calendarQueryFor(targetId)) return Promise.resolve(false);
+  if (calRangeHas(targetId, start, last)) return Promise.resolve(true);
+  return queueCalendarLoad(targetId, async () => {
+    if (calRangeHas(targetId, start, last)) return true;
+    const spans = uncoveredSpans(targetId, addDays(start, -CAL_BACK_DAYS), addDays(last, CAL_AHEAD_DAYS));
+    for (const span of spans) await fetchCalendarSpan(targetId, span.start, span.end);
+    return calRangeHas(targetId, start, last);
+  });
+}
+// A screen asked for a day that is not loaded. Days asked for in the same moment share a read.
+function wantCalendarDate(targetId, date) {
+  if (!targetId || !date) return;
+  if (!state.calendarLoaded[targetId] && !state.calendarLoading[targetId]) return;
+  if (calRangeHas(targetId, date)) return;
+  const want = wantCalendarDate.dates[targetId] || (wantCalendarDate.dates[targetId] = { start: date, end: date });
+  if (date < want.start) want.start = date;
+  if (date > want.end) want.end = date;
+  if (wantCalendarDate.timer) return;
+  wantCalendarDate.timer = setTimeout(() => {
+    const all = wantCalendarDate.dates;
+    wantCalendarDate.dates = {};
+    wantCalendarDate.timer = null;
+    Object.keys(all).forEach((id) => ensureCalendarRange(id, all[id].start, all[id].end));
+  }, 0);
+}
+wantCalendarDate.dates = {};
 
 const WEEK_NOTE_SAVE_MS = 600;
 const weekNoteTimers = {};
@@ -1669,13 +1803,12 @@ async function removeSaved(listName, index) {
 }
 
 async function loadGymContext() {
+  // The library does not depend on the gym context, so both are read at once.
+  if (!state.serverExercises.length) loadExercises();
   state.gymContext = await api("GET", "/api/gym/context");
   syncFromGymContext();
   if (state.athleteId && state.athleteId !== "none") {
     loadCalendarSchedule(state.athleteId);
-  }
-  if (!state.serverExercises.length) {
-    loadExercises();
   }
 }
 
@@ -1688,22 +1821,108 @@ async function loadGymActivity() {
   }
 }
 
-async function loadMySchedule() {
-  const rows = await api("GET", "/api/my/schedule");
-  state.mySchedule = rows;
-  state.athleteAssignments = rows;
+// An athlete's schedule is read a window of weeks at a time, workouts included, in one request.
+// Moving to a week or month outside it reads the missing weeks first. Only loaded dates count:
+// state.myRange is { start, end } of what is loaded, both included.
+const MY_WINDOW_BACK_DAYS = 35;
+const MY_WINDOW_AHEAD_DAYS = 55;
+function myWindowAround(date) {
+  const week = sundayOf(date || state.weekStart || APP_TODAY);
+  return { start: addDays(week, -MY_WINDOW_BACK_DAYS), end: addDays(week, MY_WINDOW_AHEAD_DAYS) };
+}
+function myRangeHas(start, end) {
+  const r = state.myRange;
+  return !!r && r.start <= start && r.end >= end;
+}
+function sortScheduleRows(rows) {
+  return rows.sort((a, b) => (a.scheduled_date < b.scheduled_date ? -1 : a.scheduled_date > b.scheduled_date ? 1 : (a.assignment_id || 0) - (b.assignment_id || 0)));
+}
+// Read one span of the viewed athlete's days. Their own login asks for their schedule; a coach
+// previewing an athlete reads that athlete's calendar.
+async function fetchAthleteDays(start, end, withWorkouts) {
+  if (ownAthleteSession()) {
+    const query = new URLSearchParams({ start, end });
+    if (withWorkouts) query.set("workouts", "true");
+    return { own: true, rows: await api("GET", "/api/my/schedule?" + query.toString()) };
+  }
+  const query = new URLSearchParams({ user_id: String(state.serverUserId), start, end });
+  const entries = await api("GET", "/api/calendar/schedule?" + query.toString());
+  return {
+    own: false,
+    rows: (entries || []).map((e) => ({
+      assignment_id: e.assignment_id,
+      id: e.assignment_id,
+      workout_id: e.workout ? e.workout.id : null,
+      scheduled_date: e.scheduled_date,
+      workout: e.workout
+    }))
+  };
+}
+// Replace what is held for start..end with rows just read for it.
+function mergeAthleteDays(result, start, end, withWorkouts) {
+  const inSpan = (d) => d >= start && d <= end;
+  const light = result.rows.map((row) => {
+    const copy = Object.assign({}, row);
+    delete copy.workout;
+    return copy;
+  });
+  if (result.own) {
+    state.mySchedule = sortScheduleRows((state.mySchedule || []).filter((row) => !inSpan(row.scheduled_date)).concat(light));
+    state.athleteAssignments = state.mySchedule;
+  } else {
+    state.athleteAssignments = sortScheduleRows((state.athleteAssignments || []).filter((row) => !inSpan(row.scheduled_date)).concat(light));
+  }
+  if (!withWorkouts) return;
+  state.notesByWorkout = state.notesByWorkout || {};
+  Object.keys(state.athleteWorkouts || {}).forEach((date) => { if (inSpan(date)) delete state.athleteWorkouts[date]; });
+  result.rows.forEach((row) => {
+    if (result.own) state.notesByWorkout[row.workout_id] = row.athlete_note || "";
+    if (row.workout && row.scheduled_date && !state.athleteWorkouts[row.scheduled_date]) {
+      state.athleteWorkouts[row.scheduled_date] = row.workout;
+    }
+  });
+}
+// Start over: the window around the week being looked at (or around date).
+async function loadMySchedule(date) {
+  const gen = (loadMySchedule.gen = (loadMySchedule.gen || 0) + 1);
+  ensureMyRange.pending = null;
+  const span = myWindowAround(date);
+  const result = await fetchAthleteDays(span.start, span.end, true);
+  if (loadMySchedule.gen !== gen) return;
+  state.mySchedule = [];
+  state.athleteAssignments = [];
   state.athleteWorkouts = {};
   state.notesByWorkout = {};
-  for (const row of rows) {
-    state.notesByWorkout[row.workout_id] = row.athlete_note || "";
-    if (!state.athleteWorkouts[row.scheduled_date]) {
-      try {
-        state.athleteWorkouts[row.scheduled_date] = await api("GET", "/api/workouts/" + row.workout_id);
-      } catch (err) {
-        console.error(err);
-      }
-    }
-  }
+  mergeAthleteDays(result, span.start, span.end, true);
+  state.myRange = span;
+}
+// Make sure start..end is loaded, reading only the weeks that are not. Resolves once they are.
+function ensureMyRange(start, end) {
+  if (!state.myRange || myRangeHas(start, end)) return Promise.resolve();
+  if (ensureMyRange.pending) return ensureMyRange.pending.then(() => ensureMyRange(start, end));
+  const gen = loadMySchedule.gen;
+  const have = state.myRange;
+  // Read in whole windows, so paging week by week asks the server now and then, not every time.
+  const from = start < have.start ? myWindowAround(start).start : null;
+  const to = end > have.end ? myWindowAround(end).end : null;
+  const spans = [];
+  if (from) spans.push({ start: from, end: addDays(have.start, -1) });
+  if (to) spans.push({ start: addDays(have.end, 1), end: to });
+  const run = Promise.all(spans.map((span) => fetchAthleteDays(span.start, span.end, true).then((result) => ({ span, result }))))
+    .then((done) => {
+      if (loadMySchedule.gen !== gen) return;
+      done.forEach(({ span, result }) => mergeAthleteDays(result, span.start, span.end, true));
+      state.myRange = { start: from || have.start, end: to || have.end };
+    })
+    .catch((err) => { console.error("Could not load those weeks:", err); })
+    .finally(() => { if (ensureMyRange.pending === run) ensureMyRange.pending = null; });
+  ensureMyRange.pending = run;
+  return run;
+}
+// The athlete schedule page asks for the days it shows; a load ends in a render.
+function wantMyRange(start, end) {
+  if (!state.myRange || myRangeHas(start, end)) return;
+  ensureMyRange(start, end).then(() => renderSoon());
 }
 function ownAthleteSession() {
   const user = state.auth && state.auth.user;
@@ -4355,6 +4574,12 @@ async function unpublishDate(row) {
   for (const item of existing) await api("DELETE", "/api/assignments/" + item.id);
 }
 async function setRecur(date, weeks) {
+  // The weeks the copies land on must be loaded, to reuse what is saved there.
+  const firstSource = seriesSource(date);
+  if (calendarNeedsLoad(state.athleteId, firstSource, addDays(firstSource, 7 * 8)) && !(await ensureCalendarRange(state.athleteId, firstSource, addDays(firstSource, 7 * 8)))) {
+    toast("Could not load the weeks ahead. Try again.");
+    return;
+  }
   snapshot();
   const sourceDate = seriesSource(date);
   const source = ensureDay(sourceDate);
@@ -4593,7 +4818,9 @@ async function publishDay(date, opts = {}) {
     day.savedAt = Date.now();
     stampWorkoutExerciseIds(day, snapItems, workout);
     state.athleteWorkouts[date] = workout;
-    if (day.recurWeeks && !opts.skipCopies) {
+    const copyWeeksReady = day.recurWeeks && !opts.skipCopies
+      && (!calendarNeedsLoad(athleteId, date, addDays(date, 7 * 8)) || await ensureCalendarRange(athleteId, date, addDays(date, 7 * 8)));
+    if (copyWeeksReady) {
       const copies = refreshFutureCopies(date, athleteId);
       for (const copyDate of copies) {
         try { await publishDay(copyDate, { quiet: true, athleteId, skipCopies: true }); } catch (err) { console.error(err); }
@@ -4656,43 +4883,45 @@ async function openAsAthlete(localId) {
   state.openSession = null;
   state.athleteOpenDate = null;
   state.athleteAssignments = [];
+  state.myRange = null;
   render();
   try {
     if (person.self && state.auth && state.auth.user) {
       state.serverUserId = state.auth.user.id;
-      await loadMySchedule();
     } else {
       const user = await ensureUser(person, "student");
       state.serverUserId = user.id;
-      const entries = await api("GET", "/api/calendar/schedule?user_id=" + user.id);
-      state.athleteAssignments = entries.map((e) => ({
-        id: e.assignment_id,
-        workout_id: e.workout_id,
-        scheduled_date: e.scheduled_date
-      }));
-      state.athleteWorkouts = {};
-      for (const entry of entries) {
-        if (entry.workout && entry.scheduled_date) {
-          state.athleteWorkouts[entry.scheduled_date] = entry.workout;
-        }
-      }
     }
+    await loadMySchedule();
     render();
   } catch (err) {
     toast("Could not load this athlete");
     console.error(err);
   }
 }
-async function openAthleteWorkout(workoutId) {
+async function openAthleteWorkout(workoutId, date) {
   if (!state.serverUserId) {
     const person = ATHLETES.find((a) => a.id === state.actingAthlete) || athlete();
     const user = await ensureUser(person, "student");
     state.serverUserId = user.id;
   }
-  const workout = await api("GET", "/api/workouts/" + workoutId);
-  const session = await api("GET", "/api/sessions/active/" + workoutId + "?user_id=" + state.serverUserId);
-  state.openWorkout = workout;
-  state.openSession = session;
+  const cached = date && state.athleteWorkouts && state.athleteWorkouts[date];
+  state.openWorkout = cached && cached.id === workoutId ? cached : null;
+  state.openSession = null;
+  state.sessionLoading = workoutId;
+  render();
+  try {
+    // The session holds the whole workout as the coach last saved it, so one request does.
+    const session = await api("GET", "/api/sessions/active/" + workoutId + "?user_id=" + state.serverUserId);
+    if (state.sessionLoading !== workoutId) return;
+    state.openWorkout = session.workout;
+    state.openSession = session;
+    if (date && session.workout && state.athleteWorkouts && state.athleteWorkouts[date] && state.athleteWorkouts[date].id === workoutId) {
+      state.athleteWorkouts[date] = session.workout;
+    }
+  } finally {
+    if (state.sessionLoading === workoutId) state.sessionLoading = null;
+  }
   render();
 }
 function intensityKindFor(weId) {
@@ -4760,10 +4989,53 @@ async function logAthleteSet(weId, setNumber, field, value, extra) {
   params.set("completed", current.completed ? "true" : "false");
   params.set("rest_seconds", String(parseInt(current.rest_seconds, 10) || 0));
   params.set("details", current.details || JSON.stringify(details));
-  const saved = await api("POST", "/api/sessions/" + state.openSession.id + "/sets?" + params.toString());
-  state.openSession.set_logs = logs.filter((l) => !(l.workout_exercise_id === weId && l.set_number === setNumber)).concat([saved]);
+  // Show the change now. This row stands in for the saved one until the server answers, and a
+  // further change to the same set builds on it instead of on what was saved before.
+  const session = state.openSession;
+  const isThisSet = (l) => l.workout_exercise_id === weId && l.set_number === setNumber;
+  const pending = Object.assign({}, found, {
+    workout_exercise_id: weId,
+    set_number: setNumber,
+    weight: parseFloat(current.weight) || 0,
+    reps: parseFloat(current.reps) || 0,
+    completed: current.completed,
+    rest_seconds: parseInt(current.rest_seconds, 10) || 0,
+    details: params.get("details")
+  });
+  session.set_logs = logs.filter((l) => !isThisSet(l)).concat([pending]);
+  render();
+  let saved;
+  try {
+    saved = await api("POST", "/api/sessions/" + session.id + "/sets?" + params.toString());
+  } catch (err) {
+    console.error(err);
+    // Go back to what the server holds, unless a later change to this set has taken our place.
+    const now = session.set_logs || [];
+    if (now.indexOf(pending) >= 0) {
+      session.set_logs = now.filter((l) => l !== pending).concat(found.id != null ? [found] : []);
+    }
+    if (state.openSession === session) revertEntrySets(weId);
+    toast(isOffline(err) ? "Not saved: " + OFFLINE_MESSAGE : "That set was not saved. It shows what was saved before.");
+    render();
+    return;
+  }
+  const now = session.set_logs || [];
+  if (now.indexOf(pending) >= 0) session.set_logs = now.filter((l) => l !== pending).concat([saved]);
   if (field === "weight" || field === "reps" || (extra && extra.fill && Object.keys(extra.fill).length)) state.entryBestsFor = null;
   render();
+}
+// After a failed save: show this exercise's sets as the session holds them again.
+function revertEntrySets(weId) {
+  const date = state.entryDate;
+  const athleteSide = state.role === "athlete";
+  const who = athleteSide ? ownAthleteId() : state.entryAthlete;
+  const day = athleteSide ? savedDay(date) : (state.calendars[who] || {})[date];
+  if (!day) return;
+  (day.items || []).forEach((it) => {
+    if (it.weId === weId) delete state.logs[who + ":" + date + ":" + (it.id || ("wx" + it.weId))];
+  });
+  if (athleteSide) hydrateEntryLogs(date);
+  else hydrateEntryLogs(date, who, day);
 }
 function savedDay(date) {
   const day = (state.calendars[state.actingAthlete] || {})[date];
@@ -4919,14 +5191,16 @@ function mineMonthHtml() {
 function monthTitle(month) {
   return new Date(month + "-15T12:00:00").toLocaleDateString("en-US", { month: "long", year: "numeric" });
 }
-// Fresh progress for the schedule, without refetching every workout.
+// Fresh progress for the loaded weeks, without refetching their workouts.
 async function refreshMyProgress() {
-  if (state.role !== "athlete" || refreshMyProgress.busy) return;
+  if (state.role !== "athlete" || refreshMyProgress.busy || !ownAthleteSession() || !state.myRange) return;
   refreshMyProgress.busy = true;
   try {
-    const rows = await api("GET", "/api/my/schedule");
-    state.mySchedule = rows;
-    state.athleteAssignments = rows;
+    const span = state.myRange;
+    const gen = loadMySchedule.gen;
+    const result = await fetchAthleteDays(span.start, span.end, false);
+    if (loadMySchedule.gen !== gen) return;
+    mergeAthleteDays(result, span.start, span.end, false);
     if (state.view === "mine") render();
   } catch (err) {
     console.error(err);
@@ -4935,6 +5209,12 @@ async function refreshMyProgress() {
   }
 }
 function mineView() {
+  if (mineMode() === "month") {
+    const month = mineMonth();
+    wantMyRange(sundayOf(month + "-01"), addDays(sundayOf(addDays(shiftMonth(month, 1) + "-01", -1)), 6));
+  } else {
+    wantMyRange(state.weekStart, addDays(state.weekStart, 6));
+  }
   const fromList = buildAthletes().find((a) => a.id === state.actingAthlete);
   const person = fromList || { name: (state.auth.user && state.auth.user.name) || "Athlete" };
   const month = mineMode() === "month";
@@ -4986,8 +5266,8 @@ async function openAthleteDay(date) {
   state.entryItem = first ? (first.id || ("wx" + first.weId)) : null;
   render();
   if (day.workoutId) {
-    try { await openAthleteWorkout(day.workoutId); }
-    catch (err) { console.error(err); }
+    try { await openAthleteWorkout(day.workoutId, date); }
+    catch (err) { console.error(err); toast(isOffline(err) ? OFFLINE_MESSAGE : "Could not load your sets. Go back and open the day again."); }
   }
   hydrateEntryLogs(date);
   render();
@@ -4997,14 +5277,21 @@ async function selectEntryDate(date) {
   state.view = "entry";
   state.navOpen = false;
   state.entryAthlete = state.role === "athlete" ? ownAthleteId() : state.entryAthlete;
+  if (state.role === "athlete" && !myRangeHas(date, date)) {
+    state.sessionLoading = "day:" + date;
+    render();
+    await ensureMyRange(date, date);
+    if (state.sessionLoading === "day:" + date) state.sessionLoading = null;
+    if (state.entryDate !== date) return;
+  }
   const day = state.role === "athlete" ? savedDay(date) : null;
   const first = day && day.items && day.items[0];
   state.entryItem = first ? (first.id || ("wx" + first.weId)) : null;
   render();
   if (state.role !== "athlete") return;
   if (day && day.workoutId) {
-    try { await openAthleteWorkout(day.workoutId); }
-    catch (err) { console.error(err); }
+    try { await openAthleteWorkout(day.workoutId, date); }
+    catch (err) { console.error(err); toast(isOffline(err) ? OFFLINE_MESSAGE : "Could not load your sets. Pick the day again."); }
   } else {
     state.openWorkout = null;
     state.openSession = null;
@@ -5471,8 +5758,29 @@ function applyCopyRange(m) {
   state.modal = null;
   render();
 }
-function applyCopy() {
+// A copy lands only on days whose saved state is loaded, so it adds to (or clears) what is really
+// there, however far away the paste date is.
+async function applyCopy() {
   const m = state.modal;
+  if (!m || m.busy) return;
+  const athleteId = m.athleteId || state.athleteId;
+  const ranged = m.mode === "workout" && m.sourceRange;
+  const span = ranged ? Math.max(0, daysBetween(m.date, m.sourceEnd) || 0) : 0;
+  const srcEnd = ranged ? addDays(m.date, span) : m.date;
+  const tgtEnd = m.target ? (ranged ? addDays(m.target, span) : (m.range && m.rangeEnd > m.target ? m.rangeEnd : m.target)) : null;
+  if (calendarNeedsLoad(athleteId, m.date, srcEnd) || (m.target && calendarNeedsLoad(athleteId, m.target, tgtEnd))) {
+    m.busy = true;
+    const ready = await Promise.all([
+      ensureCalendarRange(athleteId, m.date, srcEnd),
+      m.target ? ensureCalendarRange(athleteId, m.target, tgtEnd) : Promise.resolve(true)
+    ]);
+    m.busy = false;
+    if (state.modal !== m) return;
+    if (!ready.every(Boolean)) { toast("Could not load those days. Try again."); return; }
+  }
+  applyCopyNow(m);
+}
+function applyCopyNow(m) {
   if (m.mode === "workout" && m.sourceRange) { applyCopyRange(m); return; }
   snapshot();
   const source = ensureDay(m.date);
@@ -6000,7 +6308,7 @@ function queueCoachEntrySession() {
   if (state.coachSessionFor === key) return;
   state.coachSessionFor = key;
   state.openSession = null;
-  const ready = state.calendarLoaded[who] ? Promise.resolve() : loadCalendarSchedule(who);
+  const ready = state.calendarLoaded[who] ? ensureCalendarRange(who, date) : loadCalendarSchedule(who, date);
   Promise.resolve(ready).then(() => {
     if (state.coachSessionFor === key) loadCoachEntrySession();
   });
@@ -6013,15 +6321,20 @@ async function loadCoachEntrySession() {
   const person = ATHLETES.find((a) => a.id === who) || buildAthletes().find((a) => a.id === who && !a.isGroup);
   const day = who ? (state.calendars[who] || {})[date] : null;
   if (!person || !person.serverId || !day || !day.savedWorkoutId) return;
+  state.coachSessionLoading = key;
+  renderSoon();
   try {
     const session = await api("GET", "/api/sessions/active/" + day.savedWorkoutId + "?user_id=" + person.serverId);
     if (state.coachSessionFor !== key) return;
     state.openSession = session;
     hydrateEntryLogs(date, who, day);
-    render();
   } catch (err) {
     console.error(err);
+    if (state.coachSessionFor === key) toast(isOffline(err) ? OFFLINE_MESSAGE : "Could not load this athlete's sets");
+  } finally {
+    if (state.coachSessionLoading === key) state.coachSessionLoading = null;
   }
+  render();
 }
 function entryHasWorkout(aid, date) {
   if (state.role === "athlete") {
@@ -6050,9 +6363,13 @@ function entryPageHtml(o) {
   const finished = statuses.filter((st) => st.done >= st.total).length;
   const summary = o.summary;
   const unit = o.unit || "kg";
-  const progress = statuses.length
-    ? `<span class="ui-badge${finished === statuses.length ? " green" : ""}">${finished} of ${statuses.length} done</span>`
-    : "";
+  // Until the saved sets arrive, the list would read as not started, so it says it is loading
+  // and takes no input: a set typed now would have no session to save to.
+  const progress = o.loading
+    ? `<span class="ui-badge entry-loading">Loading sets…</span>`
+    : statuses.length
+      ? `<span class="ui-badge${finished === statuses.length ? " green" : ""}">${finished} of ${statuses.length} done</span>`
+      : "";
   return `<section class="stage ui-page light-page entry-page" id="${o.id || "workout-entry"}"><div class="ui-wrap">
     <header class="ui-head">
       <div class="ui-person">${uiAvatar(o.name, "lg")}<div class="who">
@@ -6069,7 +6386,7 @@ function entryPageHtml(o) {
           <div><h2 class="ui-card-title">${esc(o.title)}</h2><p class="ui-card-sub">${esc(fmtLong(state.entryDate))}</p></div>
           ${progress}
         </div>
-        <div class="entry-list">${o.listHtml || `<div class="ui-empty"><b>Rest day</b>Nothing is scheduled for this day.</div>`}</div>
+        <div class="entry-list${o.loading ? " is-loading" : ""}"${o.loading ? ' aria-busy="true"' : ""}>${o.listHtml || (o.loading ? "" : `<div class="ui-empty"><b>Rest day</b>Nothing is scheduled for this day.</div>`)}</div>
         ${o.noteHtml ? `<div class="ui-card-foot">${o.noteHtml}</div>` : ""}
       </section>
       <div class="ui-stack">
@@ -6161,11 +6478,13 @@ function entryView() {
     pick: "state.entryDate='$D';render()",
     actions,
     unit: normalizeUnit(athleteObj.load_unit),
+    loading: state.coachSessionLoading === (activeWho + ":" + state.entryDate) || (!day.hydrated && !!state.calendarLoading[activeWho]),
     summary: summarize(activeWho, state.entryDate, day.items),
     extra: importedDataPanel(day)
   });
 }
 function athleteEntryView() {
+  wantMyRange(sundayOf(state.entryDate), addDays(sundayOf(state.entryDate), 6));
   const who = { id: ownAthleteId(), name: viewedAthleteName() };
   state.entryAthlete = who.id;
   const saved = savedDay(state.entryDate);
@@ -6186,6 +6505,7 @@ function athleteEntryView() {
       <button class="btn btn-secondary hide-phone" type="button" onclick="window.print()">Print</button>
       <button class="btn btn-primary hide-phone" type="button" onclick="go('mine')">My schedule</button>`,
     unit: entryUnit(),
+    loading: !!state.sessionLoading,
     summary: summarize(who.id, state.entryDate, day.items),
     noteHtml: ownAthleteSession() && day.workoutId ? noteForm(day.workoutId) : "",
     extra: importedDataPanel(day)
@@ -7521,6 +7841,13 @@ async function runTeamBuildrImport() {
       const note = await ensureExercise("Note", "Notes");
       if (note && note.id) rememberCreatedExercise(note);
     }
+    // The days it lands on must be loaded, so Replace replaces what is saved there.
+    const landing = m.data.days.map((d) => teamBuildrTargetDate(m, d.date)).sort();
+    if (landing.length && calendarNeedsLoad(m.target, landing[0], landing[landing.length - 1])
+      && !(await ensureCalendarRange(m.target, landing[0], landing[landing.length - 1]))) {
+      throw new Error("Could not load the days this program lands on. Try again.");
+    }
+    if (state.modal !== m) return;
     snapshot();
     let count = 0;
     m.data.days.forEach((d) => {
@@ -9031,16 +9358,20 @@ function syncCatalogExercise(e, previousName) {
     CATALOG.push({ name: e.name, type });
   }
 }
-async function loadExercises() {
-  try {
-    const list = await api("GET", "/api/exercises");
-    state.serverExercises = list;
-    markHiddenExercises();
-    list.forEach((e) => syncCatalogExercise(e));
-    refreshQuestionnaireItems();
-    await Promise.all([loadChains(), loadQuestions()]);
-    render();
-  } catch (err) { console.error(err); }
+// Several screens ask for the library as they open. One read serves them all.
+function loadExercises() {
+  if (loadExercises.pending) return loadExercises.pending;
+  loadExercises.pending = (async () => {
+    try {
+      const [list] = await Promise.all([api("GET", "/api/exercises"), loadChains(), loadQuestions()]);
+      state.serverExercises = list;
+      markHiddenExercises();
+      list.forEach((e) => syncCatalogExercise(e));
+      refreshQuestionnaireItems();
+      render();
+    } catch (err) { console.error(err); }
+  })().finally(() => { loadExercises.pending = null; });
+  return loadExercises.pending;
 }
 function addExerciseRecord() {
   openNewLibraryExercise(null, (state.toolForm.exName || "").trim(), { libraryOnly: true });
@@ -9188,6 +9519,7 @@ function boardView() {
   let picker = "";
   if (state.role === "athlete") {
     name = viewedAthleteName();
+    wantMyRange(state.boardDate, state.boardDate);
     const day = savedDay(state.boardDate);
     items = day && day.items ? day.items : [];
   } else {
@@ -9198,6 +9530,7 @@ function boardView() {
     }
     const person = targets.find((a) => a.id === state.boardAthlete) || { id: "", name: "Athlete" };
     name = person.name;
+    wantCalendarDate(person.id, state.boardDate);
     const day = (state.calendars[person.id] || {})[state.boardDate];
     items = day && day.items ? day.items : [];
     picker = `<select class="select auto" aria-label="Athlete" onchange="state.boardAthlete=this.value;loadCalendarSchedule(this.value);render()">
@@ -9289,20 +9622,36 @@ function addEvaluation() {
     }
   });
 }
+// Counted by the server: only some weeks of a calendar are loaded here at any time.
 function programmedDayCount(target) {
   const saved = Object.values(state.calendars[target.id] || {}).filter((day) => day && day.savedWorkoutId).length;
-  if (state.calendarLoaded[target.id]) return saved;
   if (target.isCalendar) return target.programmedDays || 0;
   if (target.serverId) {
     return ((state.gymContext && state.gymContext.workouts) || []).filter((workout) => !workout.is_template && workout.scheduled_date && (workout.assigned_athlete_ids || []).indexOf(target.serverId) >= 0).length;
   }
   return saved;
 }
+// Fresh day counts for the calendars page, at most every half minute.
+async function refreshCalendarCounts() {
+  const now = Date.now();
+  if (refreshCalendarCounts.busy || now - (refreshCalendarCounts.at || 0) < 30000 || !state.gymContext) return;
+  refreshCalendarCounts.busy = true;
+  refreshCalendarCounts.at = now;
+  try {
+    const rows = await api("GET", "/api/calendars");
+    if (state.gymContext && Array.isArray(rows)) {
+      state.gymContext.calendars = rows;
+      if (state.view === "calendars") render();
+    }
+  } catch (err) {
+    console.error(err);
+  } finally {
+    refreshCalendarCounts.busy = false;
+  }
+}
 function calendarsView() {
   const targets = buildAthletes().filter((t) => t.id !== "none" && t.isCalendar);
-  targets.forEach((target) => {
-    if (!state.calendarLoaded[target.id] && !state.calendarLoading[target.id]) loadCalendarSchedule(target.id);
-  });
+  refreshCalendarCounts();
   const body = targets.map((a) => `<tr>
       <td><span class="ui-person">${uiAvatar(a.name)}<span class="who"><b>${esc(a.name)}</b>${a.email ? `<small>${esc(a.email)}</small>` : ""}</span></span></td>
       <td>${a.athleteNames.length ? a.athleteNames.map((n) => `<span class="ui-badge blue">${esc(n)}</span>`).join(" ") : `<span class="ui-badge amber"><span class="ui-dot"></span>Nobody yet</span>`}</td>
