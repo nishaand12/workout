@@ -49,6 +49,28 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
+      # Settings come from GitHub (Settings > Secrets and variables > Actions),
+      # not Secret Manager. Without DATABASE_URL the app quietly falls back to
+      # an empty SQLite file and still passes the smoke check, so stop here.
+      - name: Check deploy settings
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SUPABASE_ANON_KEY: ${{ vars.SUPABASE_ANON_KEY }}
+        run: |
+          missing=""
+          for name in DATABASE_URL SUPABASE_SERVICE_ROLE_KEY SUPABASE_ANON_KEY; do
+            [ -n "${!name}" ] || missing="${missing} ${name}"
+          done
+          if [ -n "${missing}" ]; then
+            echo "::error::Missing GitHub Actions settings:${missing}"
+            exit 1
+          fi
+          case "${DATABASE_URL}" in
+            postgresql://*|postgres://*) ;;
+            *) echo "::error::DATABASE_URL is not a Postgres URL"; exit 1 ;;
+          esac
+
       - name: Resolve release version
         id: version
         run: |
@@ -76,7 +98,11 @@ jobs:
           TAG: ${{ github.sha }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          # One image per deploy (no build-record attachments), so the
+          # registry's keep-last-5 cleanup rule keeps the last 5 deploys.
           docker build \
+            --provenance=false \
+            --sbom=false \
             -t "${IMAGE}:${TAG}" \
             -t "${IMAGE}:${VERSION}" \
             -t "${IMAGE}:latest" \
@@ -96,10 +122,12 @@ jobs:
           # Stay at or under the SQLAlchemy pool (5 + 10). A higher
           # concurrency checks out every connection and the rest time out.
           flags: "--allow-unauthenticated --concurrency=15"
-          secrets: |
-            DATABASE_URL=wourkout-database-url:latest
-            SUPABASE_ANON_KEY=wourkout-supabase-anon-key:latest
-            SUPABASE_SERVICE_ROLE_KEY=wourkout-supabase-service-role-key:latest
+          # Plain environment variables (Secret Manager bills past 6 versions
+          # per billing account). Merged, so SUPABASE_URL set on the service stays.
+          env_vars: |
+            DATABASE_URL=${{ secrets.DATABASE_URL }}
+            SUPABASE_ANON_KEY=${{ vars.SUPABASE_ANON_KEY }}
+            SUPABASE_SERVICE_ROLE_KEY=${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
 
       - name: Smoke check
         env:
