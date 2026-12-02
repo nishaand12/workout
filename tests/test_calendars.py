@@ -178,9 +178,9 @@ class CalendarTests(unittest.TestCase):
             "calendar_id": calendar_id, "week_start": "2026-11-01", "body": "Deload",
         }, headers=auth)
         self.assertEqual(saved.status_code, 200, saved.text)
-        self.assertEqual(self.client.get(f"/api/calendar/week-notes?calendar_id={calendar_id}", headers=auth).json(), [{"week_start": "2026-11-01", "body": "Deload"}])
+        self.assertEqual(self.client.get(f"/api/calendar/week-notes?calendar_id={calendar_id}", headers=auth).json(), [{"week_start": "2026-11-01", "goals": "", "schedule": "", "body": "Deload"}])
         # The athlete's own view of notes is the calendar they follow.
-        self.assertEqual(self.client.get(f"/api/calendar/week-notes?user_id={dee}", headers=auth).json(), [{"week_start": "2026-11-01", "body": "Deload"}])
+        self.assertEqual(self.client.get(f"/api/calendar/week-notes?user_id={dee}", headers=auth).json(), [{"week_start": "2026-11-01", "goals": "", "schedule": "", "body": "Deload"}])
         both = self.client.put("/api/calendar/week-notes", json={
             "calendar_id": calendar_id, "user_id": dee, "week_start": "2026-11-01", "body": "x",
         }, headers=auth)

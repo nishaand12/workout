@@ -31,7 +31,7 @@ When running locally, access the app from any device on your Tailnet (e.g., iPho
   * Athletes and calendars are separate: removing an athlete keeps their calendar, and deleting a calendar leaves the people on it with no calendar (their accounts and logs stay). Nothing makes a calendar behind the coach's back.
 * **Programming builder (phases):**
   * From the Build calendar's left rail, drag across a small calendar of empty day boxes to group days or weeks into a phase, then name it, colour it, and add notes.
-  * A phase tints the week banners it covers and shows its notes above each of those weeks' own notes. Phases are per calendar and coaches only.
+  * A phase has three boxes: goals, schedule, and notes. So does each week. A week's banner shows them as three columns, the phase's text above the week's own. Phases are per calendar and coaches only.
 * **Exercise library across gyms (`app/library.py`):**
   * There is one shared list of exercises. A new exercise goes straight into it.
   * Each default (sets, reps, time, load, rest, video, intensity…) is worked out on its own: the coach's own value, else their gym's, else the shared list's. A coach's edit saves only the values they changed, so it reaches no other coach and no other gym. The editor tags each value "Yours" or "Gym", with Reset.
@@ -55,6 +55,16 @@ When running locally, access the app from any device on your Tailnet (e.g., iPho
   * **Bulk Copy:** Effortlessly duplicate an entire week's program into future weeks.
   * **Program Templates:** Save and load full weekly training templates.
   * **Edit Workout Sub-tab:** Modify existing workouts and update exercise parameters.
+* **Notes, messages, and the journal:**
+  * An athlete leaves a note on any exercise while logging it. The note is kept with that exercise's history and their coach reads it too.
+  * The note to the coach on a workout is a thread: the coach replies under it (Activity → Athlete activity or Athlete notes, or the Journal panel in Build), and the athlete sees the reply on the workout and in their Journal.
+  * Activity → **Athlete notes** lists every exercise note, message, and journal entry from the coach's athletes. Build's left rail has the same list for the calendar on screen (**Journal**), next to **Maxes / PRs**.
+  * An athlete's journal entries are shared with their coach, and the Journal page says so. That includes entries written before the page said so. A coach's own journal stays private.
+* **Notifications (`app/notify.py`):**
+  * The bell in the top bar lists what happened: an athlete left a note or sent a message, finished a questionnaire, or hit a PR (a set heavier than on any earlier day; the first day an exercise is logged does not count). An athlete's bell shows their coach's replies.
+  * Only the coach who owns the athlete's calendar is told. An athlete on no calendar falls to their team's coach.
+  * **Settings** in the bell: each kind on or off, an email as well or not, and all athletes or only chosen groups and athletes. Questionnaires can be every finished one or only red-flagged answers, for all questionnaires or chosen ones. Red flags are set per question (a scale at or below / at or above a number, a Yes or a No, any typed answer) and belong to the coach who set them.
+  * Emails go through [Resend](https://resend.com) once `RESEND_API_KEY` and `NOTIFY_FROM_EMAIL` are set (`APP_URL` adds a link back to the app). Without them no email is sent and the in-app notifications still work.
 * **Imports (no AI involved):**
   * **Roster:** Manage Users → Upload athletes takes a CSV file, cells pasted from a spreadsheet, or one athlete per line. A heading row (First name, Last name, Email…) picks the columns, a preview shows what each row will do, and new athletes start on the calendar you pick. Invite emails go out as for a single athlete.
   * **Exercise library:** Import on the library page reads a spreadsheet of exercises (Name, Category, Sets, Reps, Load, Rest, Time, Distance, Notes, Video). Names already in the library are left alone or filled in from the file.
@@ -63,6 +73,7 @@ When running locally, access the app from any device on your Tailnet (e.g., iPho
 ### 2. Athlete / Student Experience
 * **Focused Daily View:** Athletes exclusively see workouts prescribed to them or their training cohort for the selected date.
 * **Interactive Set Logging:** Real-time logging of weight and reps per set with auto-save and completion checkmarks.
+* **Exercise History:** A History button on every exercise shows each earlier day it was logged, with the weights and reps of every set and the note left that day.
 * **Integrated Rest Timer:** Built-in countdown timer with sound chimes and quick-select presets (60s, 90s, 120s, etc.).
 * **Video Demonstrations:** Movement titles overlaid on preview thumbnails linking to exercise explainer videos.
 * **Personal Calendar:** Month-at-a-glance view showing their assigned workouts with green completion checkmarks.
@@ -134,6 +145,8 @@ gcloud run deploy workout-app \
 ```
 
 Set `SUPER_ADMIN_EMAILS` to the app owner's sign-in email (comma-separate several) so they can rename any exercise and edit the shared list's defaults.
+
+For notification emails, add `RESEND_API_KEY` (a GitHub Actions secret) and `NOTIFY_FROM_EMAIL` and `APP_URL` (GitHub Actions variables). `NOTIFY_FROM_EMAIL` is the From line on a domain verified with Resend, such as `wourkout <notifications@yourdomain.com>`; `APP_URL` is the site's address.
 
 ---
 

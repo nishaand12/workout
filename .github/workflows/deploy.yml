@@ -124,10 +124,15 @@ jobs:
           flags: "--allow-unauthenticated --concurrency=15"
           # Plain environment variables (Secret Manager bills past 6 versions
           # per billing account). Merged, so SUPABASE_URL set on the service stays.
+          # The last three are for notification emails and may be left unset:
+          # without them the app sends no email and still notifies in the app.
           env_vars: |
             DATABASE_URL=${{ secrets.DATABASE_URL }}
             SUPABASE_ANON_KEY=${{ vars.SUPABASE_ANON_KEY }}
             SUPABASE_SERVICE_ROLE_KEY=${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+            RESEND_API_KEY=${{ secrets.RESEND_API_KEY }}
+            NOTIFY_FROM_EMAIL=${{ vars.NOTIFY_FROM_EMAIL }}
+            APP_URL=${{ vars.APP_URL }}
 
       - name: Smoke check
         env:

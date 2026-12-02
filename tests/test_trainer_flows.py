@@ -811,7 +811,7 @@ class TrainerFlowTests(unittest.TestCase):
         self.assertEqual(saved.json()["body"], "Deload, testing Friday")
 
         team_notes = self.client.get(f"/api/calendar/week-notes?group_id={team_id}", headers=auth)
-        self.assertEqual(team_notes.json(), [{"week_start": week, "body": "Deload, testing Friday"}])
+        self.assertEqual(team_notes.json(), [{"week_start": week, "goals": "", "schedule": "", "body": "Deload, testing Friday"}])
         athlete_notes = self.client.get(f"/api/calendar/week-notes?user_id={athlete_id}", headers=auth)
         self.assertEqual(athlete_notes.json(), [])
 
@@ -819,7 +819,7 @@ class TrainerFlowTests(unittest.TestCase):
             "group_id": team_id, "week_start": week, "body": "Deload only",
         }, headers=auth)
         team_notes = self.client.get(f"/api/calendar/week-notes?group_id={team_id}", headers=auth)
-        self.assertEqual(team_notes.json(), [{"week_start": week, "body": "Deload only"}])
+        self.assertEqual(team_notes.json(), [{"week_start": week, "goals": "", "schedule": "", "body": "Deload only"}])
 
         login = self.client.post("/api/auth/login", json={
             "email_or_username": athlete["user"]["email"], "password": athlete["temporary_password"],

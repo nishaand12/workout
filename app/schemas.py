@@ -310,10 +310,31 @@ class WorkoutSessionResponse(BaseModel):
 class SessionDurationWrite(BaseModel):
     minutes: Optional[int] = None
 
+class SessionExerciseNote(BaseModel):
+    workout_exercise_id: int
+    body: str = ""
+    model_config = ConfigDict(from_attributes=True)
+
 class WorkoutSessionDetailResponse(WorkoutSessionResponse):
     workout: WorkoutDetailResponse
     set_logs: List[SetLogResponse] = []
+    # What the athlete wrote about each exercise that day.
+    exercise_notes: List[SessionExerciseNote] = []
     model_config = ConfigDict(from_attributes=True)
+
+class ExerciseNoteWrite(BaseModel):
+    workout_exercise_id: int
+    body: str = ""
+
+class SessionMessageWrite(BaseModel):
+    body: str
+
+class NotificationsRead(BaseModel):
+    ids: List[int] = []
+    all: bool = False
+
+class NotificationSettingsWrite(BaseModel):
+    prefs: Dict[str, Any] = {}
 
 # Personal Record Schemas
 # User & Team/Group Schemas
@@ -691,13 +712,17 @@ class CalendarScheduleEntry(BaseModel):
 
 class WeekNoteEntry(BaseModel):
     week_start: str
-    body: str = ""
+    goals: str = ""
+    schedule: str = ""
+    body: str = ""  # the notes box
 
 class PhaseWrite(BaseModel):
     user_id: Optional[int] = None
     group_id: Optional[int] = None
     calendar_id: Optional[int] = None
     name: str
+    goals: str = ""
+    schedule: str = ""
     notes: str = ""
     color: str = ""
     start_date: str
@@ -706,6 +731,8 @@ class PhaseWrite(BaseModel):
 class PhaseResponse(BaseModel):
     id: int
     name: str
+    goals: Optional[str] = ""
+    schedule: Optional[str] = ""
     notes: str = ""
     color: str = ""
     start_date: str
@@ -717,7 +744,10 @@ class WeekNoteWrite(BaseModel):
     group_id: Optional[int] = None
     calendar_id: Optional[int] = None
     week_start: str
-    body: str = ""
+    # A box left out keeps what it had, so an older page that only knows notes loses nothing.
+    goals: Optional[str] = None
+    schedule: Optional[str] = None
+    body: Optional[str] = None
 
 class PersonalBest(BaseModel):
     user_id: int

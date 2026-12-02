@@ -3643,27 +3643,52 @@ def _week_note_query(db: Session, viewer: User, user_id: Optional[int], group_id
 def list_week_notes(db: Session, viewer: User, user_id: Optional[int] = None, group_id: Optional[int] = None, calendar_id: Optional[int] = None) -> List[dict]:
     query, _, _, _ = _week_note_query(db, viewer, user_id, group_id, calendar_id)
     rows = query.order_by(WeekNote.week_start.asc()).all()
-    return [{"week_start": r.week_start, "body": r.body or ""} for r in rows if (r.body or "").strip()]
+    return [_week_note_payload(r) for r in rows if any(_week_note_payload(r)[key].strip() for key in WEEK_NOTE_BOXES)]
 
 
-def save_week_note(db: Session, viewer: User, user_id: Optional[int], group_id: Optional[int], week_start: str, body: str, calendar_id: Optional[int] = None) -> dict:
+# A week has three boxes. "body" is the notes box: it was the only one before goals and schedule.
+WEEK_NOTE_BOXES = ("goals", "schedule", "body")
+
+
+def _week_note_payload(row: WeekNote) -> dict:
+    return {"week_start": row.week_start, "goals": row.goals or "", "schedule": row.schedule or "", "body": row.body or ""}
+
+
+def save_week_note(
+    db: Session,
+    viewer: User,
+    user_id: Optional[int],
+    group_id: Optional[int],
+    week_start: str,
+    body: Optional[str],
+    calendar_id: Optional[int] = None,
+    goals: Optional[str] = None,
+    schedule: Optional[str] = None,
+) -> dict:
+    """Save a week's goals, schedule, and notes. A box left as None keeps what it had."""
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", week_start or ""):
         raise HTTPException(status_code=400, detail="week_start must be YYYY-MM-DD.")
     query, uid, gid, cid = _week_note_query(db, viewer, user_id, group_id, calendar_id)
     row = query.filter(WeekNote.week_start == week_start).first()
-    text_body = body or ""
-    if not text_body.strip():
+    boxes = {
+        "goals": goals if goals is not None else (row.goals if row else ""),
+        "schedule": schedule if schedule is not None else (row.schedule if row else ""),
+        "body": body if body is not None else (row.body if row else ""),
+    }
+    boxes = {key: value or "" for key, value in boxes.items()}
+    if not any(value.strip() for value in boxes.values()):
         if row:
             db.delete(row)
             db.commit()
-        return {"week_start": week_start, "body": ""}
+        return {"week_start": week_start, "goals": "", "schedule": "", "body": ""}
     if not row:
         row = WeekNote(gym_id=viewer.gym_id, user_id=uid, group_id=gid, calendar_id=cid, week_start=week_start)
         db.add(row)
-    row.body = text_body
+    for key, value in boxes.items():
+        setattr(row, key, value)
     row.updated_by = viewer.id
     db.commit()
-    return {"week_start": week_start, "body": row.body}
+    return _week_note_payload(row)
 
 
 PHASE_COLORS = ("#2f6fed", "#c2410c", "#15803d", "#7c3aed", "#b45309", "#0e7490", "#be185d", "#4d7c0f")
@@ -3707,7 +3732,15 @@ def _phase_fields(db: Session, query, body, ignore_id: Optional[int] = None) -> 
     if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
         used = query.count()
         color = PHASE_COLORS[used % len(PHASE_COLORS)]
-    return {"name": name[:120], "notes": body.notes or "", "color": color.lower(), "start_date": start, "end_date": end}
+    return {
+        "name": name[:120],
+        "goals": getattr(body, "goals", "") or "",
+        "schedule": getattr(body, "schedule", "") or "",
+        "notes": body.notes or "",
+        "color": color.lower(),
+        "start_date": start,
+        "end_date": end,
+    }
 
 
 def create_phase(db: Session, viewer: User, body) -> Phase:
@@ -4710,7 +4743,8 @@ def schedule_for_athlete(
     return rows
 
 
-def write_athlete_note(db: Session, user: User, workout_id: int, note: str) -> WorkoutSession:
+def athlete_note_session(db: Session, user: User, workout_id: int) -> WorkoutSession:
+    """The athlete's session on one of their workouts, started if they have none yet."""
     if "athlete" not in user.roles and (user.role or "") not in ("athlete", "student"):
         raise HTTPException(status_code=403, detail="Only an athlete can write a note on their workout.")
     clauses = [_athlete_rows_clause(user)]
@@ -4727,10 +4761,15 @@ def write_athlete_note(db: Session, user: User, workout_id: int, note: str) -> W
         WorkoutSession.user_id == user.id
     ).order_by(desc(WorkoutSession.id)).first()
     if not session:
-        session = WorkoutSession(workout_id=workout_id, user_id=user.id, athlete_note=note.strip())
+        session = WorkoutSession(workout_id=workout_id, user_id=user.id, athlete_note="")
         db.add(session)
-    else:
-        session.athlete_note = note.strip()
+        db.flush()
+    return session
+
+
+def write_athlete_note(db: Session, user: User, workout_id: int, note: str) -> WorkoutSession:
+    session = athlete_note_session(db, user, workout_id)
+    session.athlete_note = note.strip()
     db.commit()
     db.refresh(session)
     return session

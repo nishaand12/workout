@@ -45,7 +45,10 @@ from app.schemas import (
     CalendarCreate, CalendarUpdate, CalendarResponse,
 )
 from app import crud
+from app import journal
+from app import notify
 from app import teambuildr
+from app.schemas import ExerciseNoteWrite, SessionMessageWrite, NotificationsRead, NotificationSettingsWrite
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +124,15 @@ def ensure_schema_migrations():
         ncols = {c["name"] for c in inspector.get_columns("week_notes")}
         if "calendar_id" not in ncols:
             statements.append("ALTER TABLE week_notes ADD COLUMN calendar_id INTEGER")
+        for name in ("goals", "schedule"):
+            if name not in ncols:
+                statements.append(f"ALTER TABLE week_notes ADD COLUMN {name} TEXT DEFAULT ''")
+
+    if "phases" in tables:
+        pcols = {c["name"] for c in inspector.get_columns("phases")}
+        for name in ("goals", "schedule"):
+            if name not in pcols:
+                statements.append(f"ALTER TABLE phases ADD COLUMN {name} TEXT DEFAULT ''")
 
     if "workout_sessions" in tables:
         scols = {c["name"] for c in inspector.get_columns("workout_sessions")}
@@ -756,7 +768,7 @@ def log_set(
     ).first()
     if not in_workout:
         raise HTTPException(status_code=400, detail="That exercise is not in this session's workout.")
-    return crud.log_or_update_set(
+    saved = crud.log_or_update_set(
         db=db,
         session_id=session_id,
         workout_exercise_id=workout_exercise_id,
@@ -767,6 +779,111 @@ def log_set(
         rest_seconds=rest_seconds,
         details=details,
     )
+    # Only the athlete's own entries tell their coach anything: a coach logging for them does not.
+    if session.user_id == current_user.id:
+        category = ((in_workout.exercise.category if in_workout.exercise else "") or "").lower()
+        if category.startswith("question"):
+            if completed:
+                notify.questionnaire_done(db, current_user, session, in_workout, details)
+        elif weight > 0:
+            notify.pr_check(db, current_user, session, in_workout)
+        db.refresh(saved)
+    return saved
+
+
+@app.put("/api/sessions/{session_id}/exercise-notes")
+def save_exercise_note(
+    session_id: int,
+    body: ExerciseNoteWrite,
+    db: Session = Depends(get_db),
+    current_user: crud.User = Depends(require_auth),
+):
+    """The athlete's note on one exercise that day. Empty text clears it. Their coach reads it too."""
+    note = journal.save_exercise_note(db, current_user, session_id, body.workout_exercise_id, body.body)
+    session = crud.get_session_details(db, session_id)
+    if note["changed"] and session and session.user_id == current_user.id:
+        key = f"exnote:{session_id}:{body.workout_exercise_id}"
+        if note["body"]:
+            notify.athlete_wrote(
+                db, current_user, note["body"], note.get("exercise_name") or "an exercise", key,
+                {"session_id": session_id, "workout_id": session.workout_id},
+            )
+        else:
+            notify.note_cleared(db, current_user, key)
+    return {"workout_exercise_id": note["workout_exercise_id"], "body": note["body"]}
+
+
+@app.post("/api/sessions/{session_id}/messages")
+def post_session_message(
+    session_id: int,
+    body: SessionMessageWrite,
+    db: Session = Depends(get_db),
+    current_user: crud.User = Depends(require_auth),
+):
+    """Write in a workout's thread: the athlete's note to their coach, or the coach's reply."""
+    session, message = journal.reply(db, current_user, session_id, body.body)
+    owner = crud.get_user(db, session.user_id) if session.user_id else None
+    if message and owner:
+        where = session.workout.title if session.workout else ""
+        data = {"session_id": session.id, "workout_id": session.workout_id}
+        if current_user.id == owner.id:
+            notify.athlete_wrote(db, owner, message.body, where, f"msg:{message.id}", data)
+        else:
+            notify.coach_replied(db, current_user, owner, message.body, where, message.id, data)
+    return {"session_id": session.id, "messages": journal.thread(session, current_user, owner)}
+
+
+@app.get("/api/exercise-history")
+def exercise_history(
+    exercise_id: int = Query(...),
+    user_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: crud.User = Depends(require_auth),
+):
+    """Every day an athlete logged one exercise, with the sets and the note from that day."""
+    return journal.exercise_history(db, current_user, exercise_id, user_id=user_id)
+
+
+@app.get("/api/notes/feed")
+def notes_feed(
+    mine: bool = Query(False),
+    calendar_id: Optional[int] = Query(None),
+    user_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: crud.User = Depends(require_auth),
+):
+    """Exercise notes, workout threads, and journal entries: an athlete's own, or a coach's athletes'."""
+    return journal.feed(db, current_user, mine=mine, calendar_id=calendar_id, user_id=user_id)
+
+
+@app.get("/api/notifications")
+def list_notifications(db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return notify.listing(db, current_user)
+
+
+@app.get("/api/notifications/unread")
+def unread_notifications(db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return {"unread": notify.unread_count(db, current_user)}
+
+
+@app.post("/api/notifications/read")
+def read_notifications(body: NotificationsRead, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return notify.mark_read(db, current_user, ids=body.ids, everything=body.all)
+
+
+@app.get("/api/notifications/settings")
+def get_notification_settings(db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return notify.settings_payload(db, current_user)
+
+
+@app.put("/api/notifications/settings")
+def save_notification_settings(
+    body: NotificationSettingsWrite,
+    db: Session = Depends(get_db),
+    current_user: crud.User = Depends(require_auth),
+):
+    notify.save_prefs(db, current_user, body.prefs)
+    return notify.settings_payload(db, current_user)
 
 @app.put("/api/sessions/{session_id}/duration", response_model=WorkoutSessionResponse)
 def set_session_duration(
@@ -1280,7 +1397,13 @@ def create_gym_item(
     db: Session = Depends(get_db),
     current_user: crud.User = Depends(require_auth),
 ):
-    return crud.create_gym_item(db, current_user, body.kind, body.body)
+    item = crud.create_gym_item(db, current_user, body.kind, body.body)
+    # An athlete's journal entry is for their coach to read, so it is a note like any other.
+    entry = item["body"] if isinstance(item.get("body"), dict) else {}
+    if item["kind"] == "journal" and journal.entry_shared(entry, current_user):
+        text = "\n".join(part for part in (str(entry.get("title") or ""), str(entry.get("body") or "")) if part.strip())
+        notify.athlete_wrote(db, current_user, text, "", f"journal:{item['id']}", {"item_id": item["id"]}, journal=True)
+    return item
 
 @app.put("/api/gym/items/{item_id}", response_model=GymSavedItem)
 def update_gym_item(
@@ -1416,7 +1539,10 @@ def save_week_note(
     db: Session = Depends(get_db),
     current_user: crud.User = Depends(require_auth),
 ):
-    return crud.save_week_note(db, current_user, body.user_id, body.group_id, body.week_start, body.body, calendar_id=body.calendar_id)
+    return crud.save_week_note(
+        db, current_user, body.user_id, body.group_id, body.week_start, body.body,
+        calendar_id=body.calendar_id, goals=body.goals, schedule=body.schedule,
+    )
 
 # Phases: a named run of days on one calendar, such as a four-week strength phase.
 @app.get("/api/calendar/phases", response_model=List[PhaseResponse])
@@ -1527,7 +1653,12 @@ def my_schedule(
 
 @app.post("/api/my/note", response_model=ScheduleItem)
 def my_note(body: AthleteNoteRequest, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
-    session = crud.write_athlete_note(db, current_user, body.workout_id, body.note)
+    session, message = journal.athlete_message(db, current_user, body.workout_id, body.note)
+    if message:
+        notify.athlete_wrote(
+            db, current_user, message.body, session.workout.title if session.workout else "", f"msg:{message.id}",
+            {"session_id": session.id, "workout_id": session.workout_id},
+        )
     rows = crud.schedule_for_athlete(db, current_user, workout_id=session.workout_id)
     match = next((row for row in rows if row["workout_id"] == session.workout_id), None)
     if not match:

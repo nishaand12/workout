@@ -23,4 +23,12 @@ class Settings:
         email.strip().lower() for email in os.getenv("SUPER_ADMIN_EMAILS", "").split(",") if email.strip()
     )
 
+    # Notification emails go through Resend (resend.com). Leave these unset and no email is
+    # sent; the in-app notifications still work.
+    RESEND_API_KEY: str = os.getenv("RESEND_API_KEY", "").strip()
+    # The From line, on a domain verified with Resend: "wourkout <notifications@yourdomain.com>".
+    NOTIFY_FROM_EMAIL: str = os.getenv("NOTIFY_FROM_EMAIL", "").strip()
+    # Where the app lives, for the link at the foot of each email.
+    APP_URL: str = os.getenv("APP_URL", "").strip().rstrip("/")
+
 settings = Settings()
