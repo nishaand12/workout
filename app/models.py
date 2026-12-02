@@ -349,6 +349,10 @@ class WorkoutSession(Base):
     workout = relationship("Workout", back_populates="sessions")
     user = relationship("User", back_populates="sessions")
     set_logs = relationship("SetLog", back_populates="session", cascade="all, delete-orphan")
+    exercise_notes = relationship("ExerciseNote", cascade="all, delete-orphan")
+    messages = relationship(
+        "SessionMessage", cascade="all, delete-orphan", order_by="SessionMessage.id"
+    )
 
 class SetLog(Base):
     __tablename__ = "set_logs"
@@ -366,6 +370,62 @@ class SetLog(Base):
 
     session = relationship("WorkoutSession", back_populates="set_logs")
     workout_exercise = relationship("WorkoutExercise", back_populates="set_logs")
+
+class ExerciseNote(Base):
+    """What an athlete wrote about one exercise on one day. Their coach reads it too."""
+    __tablename__ = "exercise_notes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    session_id = Column(Integer, ForeignKey("workout_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    workout_exercise_id = Column(Integer, ForeignKey("workout_exercises.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    # The library exercise, so history finds the note wherever the exercise was programmed.
+    exercise_id = Column(Integer, ForeignKey("exercises.id", ondelete="CASCADE"), nullable=False, index=True)
+    body = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class SessionMessage(Base):
+    """One message in the thread on a workout: the athlete's note to their coach, and the replies."""
+    __tablename__ = "session_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    session_id = Column(Integer, ForeignKey("workout_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    author_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    body = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    author = relationship("User", foreign_keys=[author_id])
+
+
+class Notification(Base):
+    """Something one person should know about: a note, a questionnaire, a PR, a reply."""
+    __tablename__ = "notifications"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)  # who is told
+    kind = Column(String(24), nullable=False, index=True)  # note, questionnaire, pr, reply
+    athlete_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
+    title = Column(String(255), default="")
+    body = Column(Text, default="")
+    flagged = Column(Boolean, default=False, nullable=False)
+    data = Column(Text, default="")  # JSON: where it points
+    # One row per thing that happened. A later edit to the same thing updates the row.
+    dedupe_key = Column(String(120), nullable=True, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    read_at = Column(DateTime, nullable=True)
+    emailed_at = Column(DateTime, nullable=True)
+
+
+class NotificationSetting(Base):
+    """One coach's choices: which notifications, about whom, and whether by email too."""
+    __tablename__ = "notification_settings"
+
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    prefs = Column(Text, default="")  # JSON
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
 
 class PersonalRecord(Base):
     __tablename__ = "personal_records"
@@ -402,6 +462,9 @@ class WeekNote(Base):
     group_id = Column(Integer, ForeignKey("groups.id", ondelete="CASCADE"), nullable=True, index=True)
     calendar_id = Column(Integer, ForeignKey("calendars.id", ondelete="CASCADE"), nullable=True, index=True)
     week_start = Column(String(10), nullable=False, index=True)  # YYYY-MM-DD, a Sunday
+    # Three boxes for the week: goals, schedule, and notes (body).
+    goals = Column(Text, default="")
+    schedule = Column(Text, default="")
     body = Column(Text, default="")
     updated_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -416,6 +479,9 @@ class Phase(Base):
     group_id = Column(Integer, ForeignKey("groups.id", ondelete="CASCADE"), nullable=True, index=True)
     calendar_id = Column(Integer, ForeignKey("calendars.id", ondelete="CASCADE"), nullable=True, index=True)
     name = Column(String(120), nullable=False)
+    # Three boxes, shown as three columns above the weeks the phase covers.
+    goals = Column(Text, default="")
+    schedule = Column(Text, default="")
     notes = Column(Text, default="")
     color = Column(String(16), default="")
     start_date = Column(String(10), nullable=False, index=True)  # YYYY-MM-DD, inclusive

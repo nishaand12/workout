@@ -349,6 +349,13 @@ const state = {
   weekNotes: {},
   questionBank: [],
   phases: {},
+  weekExtra: {},
+  // Notifications, and what athletes have written (their own view, the coach's, and Build's rail).
+  notif: { unread: 0, items: [], loaded: false, open: false },
+  myNotes: { items: [], at: 0, loaded: false, loading: false },
+  coachNotes: { items: [], at: 0, loaded: false, loading: false },
+  panelNotes: { key: "", loading: false, items: [] },
+  replyDrafts: {},
   phaseDraft: null,
   phaseMiniStart: null,
   weekNotesFolded: readFoldedWeeks(),
@@ -724,7 +731,7 @@ function render() {
   try {
     root.innerHTML = nav() + '<div class="shell">' + body() + "</div>" + toastHtml + modalHtml();
     // The editor first: the swap search hangs off the exercise name inside it.
-    placeEditorPop();
+    placeEditorPop(true);
     placeSearchPop();
     if (chainScrollTop) {
       const chainBox = document.querySelector(".editor.chain-box");
@@ -794,10 +801,15 @@ function placeSearchPop() {
   pop.classList.add("is-placed");
 }
 
-function placeEditorPop() {
+// Where the open edit box was put, and where its exercise's row was then. A redraw of the same
+// box keeps it at that spot beside the row, so a change inside it (one more set makes it wider)
+// never moves the buttons out from under the pointer. Scrolling still carries it with the row.
+let editorPin = null;
+function placeEditorPop(keep) {
   const pop = document.querySelector(".editor.build-editor");
   const box = state.editor ? null : state.chainBox;
-  if (!pop || !(state.editor || box)) return;
+  if (!pop || !(state.editor || box)) { editorPin = null; return; }
+  const pinKey = box ? "chain|" + box.date + "|" + box.instance : state.editor.day + "|" + state.editor.id;
   const day = document.querySelector('.day[data-day="' + (box ? box.date : state.editor.day) + '"]');
   const row = !day ? null : box
     ? Array.from(day.querySelectorAll("[data-chain-instance]")).find((el) => el.dataset.chainInstance === box.instance)
@@ -820,8 +832,19 @@ function placeEditorPop() {
   if (left + pw > vw - margin) left = column.left - gap - pw;
   if (left < margin) left = Math.max(margin, Math.min(vw - margin - pw, rect.left));
   let top = rect.top - 8;
-  if (top + ph > vh - margin) top = vh - margin - ph;
-  if (top < minTop) top = minTop;
+  if (keep && editorPin && editorPin.key === pinKey) {
+    // Same box, redrawn or scrolled: hold its corner against the row, and only pull it back
+    // if it would leave the window.
+    left = editorPin.left + (column.left - editorPin.columnLeft);
+    top = editorPin.top + (rect.top - editorPin.rowTop);
+    left = Math.max(margin, Math.min(left, vw - margin - pw));
+    top = Math.min(top, vh - margin - ph);
+    if (top < minTop) top = minTop;
+  } else {
+    if (top + ph > vh - margin) top = vh - margin - ph;
+    if (top < minTop) top = minTop;
+    editorPin = { key: pinKey, left, top, columnLeft: column.left, rowTop: rect.top };
+  }
   pop.style.left = Math.round(left) + "px";
   pop.style.top = Math.round(top) + "px";
   pop.classList.add("is-placed");
@@ -843,6 +866,8 @@ function land(user) {
     state.view = "join";
     return;
   }
+  // Every way in passes through here: signing in, coming back with a saved sign-in, switching view.
+  startNotifications();
   if (state.role === "admin") state.view = "admin";
   else if (state.role === "coach") state.view = "squad";
   else {
@@ -1569,8 +1594,11 @@ async function loadWeekNotes(targetId, query) {
   try {
     const rows = await api("GET", "/api/calendar/week-notes" + query);
     const notes = state.weekNotes[targetId] || (state.weekNotes[targetId] = {});
+    const extra = state.weekExtra[targetId] || (state.weekExtra[targetId] = {});
     (rows || []).forEach((row) => {
-      if (!weekNoteTimers[targetId + "|" + row.week_start]) notes[row.week_start] = row.body || "";
+      if (weekNoteTimers[targetId + "|" + row.week_start]) return;
+      notes[row.week_start] = row.body || "";
+      extra[row.week_start] = { goals: row.goals || "", schedule: row.schedule || "" };
     });
     if (state.view === "build" && state.athleteId === targetId) render();
   } catch (err) {
@@ -1579,6 +1607,18 @@ async function loadWeekNotes(targetId, query) {
 }
 function weekNote(week, targetId = state.athleteId) {
   return ((state.weekNotes[targetId] || {})[week]) || "";
+}
+// A week has three boxes: goals, schedule, and notes. Notes is the one weeks always had.
+const WEEK_BOXES = [["goals", "Goals"], ["schedule", "Schedule"], ["notes", "Notes"]];
+function weekBox(week, box, targetId = state.athleteId) {
+  if (box === "notes") return weekNote(week, targetId);
+  return (((state.weekExtra[targetId] || {})[week]) || {})[box] || "";
+}
+function weekHasText(week, targetId = state.athleteId) {
+  return WEEK_BOXES.some(([box]) => weekBox(week, box, targetId).trim());
+}
+function weekBoxFocus(week, box) {
+  return (box === "notes" ? "week-note-" : "week-" + box + "-") + week;
 }
 function readFoldedWeeks() {
   try {
@@ -1590,7 +1630,7 @@ function readFoldedWeeks() {
 function weekNoteOpen(week, targetId = state.athleteId) {
   const key = targetId + "|" + week;
   if (key in state.weekNotesFolded) return !state.weekNotesFolded[key];
-  return !!weekNote(week, targetId).trim() || weekPhaseNotes(week, targetId).length > 0;
+  return weekHasText(week, targetId) || weekPhaseNotes(week, targetId).length > 0;
 }
 function toggleWeekNote(week, ev) {
   if (ev) ev.stopPropagation();
@@ -1601,10 +1641,16 @@ function toggleWeekNote(week, ev) {
   if (!open) state.pendingFocus = "week-note-" + week;
   render();
 }
-function setWeekNote(week, value) {
+function setWeekNote(week, value, box) {
   const targetId = state.athleteId;
-  const notes = state.weekNotes[targetId] || (state.weekNotes[targetId] = {});
-  notes[week] = value;
+  if (box === "goals" || box === "schedule") {
+    const extra = state.weekExtra[targetId] || (state.weekExtra[targetId] = {});
+    extra[week] = Object.assign({ goals: "", schedule: "" }, extra[week]);
+    extra[week][box] = value;
+  } else {
+    const notes = state.weekNotes[targetId] || (state.weekNotes[targetId] = {});
+    notes[week] = value;
+  }
   const key = targetId + "|" + week;
   clearTimeout(weekNoteTimers[key]);
   weekNoteTimers[key] = setTimeout(() => saveWeekNote(targetId, week), WEEK_NOTE_SAVE_MS);
@@ -1621,8 +1667,12 @@ function blurWeekNote(week) {
   flushWeekNote(week);
   const targetId = state.athleteId;
   setTimeout(() => {
-    const again = document.querySelector(`[data-focus="week-note-${week}"]`);
-    if (again && document.activeElement === again) return;
+    // Moving between the week's three boxes is not a click-away.
+    const stillIn = WEEK_BOXES.some(([box]) => {
+      const again = document.querySelector(`[data-focus="${weekBoxFocus(week, box)}"]`);
+      return again && document.activeElement === again;
+    });
+    if (stillIn) return;
     if (state.athleteId !== targetId || !weekNoteOpen(week, targetId)) return;
     // A week showing its phase's notes stays open; only the coach folds it.
     if (weekPhaseNotes(week, targetId).length) return;
@@ -1637,26 +1687,46 @@ async function saveWeekNote(targetId, week) {
   const target = weekNoteTarget(targetId);
   if (!target) return;
   try {
-    await api("PUT", "/api/calendar/week-notes", Object.assign({ week_start: week, body: weekNote(week, targetId) }, target));
+    await api("PUT", "/api/calendar/week-notes", Object.assign({
+      week_start: week,
+      goals: weekBox(week, "goals", targetId),
+      schedule: weekBox(week, "schedule", targetId),
+      body: weekNote(week, targetId)
+    }, target));
   } catch (err) {
     console.error("Failed to save week note:", err);
     toast("Week note did not save");
   }
 }
 function weekNoteHtml(week) {
-  const text = weekNote(week);
   const open = weekNoteOpen(week);
   const phaseNotes = weekPhaseNotes(week);
-  const preview = (text.trim() || (phaseNotes[0] ? phaseNotes[0].name + ": " + phaseNotes[0].notes.trim() : "")).split("\n")[0];
-  const toggle = `<button type="button" class="week-note-toggle" aria-expanded="${open ? "true" : "false"}" onclick="toggleWeekNote('${week}', event)">${open ? "▾ Notes" : (text.trim() || phaseNotes.length) ? "▸ Notes" : "+ Notes"}</button>`;
+  const hasText = weekHasText(week);
+  const firstBox = WEEK_BOXES.map(([box]) => weekBox(week, box).trim()).find(Boolean) || "";
+  const firstPhase = phaseNotes[0] ? phaseNotes[0].name + ": " + (WEEK_BOXES.map(([box]) => String(phaseNotes[0][box] || "").trim()).find(Boolean) || "") : "";
+  const preview = (firstBox || firstPhase).split("\n")[0];
+  const toggle = `<button type="button" class="week-note-toggle" aria-expanded="${open ? "true" : "false"}" onclick="toggleWeekNote('${week}', event)">${open ? "▾ Notes" : (hasText || phaseNotes.length) ? "▸ Notes" : "+ Notes"}</button>`;
   if (!open) return `${toggle}${preview ? `<span class="week-note-preview">${esc(preview)}</span>` : ""}`;
-  // The phase's notes sit above the week's own. They are edited once, in the Programming builder.
-  const fromPhase = phaseNotes.map((p) => `<div class="phase-note" style="border-left-color:${esc(p.color)}" onclick="event.stopPropagation()">
-      <div class="phase-note-h"><b>${esc(p.name)}</b><span>Phase notes</span><button type="button" class="week-note-toggle" onclick="openPhase(${p.id}, event)">Edit</button></div>
-      <div class="phase-note-body">${esc(p.notes.trim())}</div>
-    </div>`).join("");
-  return `${toggle}<span class="week-note-private">Coaches only</span>${fromPhase}
-    <textarea class="week-note" data-focus="week-note-${week}" rows="${Math.min(8, Math.max(2, text.split("\n").length))}" placeholder="Programming notes for this week. Athletes never see these." oninput="setWeekNote('${week}', this.value)" onblur="blurWeekNote('${week}')" onclick="event.stopPropagation()">${esc(text)}</textarea>`;
+  // Three columns: goals, schedule, notes. In each, the phase's text sits above the week's own.
+  // The phase's text is edited once, in the Programming builder.
+  const placeholders = {
+    goals: "Goals for this week",
+    schedule: "Schedule for this week",
+    notes: "Programming notes for this week. Athletes never see these."
+  };
+  const columns = WEEK_BOXES.map(([box, label]) => {
+    const text = weekBox(week, box);
+    const fromPhase = phaseNotes.filter((p) => String(p[box] || "").trim()).map((p) => `<div class="phase-note" style="border-left-color:${esc(p.color)}">
+        <div class="phase-note-h"><b>${esc(p.name)}</b><span>Phase</span><button type="button" class="week-note-toggle" onclick="openPhase(${p.id}, event)">Edit</button></div>
+        <div class="phase-note-body">${esc(String(p[box]).trim())}</div>
+      </div>`).join("");
+    const cls = box === "notes" ? "week-note" : "week-note week-note-" + box;
+    return `<div class="week-box" onclick="event.stopPropagation()">
+        <div class="week-box-h">${label}</div>${fromPhase}
+        <textarea class="${cls}" data-focus="${weekBoxFocus(week, box)}" aria-label="${label} for this week" rows="${Math.min(8, Math.max(2, text.split("\n").length))}" placeholder="${placeholders[box]}" oninput="setWeekNote('${week}', this.value, '${box}')" onblur="blurWeekNote('${week}')">${esc(text)}</textarea>
+      </div>`;
+  }).join("");
+  return `${toggle}<span class="week-note-private">Coaches only</span><div class="week-boxes">${columns}</div>`;
 }
 
 function syncFromGymContext() {
@@ -2016,6 +2086,7 @@ function nav() {
     <nav class="nav-links">${links}</nav>
     <div class="spacer"></div>
     ${heldRoles(user).length > 1 ? `<div class="role-switch">${heldRoles(user).map((r) => `<button type="button" class="${state.role === r ? "on" : ""}" onclick="switchRole('${r}')">${esc(r)}</button>`).join("")}</div>` : ""}
+    ${bellHtml()}
     <div class="nav-profile">
       <div class="nav-avatar" style="background:${avatarBg}">${initial}</div>
       <div class="nav-user-info">
@@ -2240,11 +2311,14 @@ function goTool(view) {
   if (view === "whiteboard" && state.boardAthlete) loadCalendarSchedule(state.boardAthlete);
 }
 
+const RAIL_SVG = (paths) => `<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
 const BUILD_PANELS = [
   ["library", "▤", "Exercise library"],
-  ["prs", "★", "PRs & goals"],
+  // A trophy: the best set each athlete on this calendar has logged, and their goals.
+  ["prs", RAIL_SVG('<path d="M7 4h10v5a5 5 0 0 1-10 0zM7 6H4v1.5A3.5 3.5 0 0 0 7.5 11M17 6h3v1.5a3.5 3.5 0 0 1-3.5 3.5M12 14v3.5M8.5 20h7M10 17.5h4"/>'), "Maxes / PRs"],
   ["history", "↺", "Action history"],
-  ["phases", "▦", "Programming builder"]
+  ["phases", "▦", "Programming builder"],
+  ["journal", RAIL_SVG('<path d="M6.5 3.5h11a1.5 1.5 0 0 1 1.5 1.5v14a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 19V5a1.5 1.5 0 0 1 1.5-1.5zM9 8h6M9 12h6M9 16h3.5"/>'), "Journal"]
 ];
 function leftRail() {
   return `<aside class="rail">
@@ -2258,6 +2332,8 @@ function toggleBuildPanel(key) {
   if (state.buildPanel === "library" && !state.serverExercises.length) loadExercises();
   if (state.buildPanel !== "phases") state.phaseDraft = null;
   else state.phaseMiniStart = null;
+  // Opening the journal reads it again: an athlete may have written since.
+  if (state.buildPanel === "journal") state.panelNotes = { key: "", loading: false, items: [] };
   render();
 }
 function buildPanelHtml() {
@@ -2267,6 +2343,7 @@ function buildPanelHtml() {
   if (panel[0] === "library") inner = libraryPanelHtml();
   else if (panel[0] === "prs") inner = prsPanelHtml();
   else if (panel[0] === "phases") inner = phasesPanelHtml();
+  else if (panel[0] === "journal") inner = journalPanelHtml();
   else inner = historyPanelHtml();
   return `<aside class="build-panel" data-panel="${panel[0]}" aria-label="${panel[2]}">
     <div class="bp-head"><strong>${panel[2]}</strong><button type="button" class="iconbtn" aria-label="Close panel" onclick="toggleBuildPanel('${panel[0]}')">✕</button></div>
@@ -2413,7 +2490,7 @@ function weekPhases(week, targetId = state.athleteId) {
   return phasesFor(targetId).filter((p) => p.start_date <= end && p.end_date >= week);
 }
 function weekPhaseNotes(week, targetId = state.athleteId) {
-  return weekPhases(week, targetId).filter((p) => String(p.notes || "").trim());
+  return weekPhases(week, targetId).filter((p) => WEEK_BOXES.some(([box]) => String(p[box] || "").trim()));
 }
 function phaseDate(date) {
   const d = new Date(date + "T12:00:00");
@@ -2478,7 +2555,7 @@ function openPhase(id, ev) {
   if (!p) return;
   state.buildPanel = "phases";
   state.preview = null;
-  state.phaseDraft = { id: p.id, name: p.name, notes: p.notes || "", color: p.color, start: p.start_date, end: p.end_date };
+  state.phaseDraft = { id: p.id, name: p.name, goals: p.goals || "", schedule: p.schedule || "", notes: p.notes || "", color: p.color, start: p.start_date, end: p.end_date };
   const first = phaseMiniStart();
   if (p.start_date < first || p.start_date > addDays(first, PHASE_MINI_WEEKS * 7 - 1)) state.phaseMiniStart = sundayOf(p.start_date);
   state.pendingFocus = "phase-name";
@@ -2548,7 +2625,7 @@ function pickPhaseRange(a, b, dragged) {
     draft.start = start;
     draft.end = end;
   } else {
-    state.phaseDraft = { id: null, name: "", notes: "", color: nextPhaseColor(), start, end };
+    state.phaseDraft = { id: null, name: "", goals: "", schedule: "", notes: "", color: nextPhaseColor(), start, end };
   }
   state.pendingFocus = "phase-name";
   render();
@@ -2566,7 +2643,7 @@ async function savePhaseDraft() {
   const target = weekNoteTarget(state.athleteId);
   if (!target) { toast("Pick a calendar first"); return; }
   const targetId = state.athleteId;
-  const body = Object.assign({ name, notes: draft.notes || "", color: draft.color || "", start_date: draft.start, end_date: draft.end }, target);
+  const body = Object.assign({ name, goals: draft.goals || "", schedule: draft.schedule || "", notes: draft.notes || "", color: draft.color || "", start_date: draft.start, end_date: draft.end }, target);
   try {
     const saved = draft.id
       ? await api("PUT", "/api/calendar/phases/" + draft.id, body)
@@ -2641,7 +2718,10 @@ function phaseFormHtml() {
     ${clash ? `<div class="ph-warn">These days overlap ${esc(clash.name)}. Drag a range that is free.</div>` : ""}
     <label>Phase name<input type="text" data-focus="phase-name" maxlength="120" autocomplete="off" placeholder="4 week strength phase" value="${esc(draft.name)}" oninput="state.phaseDraft.name=this.value"></label>
     <div class="ph-swatches" role="group" aria-label="Phase colour">${swatches}</div>
-    <label>Phase notes<textarea data-focus="phase-notes" rows="4" placeholder="Goals, loading, what to watch. These show above the weekly notes of every week in the phase." oninput="state.phaseDraft.notes=this.value">${esc(draft.notes)}</textarea></label>
+    <label>Goals<textarea data-focus="phase-goals" rows="3" placeholder="What this phase is for." oninput="state.phaseDraft.goals=this.value">${esc(draft.goals || "")}</textarea></label>
+    <label>Schedule<textarea data-focus="phase-schedule" rows="3" placeholder="Training days, testing, time off." oninput="state.phaseDraft.schedule=this.value">${esc(draft.schedule || "")}</textarea></label>
+    <label>Notes<textarea data-focus="phase-notes" rows="3" placeholder="Loading, what to watch." oninput="state.phaseDraft.notes=this.value">${esc(draft.notes || "")}</textarea></label>
+    <div class="bp-note">Each box shows in its own column above every week in the phase.</div>
     <div class="ph-actions">
       <button type="submit" class="ph-save">${draft.id ? "Save phase" : "Add phase"}</button>
       <button type="button" class="ghost" onclick="cancelPhaseDraft()">Cancel</button>
@@ -2662,7 +2742,7 @@ function phasesPanelHtml() {
       </button>
     </div>`).join("");
   return `<div class="bp-tools">
-      <div class="bp-note">Group weeks into phases. A phase colours its week banners in the calendar and its notes show above each week's notes. Athletes never see phases.</div>
+      <div class="bp-note">Group weeks into phases. A phase colours its week banners in the calendar, and its goals, schedule, and notes show above each week's own. Athletes never see phases.</div>
       <div class="ph-nav">
         <button type="button" class="ghost" aria-label="Earlier weeks" onclick="shiftPhaseMini(-4)">‹</button>
         <span>${esc(phaseDate(first))} – ${esc(phaseDate(last))}</span>
@@ -3252,7 +3332,7 @@ function chainMemberEditHtml(date, it, index) {
   }
   const label = it.type === "circuit" ? "Rounds" : "Sets";
   const stepper = `<span class="sets-label">${label}</span><div class="stepper">
-      <button type="button" aria-label="Fewer ${label.toLowerCase()} for ${esc(it.name)}" onclick="changeSets('${date}','${it.id}',-1)">−</button><b>${it.sets}</b>
+      <button type="button" aria-label="Fewer ${label.toLowerCase()} for ${esc(it.name)}" onclick="changeSets('${date}','${it.id}',-1)">−</button>${setsBox(date, it, label)}
       <button type="button" aria-label="More ${label.toLowerCase()} for ${esc(it.name)}" onclick="changeSets('${date}','${it.id}',1)">+</button>
     </div>`;
   if (it.type === "circuit") {
@@ -4013,7 +4093,7 @@ function setRow(date, it, label) {
     ? `<button type="button" class="pill" aria-label="Copy set 1 onto every set" onclick="fillSetsFromFirst('${date}','${it.id}')">Fill sets</button>`
     : "";
   return `<div class="row sets-row"><span class="sets-label">${label}</span><div class="stepper">
-    <button type="button" aria-label="Fewer ${label}" onclick="changeSets('${date}','${it.id}',-1)">−</button><b>${it.sets}</b>
+    <button type="button" aria-label="Fewer ${label}" onclick="changeSets('${date}','${it.id}',-1)">−</button>${setsBox(date, it, label)}
     <button type="button" aria-label="More ${label}" onclick="changeSets('${date}','${it.id}',1)">+</button>
   </div><span class="hint"># of ${label}: 1–10</span>
   ${fill}
@@ -4117,10 +4197,24 @@ function setLetter(date, id, letter) {
   render();
 }
 function changeSets(date, id, d) {
-  snapshot();
   const it = findItem(date, id);
+  if (!it) return;
+  setSetsCount(date, id, (it.sets || 1) + d);
+}
+// The number between − and + is a box: type the count, or press the buttons.
+function setsBox(date, it, label) {
+  return `<input class="sets-num" type="text" inputmode="numeric" maxlength="2" autocomplete="off" aria-label="Number of ${esc(String(label).toLowerCase())} for ${esc(it.name)}" data-focus="sets-${it.id}" value="${it.sets}" onfocus="this.select()" onchange="setSetsCount('${date}','${it.id}', this.value)" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}">`;
+}
+function setSetsCount(date, id, value) {
+  const it = findItem(date, id);
+  if (!it) return;
+  const typed = parseInt(value, 10);
+  const n = Math.max(1, Math.min(10, isNaN(typed) ? (it.sets || 1) : typed));
+  // Anything that is not a count from 1 to 10 goes back to what it was.
+  if (n === (it.sets || 1)) { render(); return; }
+  snapshot();
   it._set1Session = null;
-  resizeSets(it, (it.sets || 1) + d);
+  resizeSets(it, n);
   refreshFutureCopies(date);
   noteDayEdit(date);
   render();
@@ -5361,12 +5455,19 @@ function athleteOpenPanel() {
     ${ownAthleteSession() && day.workoutId ? noteForm(day.workoutId) : ""}
   </div>`;
 }
+// The note to the coach is a thread: what the athlete sent, the coach's replies, and a box to write more.
 function noteForm(workoutId) {
-  const existing = (state.notesByWorkout && state.notesByWorkout[workoutId]) || "";
+  wantMyNotes();
+  const item = myThreadForWorkout(workoutId);
+  const sent = (state.notesByWorkout && state.notesByWorkout[workoutId]) || "";
+  let thread = "";
+  if (item) thread = `<div class="nt-thread">${messagesHtml(item.messages)}</div>`;
+  else if (sent) thread = `<div class="nt-thread"><div class="nt-msg mine"><div class="nt-msg-h"><b>You</b></div><div class="nt-msg-b">${esc(sent)}</div></div></div>`;
   return `<form class="note-box ui-form" onsubmit="sendAthleteNote(event, ${workoutId}); return false;">
-    <label class="ui-field"><span class="ui-label">Note to your coach</span>
-    <textarea class="textarea" id="athlete-note" placeholder="How did this workout feel?">${esc(existing)}</textarea></label>
-    <div class="ui-inline" style="justify-content:space-between">${existing ? `<p class="ui-hint">Sent: ${esc(existing)}</p>` : "<span></span>"}<button class="btn btn-primary" type="submit">Send note</button></div>
+    ${thread ? `<div class="ui-label">Messages with your coach</div>${thread}` : ""}
+    <label class="ui-field"><span class="ui-label">${thread ? "Write back" : "Note to your coach"}</span>
+    <textarea class="textarea" id="athlete-note" data-focus="athlete-note" data-keep placeholder="${thread ? "Write a message" : "How did this workout feel?"}"></textarea></label>
+    <div class="ui-inline" style="justify-content:space-between"><p class="ui-hint">Your coach is told when you send this, and can reply here.</p><button class="btn btn-primary" type="submit">Send</button></div>
   </form>`;
 }
 function weTracksTime(we) {
@@ -6826,7 +6927,7 @@ function entryItem(aid, date, it) {
   const key = aid + ":" + date + ":" + it.id;
   if (it.type === "note") return `<div class="entry-note">${esc(String(it.note || "").trim() || it.name || "Note")}</div>`;
   if (it.type === "rest") return `<div class="entry-rest">Rest ${esc(String((it.reps && it.reps[0]) || 60).replace(/s$/i, ""))}s</div>`;
-  if (it.type === "circuit") return entryShell(aid, date, it, circuitEntryHtml(aid, date, it));
+  if (it.type === "circuit") return entryShell(aid, date, it, circuitEntryHtml(aid, date, it) + entryExtrasHtml(it));
   if (it.type === "questionnaire") return entryShell(aid, date, it, questionnaireEntryHtml(aid, date, it));
   if (isTextOnlyItem(it)) {
     const done = !!(state.logs[key] && state.logs[key].done);
@@ -6834,7 +6935,7 @@ function entryItem(aid, date, it) {
         ${it.note ? `<div class="preview-copy">${esc(it.note)}</div>` : ""}
         ${athletePlayerHtml(it)}
         <button type="button" class="complete${done ? " done" : ""}" aria-pressed="${done ? "true" : "false"}" onclick="toggleExerciseComplete('${key}','${date}','${it.id}',${it.weId || 0})">${done ? "✓ Completed" : "✓ Complete"}</button>
-      </div>`);
+      </div>${entryExtrasHtml(it)}`);
   }
   const fields = entryColumns(it);
   const rows = Array.from({ length: it.sets || 1 }, (_, i) => {
@@ -6853,7 +6954,7 @@ function entryItem(aid, date, it) {
   const table = `<div class="sets-scroll"><table class="sets"><tr><th>Set</th>${fields.map((field) => `<th>${field[1]}</th>`).join("")}</tr>${rows}</table></div>`;
   const status = entryItemStatus(aid, date, it);
   const allDone = status && status.done >= status.total;
-  return entryShell(aid, date, it, `${athletePlayerHtml(it)}${table}<button class="complete${allDone ? " done" : ""}" type="button" title="Marks every set done with the numbers shown" onclick="completeAllSets('${key}','${date}','${it.id}',${it.weId || 0})">${allDone ? "✓ Completed" : "Complete all sets"}</button>`);
+  return entryShell(aid, date, it, `${athletePlayerHtml(it)}${table}<button class="complete${allDone ? " done" : ""}" type="button" title="Marks every set done with the numbers shown" onclick="completeAllSets('${key}','${date}','${it.id}',${it.weId || 0})">${allDone ? "✓ Completed" : "Complete all sets"}</button>${entryExtrasHtml(it)}`);
 }
 function logCell(key, i, field, value, date, itemId, weId) {
   const log = state.logs[key] || (state.logs[key] = { cells: {}, hydrated: true });
@@ -6999,7 +7100,7 @@ function feedTabs() {
   if (state.role === "athlete") return "";
   const mode = state.feedMode || "athletes";
   const tab = (id, label) => `<button type="button" class="${mode === id ? "on" : ""}" onclick="setFeedMode('${id}')">${label}</button>`;
-  return `<div class="ui-seg" role="tablist">${tab("athletes", "Athlete activity")}${tab("team", "Team feed")}${tab("journal", "My journal")}</div>`;
+  return `<div class="ui-seg" role="tablist">${tab("athletes", "Athlete activity")}${tab("notes", "Athlete notes")}${tab("team", "Team feed")}${tab("journal", "My journal")}</div>`;
 }
 function inFeedWindow(date) {
   if (!state.feedTime || state.feedTime === "all") return true;
@@ -7010,6 +7111,8 @@ function inFeedWindow(date) {
 function feedView() {
   if (state.feedMode === "journal") return journalView();
   if (state.feedMode === "team") return teamView();
+  if (state.feedMode === "notes") return notesFeedView();
+  wantCoachNotes();
   const sessions = (state.gymActivity && state.gymActivity.sessions) || [];
   const rawFeed = sessions.length
     ? sessions.map((s) => [
@@ -7055,30 +7158,28 @@ function feedCard(c, i) {
     s.tonnage ? `<span class="ui-badge">${fmtLoad(s.tonnage)} kg moved</span>` : "",
     s.duration_minutes ? `<span class="ui-badge">${s.duration_minutes} min</span>` : ""
   ].join(" ");
+  // The athlete's note opens a thread; the coach replies right under it.
+  const thread = s.id ? threadFor(s.id) : null;
+  let talk = "";
+  if (thread) talk = threadHtml(thread);
+  else if (c[3]) talk = `<blockquote class="ui-quote">${esc(c[3])}</blockquote>${s.id && s.athlete_note ? replyBoxHtml(s.id, "Reply to " + c[0]) : ""}`;
+  const exerciseNotes = s.id
+    ? (state.coachNotes.items || []).filter((item) => item.kind === "exercise" && item.session_id === s.id)
+        .map((item) => `<div class="nt-exnote"><b>${esc(item.exercise_name)}</b>${esc(item.body)}</div>`).join("")
+    : "";
   return `<article class="ui-feed-row">
     ${uiAvatar(c[0])}
     <div class="ui-feed-main">
       <div class="ui-feed-top"><b>${esc(c[0])}</b><span class="muted">${esc(c[1])}</span><span class="ui-feed-date">${c[2] ? esc(fmtShortDate(c[2])) : ""}</span></div>
       ${badges.trim() ? `<div class="ui-inline" style="margin-top:6px">${badges}</div>` : ""}
-      ${c[3] ? `<blockquote class="ui-quote">${esc(c[3])}</blockquote>` : ""}
-      ${state.comments[i] ? `<div class="ui-reply"><span>Your comment</span>${esc(state.comments[i])}</div>` : ""}
-      <button class="btn btn-ghost btn-sm" type="button" onclick="commentOn(${i})">${state.comments[i] ? "Edit comment" : "Add a comment"}</button>
+      ${exerciseNotes}
+      ${talk}
     </div>
   </article>`;
 }
-function commentOn(i) {
-  openEdit({
-    title: "Edit comment",
-    fields: [{ key: "text", label: "Comment", value: state.comments[i] || "", multiline: true }],
-    onSave: (values) => {
-      state.comments[i] = values.text || "";
-      state.modal = null;
-      toast("Comment saved");
-    }
-  });
-}
 function journalView() {
-  const sub = state.role === "athlete" ? "Private notes for yourself. Your coach does not see these." : "Private notes. Athletes do not see these.";
+  if (state.role === "athlete") return athleteJournalView();
+  const sub = "Private notes. Athletes do not see these.";
   return uiPage(`
     ${uiHead(state.role === "athlete" ? "" : "Coach", "Journal", sub, `${feedTabs()}<button class="btn btn-primary" type="button" onclick="state.modal={type:'journal'};render()">New entry</button>`)}
     ${state.journal.length
@@ -7090,8 +7191,11 @@ async function saveJournalEntry() {
   const body = (state.modal && state.modal.body) || "";
   const date = fmtLong(APP_TODAY);
   try {
-    const row = await createSaved("journal", { title, body, date });
+    // An athlete's entry is shared with their coach. A coach's own journal stays private.
+    const entry = state.role === "athlete" ? { title, body, date, shared: true } : { title, body, date };
+    const row = await createSaved("journal", entry);
     state.journal.unshift({ id: row.id, title, body, date });
+    state.myNotes.at = 0;
     state.feedMode = "journal";
     state.modal = null;
     render();
@@ -10621,6 +10725,9 @@ function modalHtml() {
   if (m.type === "questionnaire") return questionnaireEditorHtml(m);
   if (m.type === "question") return questionEditorHtml(m);
   if (m.type === "chain-scope") return chainScopeHtml(m);
+  if (m.type === "ex-history") return exerciseHistoryHtml(m);
+  if (m.type === "notif-settings") return notificationSettingsHtml(m);
+  if (m.type === "notif-detail") return notificationDetailHtml(m);
   if (m.type === "editor-name") {
     return `<div class="modal-back"><div class="modal" onclick="event.stopPropagation()"><h3>Name this exercise</h3><input class="field" data-focus="editor-name" aria-label="Exercise name" value="${esc(m.name || "")}" oninput="state.modal.name=this.value"><button class="full save" type="button" onclick="acceptEditorName()">Save</button><button class="full" type="button" onclick="dismissEditorName()">Cancel</button></div></div>`;
   }
@@ -10663,7 +10770,7 @@ function modalHtml() {
     return `<div class="modal-back"><div class="modal"><h3>Create New Exercise</h3><input class="field" data-focus="new-ex" placeholder="Exercise name" oninput="state.modal.name=this.value"><button class="full primary" onclick="openNewLibraryExercise(state.modal.date, (state.modal.name||'').trim())">CREATE</button><button class="full" onclick="state.modal=null;render()">CANCEL</button></div></div>`;
   }
   if (m.type === "journal") {
-    return `<div class="modal-back" onclick="if(event.target===this){state.modal=null;render();}"><div class="modal"><h3>Journal entry</h3><div class="modal-body ui-form">${uiField("Title", `<input class="field" data-focus="jtitle" value="${esc(m.title || "")}" oninput="state.modal.title=this.value">`)}${uiField("Entry", `<textarea data-focus="jbody" oninput="state.modal.body=this.value">${esc(m.body || "")}</textarea>`)}</div><div class="modal-foot"><button class="full" onclick="state.modal=null;render()">Cancel</button><button class="full primary" onclick="saveJournalEntry()">Save</button></div></div></div>`;
+    return `<div class="modal-back" onclick="if(event.target===this){state.modal=null;render();}"><div class="modal"><h3>Journal entry</h3>${state.role === "athlete" ? `<div class="modal-sub sub">Your coach can read this.</div>` : ""}<div class="modal-body ui-form">${uiField("Title", `<input class="field" data-focus="jtitle" value="${esc(m.title || "")}" oninput="state.modal.title=this.value">`)}${uiField("Entry", `<textarea data-focus="jbody" oninput="state.modal.body=this.value">${esc(m.body || "")}</textarea>`)}</div><div class="modal-foot"><button class="full" onclick="state.modal=null;render()">Cancel</button><button class="full primary" onclick="saveJournalEntry()">Save</button></div></div></div>`;
   }
   return "";
 }
@@ -10681,14 +10788,28 @@ function saveInfo() {
   render();
 }
 window.addEventListener("resize", () => { if (state.editor || state.chainBox) placeEditorPop(); if (state.searchDay) placeSearchPop(); });
-document.addEventListener("scroll", () => { if (state.editor || state.chainBox) placeEditorPop(); if (state.searchDay) placeSearchPop(); }, true);
+document.addEventListener("scroll", () => { if (state.editor || state.chainBox) placeEditorPop(true); if (state.searchDay) placeSearchPop(); }, true);
+// Where the current press began. A box closes only when the press itself began outside it.
+// A click's own target is not enough: typing in a field and then pressing a blank part of the
+// box redraws the page between press and release, and some browsers then report the click as
+// landing on the page behind. Selecting text and letting go outside the box is the same case.
+const FLOAT_SELECTOR = ".build-editor, .modal, .modal-back, .menu, .pop";
+let pressBeganInFloat = false;
+function notePressStart(ev) {
+  pressBeganInFloat = !!(ev.target && ev.target.closest && ev.target.closest(FLOAT_SELECTOR));
+}
+document.addEventListener("mousedown", notePressStart, true);
+document.addEventListener("touchstart", notePressStart, true);
 document.addEventListener("click", (ev) => {
-  if (state.editor && state.view === "build" && !ev.target.closest(".build-editor, .modal, .modal-back, .menu, .pop")) {
+  const inFloat = pressBeganInFloat || !!ev.target.closest(FLOAT_SELECTOR);
+  pressBeganInFloat = false;
+  if (state.editor && state.view === "build" && !inFloat) {
     closeEditor();
     return;
   }
   let changed = false;
-  if (state.chainBox && !ev.target.closest(".build-editor, .modal, .modal-back, .menu, .pop")) { state.chainBox = null; changed = true; }
+  if (state.chainBox && !inFloat) { state.chainBox = null; changed = true; }
+  if (inFloat && !ev.target.closest(FLOAT_SELECTOR)) return;
   if (ev.target.closest(".menu, .pop, .modal, .modal-back, .nav-anchor, .group-pop")) { if (changed) render(); return; }
   if (state.navMenu) { state.navMenu = null; changed = true; }
   if (state.dayMenu || state.recurMenu || state.propMenu || state.letterMenu || state.optionsMenu || state.supersetMenu || state.trackMenu || state.colorMenu || state.searchDay || state.selLetterMenu) {
@@ -10799,6 +10920,7 @@ window.togglePerSide = togglePerSide;
 window.toggleSelectedLetterMenu = toggleSelectedLetterMenu;
 window.setSelectedLetter = setSelectedLetter;
 window.changeSets = changeSets;
+window.setSetsCount = setSetsCount;
 window.addProp = addProp;
 window.setCell = setCell;
 window.setField = setField;
@@ -10854,7 +10976,6 @@ window.logCell = logCell;
 window.logCheck = logCheck;
 window.markDone = markDone;
 window.setFeedMode = setFeedMode;
-window.commentOn = commentOn;
 window.publishPost = publishPost;
 window.importUsers = importUsers;
 window.exportData = exportData;
@@ -11220,7 +11341,10 @@ async function sendAthleteNote(e, workoutId) {
   try {
     const row = await api("POST", "/api/my/note", { workout_id: workoutId, note });
     state.notesByWorkout[workoutId] = row.athlete_note || note;
-    toast("Note sent to your coach");
+    document.getElementById("athlete-note").value = "";
+    // Read the thread again: it now holds this message.
+    state.myNotes.at = 0;
+    toast("Sent to your coach");
   } catch (err) {
     toast(err.message || "Could not send that note");
   }
@@ -11635,6 +11759,11 @@ function handleLogout(reason) {
   state.auth.error = reason || "";
   state.auth.success = "";
   state.serverUserId = null;
+  stopNotifications();
+  reloadNotes();
+  state.myNotes.items = [];
+  state.coachNotes.items = [];
+  state.replyDrafts = {};
   if (window.supabaseClient) {
     try { window.supabaseClient.auth.signOut(); } catch (_) {}
   }
@@ -11849,6 +11978,621 @@ window.deleteGoalRecord = deleteGoalRecord;
 window.filterGoalsAthlete = filterGoalsAthlete;
 window.toggleAttendance = toggleAttendance;
 window.loadCalendarSchedule = loadCalendarSchedule;
+
+// ---------------------------------------------------------------------------
+// Exercise history and exercise notes (the athlete's logging screen)
+// ---------------------------------------------------------------------------
+function fmtStamp(iso) {
+  const d = new Date(iso);
+  if (!iso || Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+// Whose sets the logging screen is showing: the athlete's own, or the athlete a coach picked.
+function entryPersonServerId() {
+  if (state.role === "athlete") return state.serverUserId || null;
+  const person = ATHLETES.find((a) => a.id === state.entryAthlete) || null;
+  return person && person.serverId ? person.serverId : null;
+}
+function sessionExerciseNote(weId) {
+  const notes = (state.openSession && state.openSession.exercise_notes) || [];
+  const row = notes.find((n) => n.workout_exercise_id === weId);
+  return row ? row.body || "" : "";
+}
+// Under an exercise's sets: a note for next time, and a button for every earlier day.
+function entryExtrasHtml(it) {
+  if (!it || it.type === "questionnaire" || it.type === "note" || it.type === "rest" || it.type === "break" || it.type === "video") return "";
+  const canWrite = !!(it.weId && state.openSession && (state.role === "athlete" || state.coachSessionFor));
+  const who = state.role === "athlete" ? "Your coach can read it." : "The athlete sees it in their history.";
+  const note = canWrite ? `<label class="ex-note-field"><span>Note for next time</span>
+      <textarea rows="2" maxlength="2000" data-focus="exnote-${it.weId}" data-keep aria-label="Note on ${esc(it.name)}" placeholder="How it felt, what to change, what to remember." onchange="saveExerciseNote(${it.weId}, this.value)">${esc(sessionExerciseNote(it.weId))}</textarea>
+      <small>Kept with this exercise's history. ${who}</small></label>` : "";
+  const history = it.exerciseId ? `<button type="button" class="ex-history-btn" onclick="openExerciseHistory(${Number(it.exerciseId)})">↺ History</button>` : "";
+  if (!note && !history) return "";
+  return `<div class="entry-extras">${note}${history}</div>`;
+}
+async function saveExerciseNote(weId, value) {
+  const session = state.openSession;
+  if (!session) return;
+  const text = String(value || "").trim();
+  if (text === sessionExerciseNote(weId)) return;
+  const before = session.exercise_notes || [];
+  session.exercise_notes = before.filter((n) => n.workout_exercise_id !== weId).concat(text ? [{ workout_exercise_id: weId, body: text }] : []);
+  try {
+    const saved = await api("PUT", "/api/sessions/" + session.id + "/exercise-notes", { workout_exercise_id: weId, body: text });
+    const now = session.exercise_notes || [];
+    session.exercise_notes = now.filter((n) => n.workout_exercise_id !== weId).concat(saved && saved.body ? [{ workout_exercise_id: weId, body: saved.body }] : []);
+    state.myNotes.at = 0;
+    state.coachNotes.at = 0;
+    toast(text ? "Note saved" : "Note cleared");
+  } catch (err) {
+    console.error(err);
+    session.exercise_notes = before;
+    toast(isOffline(err) ? "Not saved: " + OFFLINE_MESSAGE : (err.message || "That note was not saved"));
+  }
+  render();
+}
+async function openExerciseHistory(exerciseId) {
+  const userId = entryPersonServerId();
+  state.modal = { type: "ex-history", exerciseId, loading: true, data: null, error: "" };
+  render();
+  const mine = () => state.modal && state.modal.type === "ex-history" && state.modal.exerciseId === exerciseId;
+  try {
+    const query = "?exercise_id=" + exerciseId + (state.role !== "athlete" && userId ? "&user_id=" + userId : "");
+    const data = await api("GET", "/api/exercise-history" + query);
+    if (!mine()) return;
+    state.modal.data = data;
+  } catch (err) {
+    console.error(err);
+    if (!mine()) return;
+    state.modal.error = isOffline(err) ? OFFLINE_MESSAGE : (err.message || "Could not load the history");
+  }
+  state.modal.loading = false;
+  render();
+}
+function historySetText(set, unit) {
+  const entered = set.entered || {};
+  const parts = [];
+  if (set.weight > 0) parts.push(fmtLoad(set.weight) + " " + unit);
+  if (set.reps > 0) parts.push(set.weight > 0 ? "× " + fmtLoad(set.reps) : fmtLoad(set.reps) + " reps");
+  if (entered.time) parts.push(entered.time + "s");
+  if (entered.distance) parts.push(entered.distance + " " + distanceAbbr(entryDistanceUnit()));
+  if (!parts.length) return set.completed ? "Done" : "";
+  return parts.join(" ");
+}
+function exerciseHistoryHtml(m) {
+  const data = m.data;
+  const close = `state.modal=null;render()`;
+  let body = "";
+  if (m.loading) body = `<p class="hx-empty">Loading…</p>`;
+  else if (m.error) body = `<p class="hx-empty">${esc(m.error)}</p>`;
+  else if (!data || !data.entries.length) body = `<p class="hx-empty">Nothing logged for this exercise yet. Once sets are logged, each day shows here with its weights and note.</p>`;
+  else {
+    const unit = data.load_unit || "kg";
+    body = data.entries.map((entry) => {
+      const sets = entry.sets.map((set) => {
+        const text = historySetText(set, unit);
+        return text ? `<li><span>Set ${set.set_number}</span><b>${esc(text)}</b></li>` : "";
+      }).join("");
+      return `<section class="hx-day">
+        <div class="hx-day-h"><b>${esc(fmtShortDate(entry.date))}</b><span>${esc(entry.workout_title || "")}</span></div>
+        ${sets ? `<ul class="hx-sets">${sets}</ul>` : `<p class="hx-none">No sets logged.</p>`}
+        ${entry.note ? `<blockquote class="hx-note"><span>Note</span>${esc(entry.note)}</blockquote>` : ""}
+      </section>`;
+    }).join("");
+  }
+  const who = data && state.role !== "athlete" && data.user_name ? " · " + data.user_name : "";
+  return `<div class="modal-back" onclick="if(event.target===this){${close}}"><div class="modal hx-modal" role="dialog" aria-label="Exercise history">
+    <h3>${esc((data && data.exercise_name) || "History")}</h3>
+    <div class="modal-sub sub">Every day this was logged, newest first${esc(who)}.</div>
+    <div class="modal-body hx-body">${body}</div>
+    <div class="modal-foot"><button class="full primary" type="button" onclick="${close}">Close</button></div>
+  </div></div>`;
+}
+
+// ---------------------------------------------------------------------------
+// Notes: exercise notes, the thread on a workout, and journal entries.
+// A coach reads their athletes'. An athlete reads their own, with the coach's replies.
+// ---------------------------------------------------------------------------
+const NOTES_FRESH_MS = 30000;
+function wantNotes(store, url) {
+  const box = state[store];
+  if (box.loading || (box.at && Date.now() - box.at < NOTES_FRESH_MS)) return;
+  box.loading = true;
+  api("GET", url)
+    .then((items) => { box.items = items || []; box.error = false; })
+    .catch((err) => { console.error(err); box.error = true; })
+    .then(() => { box.loading = false; box.at = Date.now(); box.loaded = true; renderSoon(); });
+}
+function wantMyNotes() { wantNotes("myNotes", "/api/notes/feed?mine=true"); }
+function wantCoachNotes() { wantNotes("coachNotes", "/api/notes/feed"); }
+function reloadNotes() {
+  state.myNotes.at = 0;
+  state.coachNotes.at = 0;
+  state.panelNotes = { key: "", loading: false, items: [] };
+}
+function threadFor(sessionId) {
+  const id = "s" + sessionId;
+  const stores = [state.myNotes.items, state.coachNotes.items, state.panelNotes.items];
+  for (let i = 0; i < stores.length; i++) {
+    const found = (stores[i] || []).find((item) => item.id === id);
+    if (found) return found;
+  }
+  return null;
+}
+function myThreadForWorkout(workoutId) {
+  return (state.myNotes.items || []).find((item) => item.kind === "workout" && item.workout_id === workoutId) || null;
+}
+function messagesHtml(messages) {
+  return (messages || []).map((m) => {
+    const name = m.mine ? "You" : (m.author_name || (m.from_athlete ? "Athlete" : "Coach"));
+    return `<div class="nt-msg${m.mine ? " mine" : ""}${m.from_athlete ? "" : " coach"}">
+      <div class="nt-msg-h"><b>${esc(name)}</b>${m.from_athlete ? "" : `<i>Coach</i>`}<span>${esc(fmtStamp(m.at))}</span></div>
+      <div class="nt-msg-b">${esc(m.body)}</div>
+    </div>`;
+  }).join("");
+}
+function replyBoxHtml(sessionId, label) {
+  const draft = state.replyDrafts[sessionId] || "";
+  return `<form class="nt-reply" onsubmit="sendThreadReply(event, ${sessionId}); return false;">
+    <textarea rows="1" maxlength="2000" data-focus="reply-${sessionId}" data-keep aria-label="${esc(label)}" placeholder="${esc(label)}" oninput="state.replyDrafts[${sessionId}]=this.value">${esc(draft)}</textarea>
+    <button type="submit" class="nt-send">Send</button>
+  </form>`;
+}
+function threadHtml(item) {
+  const label = state.role === "athlete" ? "Message your coach" : "Reply to " + (item.user_name || "the athlete");
+  return `<div class="nt-thread">${messagesHtml(item.messages)}${replyBoxHtml(item.session_id, label)}</div>`;
+}
+function applyThread(sessionId, messages) {
+  const id = "s" + sessionId;
+  let found = false;
+  [state.myNotes.items, state.coachNotes.items, state.panelNotes.items].forEach((items) => {
+    (items || []).forEach((item) => {
+      if (item.id !== id) return;
+      found = true;
+      item.messages = messages;
+      if (messages.length) { item.body = messages[0].body; item.at = messages[messages.length - 1].at; }
+    });
+  });
+  // A thread that was not on screen yet (the first reply to a note) arrives with the next read.
+  if (!found) reloadNotes();
+}
+async function sendThreadReply(ev, sessionId) {
+  if (ev) ev.preventDefault();
+  const text = String(state.replyDrafts[sessionId] || "").trim();
+  if (!text) return;
+  try {
+    const res = await api("POST", "/api/sessions/" + sessionId + "/messages", { body: text });
+    delete state.replyDrafts[sessionId];
+    applyThread(sessionId, res.messages || []);
+    toast(state.role === "athlete" ? "Sent to your coach" : "Reply sent");
+  } catch (err) {
+    console.error(err);
+    toast(isOffline(err) ? "Not sent: " + OFFLINE_MESSAGE : (err.message || "That message was not sent"));
+  }
+  render();
+}
+// One note, on a light page: who, when, what it is about, and the text or the thread.
+function noteCardHtml(item, forAthlete) {
+  let about = "";
+  let badge = "";
+  if (item.kind === "exercise") { about = item.exercise_name + (item.workout_title ? " · " + item.workout_title : ""); badge = `<span class="ui-badge blue">Exercise note</span>`; }
+  else if (item.kind === "workout") { about = item.workout_title || "Workout"; badge = `<span class="ui-badge green">Message</span>`; }
+  else { about = item.title || "Journal entry"; badge = `<span class="ui-badge">Journal</span>${item.shared ? "" : ` <span class="ui-badge amber" title="Only you can see this">Private</span>`}`; }
+  const body = item.kind === "workout"
+    ? threadHtml(item)
+    : (item.body ? `<blockquote class="ui-quote">${esc(item.body)}</blockquote>` : "");
+  return `<article class="ui-feed-row nt-card">
+    ${forAthlete ? "" : uiAvatar(item.user_name || "Athlete")}
+    <div class="ui-feed-main">
+      <div class="ui-feed-top">${forAthlete ? "" : `<b>${esc(item.user_name || "Athlete")}</b>`}<span class="${forAthlete ? "nt-about" : "muted"}">${esc(about)}</span><span class="ui-feed-date">${item.date ? esc(fmtShortDate(item.date)) : ""}</span></div>
+      <div class="ui-inline" style="margin-top:6px">${badge}</div>
+      ${body}
+    </div>
+  </article>`;
+}
+function notesFeedView() {
+  wantCoachNotes();
+  const box = state.coachNotes;
+  const q = (state.feedQ || "").toLowerCase();
+  const items = (box.items || []).filter((item) => {
+    if (state.feedWho !== "all" && item.user_name !== state.feedWho) return false;
+    if (q) {
+      const hay = [item.user_name, item.body, item.title, item.exercise_name, item.workout_title].concat((item.messages || []).map((m) => m.body)).join(" ").toLowerCase();
+      if (hay.indexOf(q) < 0) return false;
+    }
+    return inFeedWindow(item.date);
+  });
+  const time = state.feedTime || "all";
+  const empty = !box.loaded
+    ? uiEmpty("Loading…", "")
+    : box.error
+      ? uiEmpty("Could not load notes", "Check your connection and open this page again.")
+      : uiEmpty("No notes yet", "Notes athletes leave on an exercise, messages on a workout, and journal entries show up here.");
+  return uiPage(`
+    ${uiHead("Coach", "Athlete notes", "Notes on exercises, messages on workouts, and journal entries from your athletes. Reply to a message right here.", feedTabs())}
+    <section class="ui-card">
+      <div class="ui-card-body ui-inline">
+        ${uiSearch("Search notes", "feed-q", state.feedQ, "state.feedQ=this.value;render()")}
+        <select class="select auto" aria-label="Athlete" onchange="state.feedWho=this.value;render()"><option value="all">All athletes</option>${ATHLETES.map((a) => `<option ${state.feedWho === a.name ? "selected" : ""}>${esc(a.name)}</option>`).join("")}</select>
+        <select class="select auto" aria-label="Time range" onchange="state.feedTime=this.value;render()">
+          <option value="all" ${time === "all" ? "selected" : ""}>All time</option>
+          <option value="week" ${time === "week" ? "selected" : ""}>This week</option>
+          <option value="month" ${time === "month" ? "selected" : ""}>This month</option>
+        </select>
+      </div>
+    </section>
+    <section class="ui-card">
+      ${uiCardHead("Notes", items.length)}
+      <div class="ui-feed">${items.map((item) => noteCardHtml(item, false)).join("") || empty}</div>
+    </section>`, "feed");
+}
+// The athlete's journal: what they wrote, on an exercise, to their coach, or as an entry.
+function athleteJournalView() {
+  wantMyNotes();
+  const box = state.myNotes;
+  const add = `<button class="btn btn-primary" type="button" onclick="state.modal={type:'journal'};render()">New entry</button>`;
+  const items = box.items || [];
+  const list = items.length
+    ? `<section class="ui-card"><div class="ui-feed">${items.map((item) => noteCardHtml(item, true)).join("")}</div></section>`
+    : `<section class="ui-card">${!box.loaded ? uiEmpty("Loading…", "") : uiEmpty("Nothing here yet", "Notes you leave on an exercise, messages to your coach, and entries you write all show up here.", add)}</section>`;
+  return uiPage(`
+    ${uiHead("", "Journal", "Your notes, your messages with your coach, and your entries. Your coach can read everything here.", add)}
+    ${list}`, "journal", true);
+}
+// Build's left rail: what the athletes on this calendar have written, newest first.
+function queuePanelNotes() {
+  const target = athlete();
+  const key = target && target.id !== "none" ? target.id : "";
+  if (!key || state.panelNotes.key === key) return;
+  const scope = weekNoteTarget(key);
+  if (!scope) return;
+  state.panelNotes = { key, loading: true, items: [] };
+  const query = scope.calendar_id ? "?calendar_id=" + scope.calendar_id : "?user_id=" + scope.user_id;
+  api("GET", "/api/notes/feed" + query)
+    .then((items) => { if (state.panelNotes.key === key) state.panelNotes = { key, loading: false, items: items || [] }; })
+    .catch((err) => { console.error(err); if (state.panelNotes.key === key) state.panelNotes = { key, loading: false, items: [], error: true }; })
+    .then(() => renderSoon());
+}
+function journalPanelHtml() {
+  queuePanelNotes();
+  const target = athlete();
+  const box = state.panelNotes;
+  if (!target || target.id === "none") return `<div class="bp-scroll"><div class="bp-empty">Pick a calendar to read its athletes' notes.</div></div>`;
+  const q = (state.panelQ || "").trim().toLowerCase();
+  const rows = (box.items || []).filter((item) => !q || [item.user_name, item.body, item.title, item.exercise_name, item.workout_title].join(" ").toLowerCase().includes(q)).map((item) => {
+    const about = item.kind === "exercise" ? item.exercise_name : item.kind === "workout" ? (item.workout_title || "Workout") : (item.title || "Journal entry");
+    const kind = item.kind === "exercise" ? "Exercise note" : item.kind === "workout" ? "Message" : "Journal";
+    const body = item.kind === "workout" ? threadHtml(item) : `<div class="bp-note-b">${esc(item.body || "")}</div>`;
+    return `<div class="bp-note-item">
+      <div class="bp-note-h"><b>${esc(item.user_name || "Athlete")}</b><span>${item.date ? esc(fmtShortDate(item.date)) : ""}</span></div>
+      <div class="bp-note-k"><i>${kind}</i>${esc(about)}</div>
+      ${body}
+    </div>`;
+  }).join("");
+  let empty = "No notes from this calendar's athletes yet.";
+  if (box.loading) empty = "Loading…";
+  else if (box.error) empty = "Could not load notes.";
+  else if ((box.items || []).length) empty = "No matches.";
+  return `<div class="bp-tools">
+      <input type="search" placeholder="Search notes" aria-label="Search notes" data-focus="panel-q" value="${esc(state.panelQ || "")}" oninput="state.panelQ=this.value;render()">
+      <div class="bp-note">${esc(target.name)}. Notes on exercises, messages on workouts, and journal entries.</div>
+    </div>
+    <div class="bp-scroll nt-dark">${rows || `<div class="bp-empty">${empty}</div>`}</div>
+    <div class="bp-foot"><button type="button" class="ghost" onclick="showCoachNotes()">Open all athlete notes →</button></div>`;
+}
+function showCoachNotes(athleteServerId) {
+  if (state.editor && state.view === "build" && !closeEditor()) return;
+  const person = athleteServerId ? ATHLETES.find((a) => a.serverId === athleteServerId) : null;
+  state.navMenu = null;
+  state.navOpen = false;
+  state.view = "feed";
+  state.feedMode = "notes";
+  state.feedWho = person ? person.name : "all";
+  state.feedQ = "";
+  state.feedTime = "all";
+  state.coachNotes.at = 0;
+  closeFloats();
+  render();
+}
+
+// ---------------------------------------------------------------------------
+// Notifications: the bell, and a coach's choices about what rings it
+// ---------------------------------------------------------------------------
+const NOTIF_POLL_MS = 60000;
+const BELL_SVG = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9a6 6 0 0 1 12 0c0 6 2.5 7.5 2.5 7.5h-17S6 15 6 9zM10 20a2.2 2.2 0 0 0 4 0"/></svg>`;
+const NOTIF_KINDS = [
+  ["note", "Notes and messages", "An athlete leaves a note on an exercise, sends you a message on a workout, or writes in their journal."],
+  ["questionnaire", "Questionnaires", "An athlete finishes a questionnaire."],
+  ["pr", "PRs", "An athlete lifts more on an exercise than on any day before."]
+];
+function bellHtml() {
+  const n = state.notif.unread || 0;
+  return `<div class="nav-anchor bell-anchor">
+    <button type="button" class="nav-bell${n ? " has" : ""}" aria-label="Notifications${n ? ", " + n + " unread" : ""}" aria-expanded="${state.notif.open ? "true" : "false"}" onclick="toggleBell(event)">${BELL_SVG}<span class="nav-bell-n"${n ? "" : " hidden"}>${n > 99 ? "99+" : n}</span></button>
+    ${state.notif.open ? bellPopHtml() : ""}
+  </div>`;
+}
+function bellPopHtml() {
+  const box = state.notif;
+  const rows = (box.items || []).map((n) => `<button type="button" class="bell-item${n.read ? "" : " unread"}${n.flagged ? " flagged" : ""}" onclick="openNotification(${n.id})">
+      <b>${n.flagged ? "⚑ " : ""}${esc(n.title)}</b>
+      ${n.body ? `<span>${esc(n.body)}</span>` : ""}
+      <small>${esc(fmtStamp(n.at))}</small>
+    </button>`).join("");
+  const staff = state.role !== "athlete";
+  return `<div class="bell-pop" role="dialog" aria-label="Notifications" onclick="event.stopPropagation()">
+    <div class="bell-h"><b>Notifications</b>
+      ${box.unread ? `<button type="button" class="bell-link" onclick="markAllNotificationsRead()">Mark all read</button>` : ""}
+      ${staff ? `<button type="button" class="bell-link" onclick="openNotificationSettings()">Settings</button>` : ""}
+    </div>
+    <div class="bell-list">${rows || `<div class="bell-empty">${box.loaded ? (staff ? "Nothing yet. Notes, questionnaires, and PRs from your athletes show up here." : "Nothing yet. Replies from your coach show up here.") : "Loading…"}</div>`}</div>
+  </div>`;
+}
+// The count changes without redrawing the page: someone may be typing.
+function paintBell() {
+  const btn = document.querySelector(".nav-bell");
+  if (!btn) return;
+  const n = state.notif.unread || 0;
+  const badge = btn.querySelector(".nav-bell-n");
+  if (badge) { badge.textContent = n > 99 ? "99+" : String(n); badge.hidden = !n; }
+  if (btn.classList) btn.classList.toggle("has", !!n);
+}
+async function loadNotifications() {
+  try {
+    const res = await api("GET", "/api/notifications");
+    state.notif.items = res.items || [];
+    state.notif.unread = res.unread || 0;
+    state.notif.loaded = true;
+  } catch (err) {
+    console.error("Could not load notifications:", err);
+  }
+}
+async function pollNotifications() {
+  if (!state.auth || !state.auth.isAuthenticated || !state.auth.user || state.auth.user.needs_onboarding) return;
+  if (document.visibilityState === "hidden") return;
+  try {
+    const res = await api("GET", "/api/notifications/unread");
+    const n = (res && res.unread) || 0;
+    if (n === state.notif.unread) return;
+    const more = n > state.notif.unread;
+    state.notif.unread = n;
+    paintBell();
+    if (more) reloadNotes();
+    if (state.notif.open) { await loadNotifications(); render(); }
+  } catch (err) {
+    /* The next poll tries again. */
+  }
+}
+function startNotifications() {
+  const sameUser = startNotifications.userId === state.serverUserId;
+  startNotifications.userId = state.serverUserId;
+  if (!sameUser) state.notif = { unread: 0, items: [], loaded: false, open: false };
+  pollNotifications();
+  if (startNotifications.timer) clearInterval(startNotifications.timer);
+  startNotifications.timer = setInterval(pollNotifications, NOTIF_POLL_MS);
+  // Outside a browser (the test runner) a timer must not keep the process alive.
+  if (startNotifications.timer && startNotifications.timer.unref) startNotifications.timer.unref();
+}
+function stopNotifications() {
+  if (startNotifications.timer) clearInterval(startNotifications.timer);
+  startNotifications.timer = null;
+  startNotifications.userId = null;
+  state.notif = { unread: 0, items: [], loaded: false, open: false };
+}
+async function toggleBell(ev) {
+  if (ev) ev.stopPropagation();
+  state.notif.open = !state.notif.open;
+  state.navMenu = null;
+  render();
+  if (!state.notif.open) return;
+  await loadNotifications();
+  render();
+}
+async function markAllNotificationsRead() {
+  try {
+    const res = await api("POST", "/api/notifications/read", { all: true });
+    state.notif.items = res.items || [];
+    state.notif.unread = res.unread || 0;
+  } catch (err) {
+    toast(err.message || "Could not mark them read");
+  }
+  render();
+}
+async function openNotification(id) {
+  const row = (state.notif.items || []).find((n) => n.id === id);
+  if (!row) return;
+  state.notif.open = false;
+  if (!row.read) {
+    row.read = true;
+    state.notif.unread = Math.max(0, (state.notif.unread || 0) - 1);
+    api("POST", "/api/notifications/read", { ids: [id] }).catch((err) => console.error(err));
+  }
+  if (state.role === "athlete") {
+    state.myNotes.at = 0;
+    goTool("journal");
+    return;
+  }
+  if (row.kind === "pr") { goTool("goals"); return; }
+  if (row.kind === "questionnaire") {
+    // The answers are in the notification itself: show them in full.
+    state.modal = { type: "notif-detail", title: row.title, body: row.body, at: row.at, flagged: row.flagged };
+    render();
+    return;
+  }
+  showCoachNotes(row.athlete_id);
+}
+function notificationDetailHtml(m) {
+  const close = `state.modal=null;render()`;
+  return `<div class="modal-back" onclick="if(event.target===this){${close}}"><div class="modal hx-modal" role="dialog">
+    <h3>${m.flagged ? "⚑ " : ""}${esc(m.title || "Notification")}</h3>
+    <div class="modal-sub sub">${esc(fmtStamp(m.at))}</div>
+    <div class="modal-body"><div class="ns-detail">${esc(m.body || "")}</div></div>
+    <div class="modal-foot"><button class="full primary" type="button" onclick="${close}">Close</button></div>
+  </div></div>`;
+}
+
+async function openNotificationSettings() {
+  state.notif.open = false;
+  state.modal = { type: "notif-settings", loading: true, prefs: null, emailReady: false, email: "", saving: false };
+  render();
+  try {
+    const [res] = await Promise.all([
+      api("GET", "/api/notifications/settings"),
+      state.questionBank.length ? Promise.resolve() : loadQuestions(),
+      state.serverExercises.length ? Promise.resolve() : loadExercises()
+    ]);
+    if (!state.modal || state.modal.type !== "notif-settings") return;
+    Object.assign(state.modal, { loading: false, prefs: res.prefs, emailReady: !!res.email_ready, email: res.email || "" });
+  } catch (err) {
+    console.error(err);
+    state.modal = null;
+    toast(err.message || "Could not load notification settings");
+  }
+  render();
+}
+function setNotifPref(kind, key, value) {
+  const m = state.modal;
+  if (!m || m.type !== "notif-settings" || !m.prefs) return;
+  m.prefs[kind][key] = value;
+  render();
+}
+function toggleNotifScope(kind, list, id, on) {
+  const m = state.modal;
+  if (!m || m.type !== "notif-settings" || !m.prefs) return;
+  const ids = (m.prefs[kind][list] || []).filter((x) => x !== id);
+  if (on) ids.push(id);
+  m.prefs[kind][list] = ids;
+  render();
+}
+function setNotifFlag(questionId, op, value) {
+  const m = state.modal;
+  if (!m || m.type !== "notif-settings" || !m.prefs) return;
+  if (!op) delete m.prefs.flags[questionId];
+  else m.prefs.flags[questionId] = { op, value: value == null ? "" : String(value) };
+  render();
+}
+function notifQuestionnaires() {
+  return (state.serverExercises || []).filter((e) => /^question/i.test(e.category || "") && !e.hidden);
+}
+function notifFlagControl(q, rule) {
+  const id = q.id;
+  if (q.answer_type === "scale") {
+    const op = rule && (rule.op === "lte" || rule.op === "gte") ? rule.op : "";
+    const value = rule && rule.value ? rule.value : (op === "gte" ? "8" : "3");
+    const numbers = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => `<option ${String(n) === String(value) ? "selected" : ""}>${n}</option>`).join("");
+    return `<select aria-label="Red flag for ${esc(q.text)}" onchange="setNotifFlag(${id}, this.value, this.value==='gte'?'8':'3')">
+        <option value="" ${op ? "" : "selected"}>No red flag</option>
+        <option value="lte" ${op === "lte" ? "selected" : ""}>Flag at or below</option>
+        <option value="gte" ${op === "gte" ? "selected" : ""}>Flag at or above</option>
+      </select>${op ? `<select aria-label="Number" onchange="setNotifFlag(${id}, '${op}', this.value)">${numbers}</select>` : ""}`;
+  }
+  if (q.answer_type === "yes_no") {
+    const value = rule && rule.op === "eq" ? rule.value : "";
+    return `<select aria-label="Red flag for ${esc(q.text)}" onchange="setNotifFlag(${id}, this.value ? 'eq' : '', this.value)">
+        <option value="" ${value ? "" : "selected"}>No red flag</option>
+        <option value="Yes" ${value === "Yes" ? "selected" : ""}>Flag a Yes</option>
+        <option value="No" ${value === "No" ? "selected" : ""}>Flag a No</option>
+      </select>`;
+  }
+  const any = !!(rule && rule.op === "any");
+  return `<select aria-label="Red flag for ${esc(q.text)}" onchange="setNotifFlag(${id}, this.value, '')">
+      <option value="" ${any ? "" : "selected"}>No red flag</option>
+      <option value="any" ${any ? "selected" : ""}>Flag any answer</option>
+    </select>`;
+}
+function notificationSettingsHtml(m) {
+  const close = `state.modal=null;render()`;
+  if (m.loading || !m.prefs) {
+    return `<div class="modal-back"><div class="modal ns-modal"><h3>Notification settings</h3><div class="modal-body"><p class="hx-empty">Loading…</p></div></div></div>`;
+  }
+  const teams = ((state.gymContext && state.gymContext.teams) || []);
+  const people = ATHLETES.filter((a) => a.serverId);
+  const check = (checked, handler, label, disabled) => `<label class="ns-check${disabled ? " off" : ""}"><input type="checkbox" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""} onchange="${handler}"><span>${label}</span></label>`;
+  const sections = NOTIF_KINDS.map(([kind, title, what]) => {
+    const p = m.prefs[kind];
+    const some = p.scope === "some";
+    const nobody = some && !p.group_ids.length && !p.athlete_ids.length;
+    const scopeBox = some ? `${nobody ? `<p class="ns-hint ns-warn">Nothing is picked yet, so you will not be told about anyone.</p>` : ""}<div class="ns-pick">
+        ${teams.length ? `<div class="ns-pick-h">Groups</div>${teams.map((t) => check(p.group_ids.indexOf(t.id) >= 0, `toggleNotifScope('${kind}','group_ids',${t.id},this.checked)`, esc(t.name))).join("")}` : ""}
+        <div class="ns-pick-h">Athletes</div>
+        ${people.map((a) => check(p.athlete_ids.indexOf(a.serverId) >= 0, `toggleNotifScope('${kind}','athlete_ids',${a.serverId},this.checked)`, esc(a.name))).join("") || `<p class="ns-hint">No athletes yet.</p>`}
+      </div>` : "";
+    let extra = "";
+    if (kind === "questionnaire" && p.on) {
+      const forms = notifQuestionnaires();
+      const chosen = p.questionnaire_ids || [];
+      const limited = chosen.length > 0;
+      extra = `<div class="ns-row"><span class="ns-label">Tell me about</span>
+          <label class="ns-radio"><input type="radio" name="ns-which" ${p.which !== "flagged" ? "checked" : ""} onchange="setNotifPref('questionnaire','which','all')"> Every finished questionnaire</label>
+          <label class="ns-radio"><input type="radio" name="ns-which" ${p.which === "flagged" ? "checked" : ""} onchange="setNotifPref('questionnaire','which','flagged')"> Only red-flagged answers</label>
+        </div>
+        ${forms.length ? `<div class="ns-row"><span class="ns-label">Which questionnaires</span>
+          <label class="ns-radio"><input type="radio" name="ns-forms" ${limited ? "" : "checked"} onchange="setNotifPref('questionnaire','questionnaire_ids',[])"> All of them</label>
+          <label class="ns-radio"><input type="radio" name="ns-forms" ${limited ? "checked" : ""} onchange="setNotifPref('questionnaire','questionnaire_ids',[${forms[0].id}])"> Only these</label>
+        </div>
+        ${limited ? `<div class="ns-pick">${forms.map((f) => check(chosen.indexOf(f.id) >= 0, `toggleNotifScope('questionnaire','questionnaire_ids',${f.id},this.checked)`, esc(f.name))).join("")}</div>` : ""}` : ""}
+        <div class="ns-row ns-flags"><span class="ns-label">Red flags</span>
+          <p class="ns-hint">Pick the answers you want flagged. A flagged answer is marked ⚑ in the notification.</p>
+          ${(state.questionBank || []).map((q) => `<div class="ns-flag"><span>${esc(q.text)}</span><div>${notifFlagControl(q, m.prefs.flags[q.id])}</div></div>`).join("") || `<p class="ns-hint">No questions yet. Write questions under Workout tools → Questionnaires.</p>`}
+        </div>`;
+    }
+    return `<section class="ns-kind${p.on ? "" : " is-off"}">
+      <div class="ns-kind-h"><div><b>${title}</b><p>${what}</p></div>
+        ${check(p.on, `setNotifPref('${kind}','on',this.checked)`, "Notify me")}
+      </div>
+      ${p.on ? `<div class="ns-row">
+          ${check(p.email, `setNotifPref('${kind}','email',this.checked)`, "Also email me")}
+        </div>
+        <div class="ns-row"><span class="ns-label">From</span>
+          <label class="ns-radio"><input type="radio" name="ns-scope-${kind}" ${some ? "" : "checked"} onchange="setNotifPref('${kind}','scope','all')"> All my athletes</label>
+          <label class="ns-radio"><input type="radio" name="ns-scope-${kind}" ${some ? "checked" : ""} onchange="setNotifPref('${kind}','scope','some')"> Only the groups and athletes I pick</label>
+        </div>${scopeBox}${extra}` : ""}
+    </section>`;
+  }).join("");
+  const emailNote = !m.emailReady
+    ? `<div class="ns-banner">Email is not set up on the server yet, so nothing is emailed. Notifications still show in the app.</div>`
+    : (m.email ? `<div class="ns-banner ok">Emails go to ${esc(m.email)}.</div>` : `<div class="ns-banner">Your account has no real email address, so nothing can be emailed to you.</div>`);
+  return `<div class="modal-back"><div class="modal ns-modal" role="dialog" aria-label="Notification settings" onclick="event.stopPropagation()">
+    <h3>Notification settings</h3>
+    <div class="modal-sub sub">You are told about athletes on calendars you own. These choices are yours alone.</div>
+    <div class="modal-body ns-body">${emailNote}${sections}</div>
+    <div class="modal-foot"><button class="full" type="button" onclick="${close}">Cancel</button><button class="full primary save" type="button" ${m.saving ? "disabled" : ""} onclick="saveNotificationSettings()">${m.saving ? "Saving…" : "Save"}</button></div>
+  </div></div>`;
+}
+async function saveNotificationSettings() {
+  const m = state.modal;
+  if (!m || m.type !== "notif-settings" || !m.prefs || m.saving) return;
+  m.saving = true;
+  render();
+  try {
+    await api("PUT", "/api/notifications/settings", { prefs: m.prefs });
+    state.modal = null;
+    toast("Notification settings saved");
+  } catch (err) {
+    console.error(err);
+    m.saving = false;
+    toast(err.message || "Could not save those settings");
+  }
+  render();
+}
+document.addEventListener("click", (ev) => {
+  if (!state.notif.open) return;
+  if (ev.target && ev.target.closest && ev.target.closest(".bell-anchor")) return;
+  state.notif.open = false;
+  render();
+});
+window.saveExerciseNote = saveExerciseNote;
+window.openExerciseHistory = openExerciseHistory;
+window.sendThreadReply = sendThreadReply;
+window.showCoachNotes = showCoachNotes;
+window.toggleBell = toggleBell;
+window.openNotification = openNotification;
+window.markAllNotificationsRead = markAllNotificationsRead;
+window.openNotificationSettings = openNotificationSettings;
+window.saveNotificationSettings = saveNotificationSettings;
+window.setNotifPref = setNotifPref;
+window.toggleNotifScope = toggleNotifScope;
+window.setNotifFlag = setNotifFlag;
 
 installBuildAutosave();
 

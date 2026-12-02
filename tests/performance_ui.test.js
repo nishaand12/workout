@@ -130,7 +130,7 @@ sandbox.__setApi(async (method, url, body) => {
   assert.equal(state.sessionLoading, null);
   assert.equal(state.athleteWorkouts[date].title, "Edited by coach", "the session brings the workout as saved now");
   assert.ok(!lib.athleteEntryView().includes("Loading sets"));
-  assert.deepEqual(calls.filter((c) => c.url.startsWith("/api/")).map((c) => c.url.split("?")[0]).filter((u) => u !== "/api/personal-bests"),
+  assert.deepEqual(calls.filter((c) => c.url.startsWith("/api/")).map((c) => c.url.split("?")[0]).filter((u) => u !== "/api/personal-bests" && u !== "/api/notes/feed"),
     ["/api/sessions/active/" + workout.id], "the workout is not read a second time");
 }
 
