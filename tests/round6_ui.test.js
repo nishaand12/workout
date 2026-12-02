@@ -285,11 +285,13 @@ lib.markHiddenExercises();
   const html = lib.entryItem("ath", date, tempo);
   assert.ok(html.includes('aria-label="RPE set 1" inputmode="decimal" placeholder="5-7" value=""'));
   const key = "ath:" + date + ":" + tempo.id;
+  // RPE is never a box the set waits for: completing the set leaves the range as the target.
   lib.logCell(key, 0, "done", true, date, tempo.id, 0);
-  assert.equal(state.logs[key].cells[0].done, false);
+  assert.equal(state.logs[key].cells[0].done, true);
   assert.equal(state.logs[key].cells[0].entered.intensity, undefined);
   lib.logCell(key, 0, "intensity", "6", date, tempo.id, 0);
   assert.equal(state.logs[key].cells[0].done, true);
+  assert.equal(state.logs[key].cells[0].entered.intensity, "6");
   // A single prescribed number still fills in.
   tempo.intensities = ["7", "7"];
   assert.equal(lib.prefillEntry(tempo, "intensity", 1), "7");

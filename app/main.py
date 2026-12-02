@@ -48,7 +48,7 @@ from app import crud
 from app import journal
 from app import notify
 from app import teambuildr
-from app.schemas import ExerciseNoteWrite, SessionMessageWrite, NotificationsRead, NotificationSettingsWrite
+from app.schemas import ExerciseNoteWrite, SessionMessageWrite, NotificationsRead, NotificationSettingsWrite, QuestionFlagWrite, QuestionnaireNotifyWrite
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +133,13 @@ def ensure_schema_migrations():
         for name in ("goals", "schedule"):
             if name not in pcols:
                 statements.append(f"ALTER TABLE phases ADD COLUMN {name} TEXT DEFAULT ''")
+
+    if "session_messages" in tables:
+        mcols = {c["name"] for c in inspector.get_columns("session_messages")}
+        if "workout_exercise_id" not in mcols:
+            statements.append("ALTER TABLE session_messages ADD COLUMN workout_exercise_id INTEGER")
+        if "from_athlete" not in mcols:
+            statements.append("ALTER TABLE session_messages ADD COLUMN from_athlete BOOLEAN")
 
     if "workout_sessions" in tables:
         scols = {c["name"] for c in inspector.get_columns("workout_sessions")}
@@ -798,18 +805,12 @@ def save_exercise_note(
     db: Session = Depends(get_db),
     current_user: crud.User = Depends(require_auth),
 ):
-    """The athlete's note on one exercise that day. Empty text clears it. Their coach reads it too."""
+    """The athlete's journal note on one exercise that day. Empty text clears it.
+
+    It is kept with the exercise's history. Their coach can read it but is not told about it:
+    what the coach should hear about goes in the exercise's Feedback thread.
+    """
     note = journal.save_exercise_note(db, current_user, session_id, body.workout_exercise_id, body.body)
-    session = crud.get_session_details(db, session_id)
-    if note["changed"] and session and session.user_id == current_user.id:
-        key = f"exnote:{session_id}:{body.workout_exercise_id}"
-        if note["body"]:
-            notify.athlete_wrote(
-                db, current_user, note["body"], note.get("exercise_name") or "an exercise", key,
-                {"session_id": session_id, "workout_id": session.workout_id},
-            )
-        else:
-            notify.note_cleared(db, current_user, key)
     return {"workout_exercise_id": note["workout_exercise_id"], "body": note["body"]}
 
 
@@ -820,17 +821,31 @@ def post_session_message(
     db: Session = Depends(get_db),
     current_user: crud.User = Depends(require_auth),
 ):
-    """Write in a workout's thread: the athlete's note to their coach, or the coach's reply."""
-    session, message = journal.reply(db, current_user, session_id, body.body)
+    """Write in a thread: the athlete's note to their coach on a workout, their feedback on one
+    exercise (workout_exercise_id), or the coach's reply to either."""
+    session, message, row = journal.reply(db, current_user, session_id, body.body, body.workout_exercise_id)
     owner = crud.get_user(db, session.user_id) if session.user_id else None
     if message and owner:
-        where = session.workout.title if session.workout else ""
+        where = (row.exercise.name if row and row.exercise else "") or (session.workout.title if session.workout else "")
         data = {"session_id": session.id, "workout_id": session.workout_id}
-        if current_user.id == owner.id:
-            notify.athlete_wrote(db, owner, message.body, where, f"msg:{message.id}", data)
+        if row:
+            data["workout_exercise_id"] = row.id
+        if message.from_athlete:
+            notify.athlete_wrote(db, owner, message.body, where, f"msg:{message.id}", data, feedback=bool(row))
         else:
             notify.coach_replied(db, current_user, owner, message.body, where, message.id, data)
-    return {"session_id": session.id, "messages": journal.thread(session, current_user, owner)}
+    return journal.thread_payload(db, session, current_user, row)
+
+
+@app.get("/api/sessions/{session_id}/messages")
+def get_session_messages(
+    session_id: int,
+    workout_exercise_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: crud.User = Depends(require_auth),
+):
+    """One thread: the workout's, or one exercise's Feedback."""
+    return journal.read_thread(db, current_user, session_id, workout_exercise_id)
 
 
 @app.get("/api/exercise-history")
@@ -883,6 +898,30 @@ def save_notification_settings(
     current_user: crud.User = Depends(require_auth),
 ):
     notify.save_prefs(db, current_user, body.prefs)
+    return notify.settings_payload(db, current_user)
+
+
+@app.put("/api/notifications/questions/{question_id}/flag")
+def save_question_flag(
+    question_id: int,
+    body: QuestionFlagWrite,
+    db: Session = Depends(get_db),
+    current_user: crud.User = Depends(require_auth),
+):
+    """This coach's red flag on one question, set where the question is edited."""
+    notify.set_question_flag(db, current_user, question_id, body.op, body.value)
+    return notify.settings_payload(db, current_user)
+
+
+@app.put("/api/notifications/questionnaires/{exercise_id}")
+def save_questionnaire_notify(
+    exercise_id: int,
+    body: QuestionnaireNotifyWrite,
+    db: Session = Depends(get_db),
+    current_user: crud.User = Depends(require_auth),
+):
+    """What one questionnaire tells this coach, set where the questionnaire is edited."""
+    notify.set_questionnaire_mode(db, current_user, exercise_id, body.mode)
     return notify.settings_payload(db, current_user)
 
 @app.put("/api/sessions/{session_id}/duration", response_model=WorkoutSessionResponse)

@@ -1,9 +1,13 @@
 """Notifications: what a coach is told about, in the app and by email.
 
-An athlete's note, a finished questionnaire, and a PR each tell one coach: the coach who owns the
-calendar the athlete follows (or, for an athlete on no calendar, the coach of their team). That
+An athlete's message, a finished questionnaire, and a PR each tell one coach: the coach who owns
+the calendar the athlete follows (or, for an athlete on no calendar, the coach of their team). That
 coach chooses, per kind, whether to hear about it, about which athletes or groups, and whether an
-email goes out as well. A coach's reply in a workout thread tells the athlete, in the app only.
+email goes out as well. A coach's reply in a thread tells the athlete, who chooses whether that is
+emailed too.
+
+Someone who coaches their own calendar is told about their own athlete side as well: what they
+wrote as the athlete shows under the bell in the coach view, and their reply in the athlete view.
 
 Emails go through Resend when RESEND_API_KEY and NOTIFY_FROM_EMAIL are set. Without them the
 in-app list still works and no email is sent.
@@ -15,7 +19,7 @@ from typing import List, Optional
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import desc, func
+from sqlalchemy import desc
 from sqlalchemy.orm import Session
 
 from app import access, crud
@@ -34,7 +38,10 @@ from app.models import (
 logger = logging.getLogger("uvicorn.error")
 
 KINDS = ("note", "questionnaire", "pr")
+# Kinds sent to a person as an athlete. Every other kind is sent to them as a coach.
+ATHLETE_KINDS = ("reply",)
 FLAG_OPS = ("lte", "gte", "eq", "any")
+QUESTIONNAIRE_MODES = ("all", "flagged", "off")
 LIST_LIMIT = 40
 BODY_MAX = 600
 
@@ -43,10 +50,15 @@ def default_prefs() -> dict:
     scope = {"scope": "all", "athlete_ids": [], "group_ids": []}
     return {
         "note": dict(on=True, email=True, **scope),
-        "questionnaire": dict(on=True, email=False, which="all", questionnaire_ids=[], **scope),
-        "pr": dict(on=True, email=False, **scope),
+        # "which" is the choice for a questionnaire with none of its own in "modes"
+        # (by questionnaire id: "all", "flagged" or "off").
+        "questionnaire": dict(on=True, email=True, which="all", questionnaire_ids=[], modes={}, **scope),
+        # "reps" adds rep maxes (more reps at a weight than before) to heaviest-weight PRs.
+        "pr": dict(on=True, email=True, reps=False, **scope),
         # Red flags, by question id: {"op": "lte", "value": "3"}.
         "flags": {},
+        # The athlete's side: a coach's reply.
+        "reply": {"email": True},
     }
 
 
@@ -79,6 +91,16 @@ def normalize_prefs(raw) -> dict:
         if kind == "questionnaire":
             mine["which"] = "flagged" if given.get("which") == "flagged" else "all"
             mine["questionnaire_ids"] = _int_list(given.get("questionnaire_ids"))
+            modes = given.get("modes") if isinstance(given.get("modes"), dict) else {}
+            for key, mode in modes.items():
+                try:
+                    form_id = int(key)
+                except (TypeError, ValueError):
+                    continue
+                if form_id > 0 and mode in QUESTIONNAIRE_MODES:
+                    mine["modes"][str(form_id)] = mode
+        if kind == "pr":
+            mine["reps"] = bool(given.get("reps"))
     flags = raw.get("flags") if isinstance(raw.get("flags"), dict) else {}
     for key, rule in flags.items():
         try:
@@ -100,6 +122,9 @@ def normalize_prefs(raw) -> dict:
         else:
             value = ""
         prefs["flags"][str(question_id)] = {"op": rule["op"], "value": value}
+    reply = raw.get("reply") if isinstance(raw.get("reply"), dict) else {}
+    if "email" in reply:
+        prefs["reply"]["email"] = bool(reply["email"])
     return prefs
 
 
@@ -113,8 +138,7 @@ def get_prefs(db: Session, user: User) -> dict:
 
 
 def save_prefs(db: Session, user: User, raw) -> dict:
-    if not crud._staff_user(user):
-        raise HTTPException(status_code=403, detail="Notification settings are for coaches.")
+    """Save one person's choices. An athlete's are about replies; a coach's are about the rest."""
     prefs = normalize_prefs(raw)
     row = db.query(NotificationSetting).filter(NotificationSetting.user_id == user.id).first()
     if not row:
@@ -123,6 +147,42 @@ def save_prefs(db: Session, user: User, raw) -> dict:
     row.prefs = json.dumps(prefs)
     db.commit()
     return prefs
+
+
+def _require_coach(user: User) -> None:
+    if not crud._staff_user(user):
+        raise HTTPException(status_code=403, detail="Questionnaire notifications are for coaches.")
+
+
+def set_question_flag(db: Session, user: User, question_id: int, op: str, value: str) -> dict:
+    """Set or clear (empty op) this coach's red flag on one question. Edited with the question."""
+    _require_coach(user)
+    prefs = get_prefs(db, user)
+    key = str(int(question_id))
+    if not op:
+        prefs["flags"].pop(key, None)
+    else:
+        if op not in FLAG_OPS:
+            raise HTTPException(status_code=400, detail="That is not a red flag rule.")
+        prefs["flags"][key] = {"op": op, "value": value}
+        if key not in normalize_prefs(prefs)["flags"]:
+            raise HTTPException(status_code=400, detail="That red flag needs a number, or Yes or No.")
+    return save_prefs(db, user, prefs)
+
+
+def set_questionnaire_mode(db: Session, user: User, exercise_id: int, mode: str) -> dict:
+    """Choose what one questionnaire tells this coach: every response, red flags only, nothing,
+    or (empty) whatever their general setting says. Edited with the questionnaire."""
+    _require_coach(user)
+    prefs = get_prefs(db, user)
+    key = str(int(exercise_id))
+    if not mode:
+        prefs["questionnaire"]["modes"].pop(key, None)
+    elif mode in QUESTIONNAIRE_MODES:
+        prefs["questionnaire"]["modes"][key] = mode
+    else:
+        raise HTTPException(status_code=400, detail="Pick every response, red flags only, or off.")
+    return save_prefs(db, user, prefs)
 
 
 def email_ready() -> bool:
@@ -142,8 +202,13 @@ def settings_payload(db: Session, user: User) -> dict:
 # ---------------------------------------------------------------------------
 
 def recipient_for(db: Session, athlete: User) -> Optional[User]:
-    """The coach who owns the athlete's calendar. An athlete on no calendar, or on a calendar
-    whose coach has left, falls to their team's coach."""
+    """The athlete's coach, who is the one told.
+
+    The coach who owns the calendar the athlete follows. An athlete on no calendar (or on one
+    whose coach has left) falls to their team's coach. A coach who trains on their own
+    programming, on no calendar or team, is their own coach: they see it under the bell in the
+    coach view.
+    """
     coach_id = None
     if athlete.calendar_id:
         calendar = db.query(Calendar).filter(Calendar.id == athlete.calendar_id).first()
@@ -151,7 +216,9 @@ def recipient_for(db: Session, athlete: User) -> Optional[User]:
     if not coach_id and athlete.team_id:
         team = db.query(Group).filter(Group.id == athlete.team_id).first()
         coach_id = team.coach_id if team else None
-    if not coach_id or coach_id == athlete.id:
+    if not coach_id and crud._staff_user(athlete):
+        coach_id = athlete.id
+    if not coach_id:
         return None
     coach = db.query(User).filter(User.id == coach_id).first()
     if not coach or not access.same_gym(coach, athlete) or not crud._staff_user(coach):
@@ -260,6 +327,11 @@ def _drop(db: Session, recipient: User, dedupe_key: str) -> None:
         db.commit()
 
 
+def _email(choice: dict, recipient: User, about: Optional[User]) -> bool:
+    """Whether this also goes out by email. Nobody is emailed about what they wrote themselves."""
+    return bool(choice.get("email")) and not (about and about.id == recipient.id)
+
+
 def _name(user: Optional[User]) -> str:
     return ((user.name if user else "") or "An athlete").strip()
 
@@ -287,8 +359,9 @@ def _safely(action):
 @_safely
 def athlete_wrote(
     db: Session, athlete: User, text: str, where: str, key: str, data: Optional[dict] = None, journal: bool = False,
+    feedback: bool = False,
 ):
-    """An athlete left a note: on a workout, on an exercise, or in their journal."""
+    """An athlete wrote to their coach: a note on a workout, feedback on an exercise, or a journal entry."""
     coach = recipient_for(db, athlete)
     if not coach:
         return None
@@ -297,27 +370,21 @@ def athlete_wrote(
         return None
     if journal:
         title = f"{_name(athlete)} wrote in their journal"
+    elif feedback:
+        title = f"{_name(athlete)} sent feedback" + (f" on {where}" if where else "")
     else:
         title = f"{_name(athlete)} left a note" + (f" on {where}" if where else "")
     payload = dict(data or {}, athlete_id=athlete.id)
-    return _push(db, coach, "note", athlete, title, text, payload, key, email=choice.get("email", False))
-
-
-@_safely
-def note_cleared(db: Session, athlete: User, key: str):
-    coach = recipient_for(db, athlete)
-    if coach:
-        _drop(db, coach, key)
+    return _push(db, coach, "note", athlete, title, text, payload, key, email=_email(choice, coach, athlete))
 
 
 @_safely
 def coach_replied(db: Session, coach: User, athlete: User, text: str, where: str, message_id: int, data: Optional[dict] = None):
-    """A coach answered in a workout thread. The athlete sees it in the app."""
-    if coach.id == athlete.id:
-        return None
+    """A coach answered in a thread. The athlete sees it in the app, and by email unless they turned that off."""
     title = f"{_name(coach)} replied" + (f" on {where}" if where else "")
     payload = dict(data or {}, athlete_id=athlete.id)
-    return _push(db, athlete, "reply", athlete, title, text, payload, f"reply:{message_id}", email=False)
+    email = _email(get_prefs(db, athlete)["reply"], athlete, coach)
+    return _push(db, athlete, "reply", athlete, title, text, payload, f"reply:{message_id}", email=email)
 
 
 def _is_flagged(rule: Optional[dict], answer: str) -> bool:
@@ -346,8 +413,12 @@ def questionnaire_done(db: Session, athlete: User, session: WorkoutSession, row:
     key = f"q:{session.id}:{row.id}"
     if not choice:
         return None
-    only = choice.get("questionnaire_ids") or []
-    if only and row.exercise_id not in only:
+    mode = (choice.get("modes") or {}).get(str(row.exercise_id))
+    if not mode:
+        # No choice of its own: the general setting, and the older "only these questionnaires" list.
+        only = choice.get("questionnaire_ids") or []
+        mode = "off" if only and row.exercise_id not in only else choice.get("which", "all")
+    if mode == "off":
         return None
     try:
         parsed = json.loads(details) if details else {}
@@ -366,28 +437,53 @@ def questionnaire_done(db: Session, athlete: User, session: WorkoutSession, row:
             line = "⚑ " + line
         lines.append(line)
     flagged = bool(flagged_lines)
-    if choice.get("which") == "flagged" and not flagged:
+    if mode == "flagged" and not flagged:
         # An answer changed back out of the red: take the alert away again.
         _drop(db, coach, key)
         return None
     name = row.exercise.name if row.exercise else "a questionnaire"
     title = f"{_name(athlete)} {'flagged an answer on' if flagged else 'filled in'} {name}"
-    body = "\n".join(flagged_lines if choice.get("which") == "flagged" else lines)
+    body = "\n".join(flagged_lines if mode == "flagged" else lines)
     data = {"athlete_id": athlete.id, "session_id": session.id, "workout_id": session.workout_id}
-    return _push(db, coach, "questionnaire", athlete, title, body, data, key, email=choice.get("email", False), flagged=flagged)
+    return _push(db, coach, "questionnaire", athlete, title, body, data, key, email=_email(choice, coach, athlete), flagged=flagged)
 
 
 def _weight_text(weight: float, athlete: User) -> str:
     unit = "lbs" if str(athlete.load_unit or "").lower() == "lbs" else "kg"
-    number = f"{weight:.2f}".rstrip("0").rstrip(".")
-    return f"{number} {unit}"
+    return f"{_number(weight)} {unit}"
+
+
+def _number(value: float) -> str:
+    return f"{value:.2f}".rstrip("0").rstrip(".")
+
+
+def rep_maxes(today: list, before: list) -> list:
+    """Today's sets that are rep maxes: more reps than on any earlier day at that weight or heavier.
+
+    Each is (weight, reps, most reps before at that weight or heavier). A set heavier than
+    anything before is the weight PR, not a rep max, and is left out.
+    """
+    out = []
+    best = [s for s in today if s[0] > 0 and s[1] > 0]
+    # Only today's best sets: one that another of today's sets matches or beats says nothing new.
+    best = [s for s in best if not any(o != s and o[0] >= s[0] and o[1] >= s[1] for o in best)]
+    for weight, reps in sorted(set(best), reverse=True):
+        earlier = [r for w, r in before if w >= weight and r > 0]
+        if not earlier:
+            continue
+        most = max(earlier)
+        if reps > most:
+            out.append((weight, reps, most))
+    return out
 
 
 @_safely
 def pr_check(db: Session, athlete: User, session: WorkoutSession, row: WorkoutExercise):
-    """After a set is saved: is today's heaviest set on this exercise heavier than every day before?
+    """After a set is saved: is today a PR on this exercise?
 
-    The first day an athlete logs an exercise is not a PR: there is nothing to beat yet.
+    Always: today's heaviest set is heavier than every day before. With rep maxes turned on, also:
+    more reps than ever before at a weight. The first day an athlete logs an exercise is not a PR:
+    there is nothing to beat yet.
     """
     coach = recipient_for(db, athlete)
     if not coach:
@@ -395,24 +491,33 @@ def pr_check(db: Session, athlete: User, session: WorkoutSession, row: WorkoutEx
     choice = _wanted(get_prefs(db, coach), "pr", athlete)
     if not choice:
         return None
-    same_exercise = (
-        db.query(func.max(SetLog.weight))
+    logs = (
+        db.query(SetLog.session_id, SetLog.weight, SetLog.reps)
         .join(WorkoutSession, SetLog.session_id == WorkoutSession.id)
         .join(WorkoutExercise, SetLog.workout_exercise_id == WorkoutExercise.id)
         .filter(WorkoutSession.user_id == athlete.id, WorkoutExercise.exercise_id == row.exercise_id)
+        .all()
     )
-    today = same_exercise.filter(SetLog.session_id == session.id).scalar() or 0
-    before = same_exercise.filter(SetLog.session_id != session.id).scalar() or 0
+    today_sets = [(w or 0, r or 0) for sid, w, r in logs if sid == session.id]
+    before_sets = [(w or 0, r or 0) for sid, w, r in logs if sid != session.id]
+    today = max([w for w, _ in today_sets], default=0)
+    before = max([w for w, _ in before_sets], default=0)
     key = f"pr:{session.id}:{row.exercise_id}"
-    if not (before > 0 and today > before):
+    lines = []
+    if before > 0 and today > before:
+        lines.append(f"{_weight_text(today, athlete)}, up from {_weight_text(before, athlete)}.")
+    if choice.get("reps") and before > 0:
+        for weight, reps, most in rep_maxes(today_sets, before_sets):
+            lines.append(f"{_weight_text(weight, athlete)} × {_number(reps)}: a rep max, up from {_number(most)} reps.")
+    if not lines:
         # A mistyped weight that was corrected: the PR it announced never happened.
         _drop(db, coach, key)
         return None
     name = row.exercise.name if row.exercise else "an exercise"
     title = f"{_name(athlete)} hit a PR on {name}"
-    body = f"{_weight_text(today, athlete)}, up from {_weight_text(before, athlete)}."
+    body = "\n".join(lines)
     data = {"athlete_id": athlete.id, "session_id": session.id, "workout_id": session.workout_id, "exercise_id": row.exercise_id}
-    return _push(db, coach, "pr", athlete, title, body, data, key, email=choice.get("email", False))
+    return _push(db, coach, "pr", athlete, title, body, data, key, email=_email(choice, coach, athlete))
 
 
 # ---------------------------------------------------------------------------
@@ -427,8 +532,17 @@ def _stamp(value: Optional[datetime]) -> str:
     return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _in_view(query, user: User):
+    """Someone who both coaches and trains sees, in each view, what was sent to that side of them."""
+    if crud._staff_user(user) and access.is_athlete(user):
+        if (user.role or "").lower() in ("athlete", "student"):
+            return query.filter(Notification.kind.in_(ATHLETE_KINDS))
+        return query.filter(Notification.kind.notin_(ATHLETE_KINDS))
+    return query
+
+
 def listing(db: Session, user: User) -> dict:
-    mine = db.query(Notification).filter(Notification.user_id == user.id)
+    mine = _in_view(db.query(Notification).filter(Notification.user_id == user.id), user)
     unread = mine.filter(Notification.read_at.is_(None)).count()
     rows = mine.order_by(desc(Notification.created_at), desc(Notification.id)).limit(LIST_LIMIT).all()
     items = []
@@ -452,11 +566,12 @@ def listing(db: Session, user: User) -> dict:
 
 
 def unread_count(db: Session, user: User) -> int:
-    return db.query(Notification).filter(Notification.user_id == user.id, Notification.read_at.is_(None)).count()
+    mine = db.query(Notification).filter(Notification.user_id == user.id, Notification.read_at.is_(None))
+    return _in_view(mine, user).count()
 
 
 def mark_read(db: Session, user: User, ids: Optional[List[int]] = None, everything: bool = False) -> dict:
-    query = db.query(Notification).filter(Notification.user_id == user.id, Notification.read_at.is_(None))
+    query = _in_view(db.query(Notification).filter(Notification.user_id == user.id, Notification.read_at.is_(None)), user)
     if not everything:
         wanted = _int_list(ids or [])
         if not wanted:

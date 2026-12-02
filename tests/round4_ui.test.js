@@ -306,7 +306,9 @@ await (async () => {
   assert.ok(lib.weekNoteHtml(week).includes("Deload week"));
 
   state.weekNotesFolded = {};
-  const textarea = { dataset: { focus: "week-note-" + week } };
+  // Focus still inside the week's notes area (its own box or its phase's) is not a click-away.
+  const home = { dataset: { weekNotes: week } };
+  const textarea = { dataset: { focus: "week-note-" + week }, closest: (sel) => (sel === "[data-week-notes]" ? home : null) };
   sandbox.document.querySelector = (sel) => (sel.includes("week-note-" + week) ? textarea : null);
   sandbox.document.activeElement = textarea;
   lib.blurWeekNote(week);

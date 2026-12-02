@@ -116,12 +116,19 @@ button { cursor: pointer; }
   color: #e6e6e6; font: inherit; font-size: 12px; font-weight: 400; letter-spacing: 0; line-height: 1.4; padding: 6px 8px;
 }
 .week-note:focus { outline: 2px solid #3d6fd6; border-color: #3d6fd6; }
-/* A week's goals, schedule, and notes sit side by side, a third each. */
-.week-boxes { flex-basis: 100%; width: 100%; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; align-items: start; }
-.week-box { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+/* An open week: its phase's goals, schedule, and notes in three columns the same height, then
+   the week's own notes the full width. The boxes grow with their text (fitNoteBoxes). */
+.week-open { flex-basis: 100%; width: 100%; display: flex; flex-direction: column; gap: 6px; }
+.phase-cols { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; align-items: stretch; margin-top: 4px; }
+.phase-col, .week-own { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .week-box-h { color: #9a9a9a; font-size: 10px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
 .week-banner.in-phase .week-box-h { color: #e2e2e2; }
-@media (max-width: 760px) { .week-boxes { grid-template-columns: 1fr; } }
+.phase-note .week-box-h { color: #9a9a9a; }
+.week-open .week-note { flex: none; resize: none; overflow: hidden; min-height: 44px; }
+.week-open .week-note.phase-box { min-height: 62px; background: #161616; }
+@media (max-width: 760px) { .phase-cols { grid-template-columns: 1fr; } }
+.ph-boxes { display: flex; flex-direction: column; gap: 8px; }
+.ph-form .ph-boxes textarea { resize: none; overflow: hidden; min-height: 62px; }
 .week-banner.in-phase { padding: 4px 8px; border-radius: 6px; color: #f1f5ff; }
 .week-banner.in-phase .week-note-toggle { color: #d6d6d6; }
 .week-banner.in-phase .week-note-preview { color: #dedede; }
@@ -255,6 +262,13 @@ input.day-title::placeholder { color: #8d8d8d; font-weight: 500; }
 .vid-mark { display: inline-flex; align-items: center; color: #7eb6ff; flex: 0 0 auto; margin-left: 6px; vertical-align: -2px; }
 .opt .vid-mark { margin-left: 0; }
 #app.light .vid-mark { color: var(--ui-accent); }
+/* A mark that opens its video: a bigger target than the icon, and it reads as clickable. */
+.vid-mark.vid-open { cursor: pointer; padding: 4px; margin: -4px -4px -4px 2px; border-radius: 6px; }
+.opt .vid-mark.vid-open { margin-left: -4px; }
+.vid-mark.vid-open:hover { background: rgba(126, 182, 255, .18); color: #b9d6ff; }
+#app.light .vid-mark.vid-open:hover { background: rgba(47, 111, 237, .12); color: var(--ui-accent); }
+a.ui-badge.vid-badge { text-decoration: none; cursor: pointer; }
+a.ui-badge.vid-badge:hover { border-color: var(--ui-accent); color: var(--ui-accent); }
 .ui-badge svg { vertical-align: -2px; margin-right: 3px; }
 /* The exercise name in the editor opens the search, to swap in a different exercise. */
 .name-swap { display: flex; align-items: center; gap: 6px; text-align: left; cursor: pointer; }

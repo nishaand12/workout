@@ -315,11 +315,16 @@ class SessionExerciseNote(BaseModel):
     body: str = ""
     model_config = ConfigDict(from_attributes=True)
 
+class SessionExerciseThread(BaseModel):
+    workout_exercise_id: int
+    count: int = 0
+
 class WorkoutSessionDetailResponse(WorkoutSessionResponse):
     workout: WorkoutDetailResponse
     set_logs: List[SetLogResponse] = []
     # What the athlete wrote about each exercise that day.
     exercise_notes: List[SessionExerciseNote] = []
+    exercise_threads: List[SessionExerciseThread] = []
     model_config = ConfigDict(from_attributes=True)
 
 class ExerciseNoteWrite(BaseModel):
@@ -328,6 +333,15 @@ class ExerciseNoteWrite(BaseModel):
 
 class SessionMessageWrite(BaseModel):
     body: str
+    # Set to write in one exercise's Feedback thread; left out for the thread on the workout.
+    workout_exercise_id: Optional[int] = None
+
+class QuestionFlagWrite(BaseModel):
+    op: str = ""
+    value: str = ""
+
+class QuestionnaireNotifyWrite(BaseModel):
+    mode: str = ""
 
 class NotificationsRead(BaseModel):
     ids: List[int] = []

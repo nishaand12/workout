@@ -349,13 +349,13 @@ const state = {
   weekNotes: {},
   questionBank: [],
   phases: {},
-  weekExtra: {},
   // Notifications, and what athletes have written (their own view, the coach's, and Build's rail).
   notif: { unread: 0, items: [], loaded: false, open: false },
   myNotes: { items: [], at: 0, loaded: false, loading: false },
   coachNotes: { items: [], at: 0, loaded: false, loading: false },
   panelNotes: { key: "", loading: false, items: [] },
   replyDrafts: {},
+  notifPrefs: null,
   phaseDraft: null,
   phaseMiniStart: null,
   weekNotesFolded: readFoldedWeeks(),
@@ -728,9 +728,18 @@ function render() {
   if (pending) state.pendingFocus = "";
   // Swapping the page out blurs the focused box; handlers check this so they do not read it as leaving.
   render.busy = true;
+  const calTop = () => { const cal = document.querySelector(".build-cal"); return cal ? cal.scrollTop : 0; };
+  let placedAt = 0;
   try {
     root.innerHTML = nav() + '<div class="shell">' + body() + "</div>" + toastHtml + modalHtml();
-    // The editor first: the swap search hangs off the exercise name inside it.
+    // The notes boxes take their heights before anything is measured against the calendar.
+    if (state.view === "build") fitNoteBoxes();
+    // The calendar's scroll comes back first. The new page starts at the top, and a box placed
+    // against that would sit in the wrong spot until the next frame: a press arriving in between
+    // (a redraw during a save is when it does) lands on the calendar underneath the box.
+    restoreBuildScroll();
+    placedAt = calTop();
+    // The editor before the search: the swap search hangs off the exercise name inside it.
     placeEditorPop(true);
     placeSearchPop();
     if (chainScrollTop) {
@@ -755,7 +764,12 @@ function render() {
   } finally {
     render.busy = false;
   }
+  // Giving a field the focus can scroll the calendar, so put it back and the boxes with it.
   restoreBuildScroll();
+  if (calTop() !== placedAt) {
+    placeEditorPop(true);
+    placeSearchPop();
+  }
 }
 
 function placeSearchPop() {
@@ -801,9 +815,10 @@ function placeSearchPop() {
   pop.classList.add("is-placed");
 }
 
-// Where the open edit box was put, and where its exercise's row was then. A redraw of the same
-// box keeps it at that spot beside the row, so a change inside it (one more set makes it wider)
-// never moves the buttons out from under the pointer. Scrolling still carries it with the row.
+// Which side of its day the open edit box was put on. A redraw of the same box keeps that, so a
+// change inside it (one more set makes it wider) never moves the buttons sideways out from under
+// the pointer. Its height is always worked out afresh from its exercise's row, so it stays beside
+// the row however the calendar is scrolled.
 let editorPin = null;
 function placeEditorPop(keep) {
   const pop = document.querySelector(".editor.build-editor");
@@ -831,20 +846,17 @@ function placeEditorPop(keep) {
   let left = column.right + gap;
   if (left + pw > vw - margin) left = column.left - gap - pw;
   if (left < margin) left = Math.max(margin, Math.min(vw - margin - pw, rect.left));
-  let top = rect.top - 8;
   if (keep && editorPin && editorPin.key === pinKey) {
-    // Same box, redrawn or scrolled: hold its corner against the row, and only pull it back
-    // if it would leave the window.
+    // Same box, redrawn or scrolled: hold its edge against the day, and only pull it back if it
+    // would leave the window.
     left = editorPin.left + (column.left - editorPin.columnLeft);
-    top = editorPin.top + (rect.top - editorPin.rowTop);
     left = Math.max(margin, Math.min(left, vw - margin - pw));
-    top = Math.min(top, vh - margin - ph);
-    if (top < minTop) top = minTop;
   } else {
-    if (top + ph > vh - margin) top = vh - margin - ph;
-    if (top < minTop) top = minTop;
-    editorPin = { key: pinKey, left, top, columnLeft: column.left, rowTop: rect.top };
+    editorPin = { key: pinKey, left, columnLeft: column.left };
   }
+  let top = rect.top - 8;
+  if (top + ph > vh - margin) top = vh - margin - ph;
+  if (top < minTop) top = minTop;
   pop.style.left = Math.round(left) + "px";
   pop.style.top = Math.round(top) + "px";
   pop.classList.add("is-placed");
@@ -1594,11 +1606,9 @@ async function loadWeekNotes(targetId, query) {
   try {
     const rows = await api("GET", "/api/calendar/week-notes" + query);
     const notes = state.weekNotes[targetId] || (state.weekNotes[targetId] = {});
-    const extra = state.weekExtra[targetId] || (state.weekExtra[targetId] = {});
     (rows || []).forEach((row) => {
       if (weekNoteTimers[targetId + "|" + row.week_start]) return;
       notes[row.week_start] = row.body || "";
-      extra[row.week_start] = { goals: row.goals || "", schedule: row.schedule || "" };
     });
     if (state.view === "build" && state.athleteId === targetId) render();
   } catch (err) {
@@ -1608,17 +1618,107 @@ async function loadWeekNotes(targetId, query) {
 function weekNote(week, targetId = state.athleteId) {
   return ((state.weekNotes[targetId] || {})[week]) || "";
 }
-// A week has three boxes: goals, schedule, and notes. Notes is the one weeks always had.
-const WEEK_BOXES = [["goals", "Goals"], ["schedule", "Schedule"], ["notes", "Notes"]];
-function weekBox(week, box, targetId = state.athleteId) {
-  if (box === "notes") return weekNote(week, targetId);
-  return (((state.weekExtra[targetId] || {})[week]) || {})[box] || "";
-}
+// A phase has three boxes: goals, schedule, and notes. A week has one, its notes.
+const PHASE_BOXES = [["goals", "Goals"], ["schedule", "Schedule"], ["notes", "Notes"]];
 function weekHasText(week, targetId = state.athleteId) {
-  return WEEK_BOXES.some(([box]) => weekBox(week, box, targetId).trim());
+  return !!weekNote(week, targetId).trim();
 }
-function weekBoxFocus(week, box) {
-  return (box === "notes" ? "week-note-" : "week-" + box + "-") + week;
+
+// ---------------------------------------------------------------------------
+// Bullets in the notes boxes. The text stays plain: a bullet is a "•" at the start of a line.
+//   "- " or "* " at the start of a line becomes a bullet;
+//   Enter on a bullet starts the next one, and on an empty bullet steps back out;
+//   Tab on a bullet indents it a level, Shift+Tab brings it back.
+// ---------------------------------------------------------------------------
+const BULLETS = ["•", "◦", "▪"];
+const BULLET_INDENT = "    ";
+const BULLET_LINE = /^( *)([•◦▪]) ?(.*)$/;
+function bulletLevel(indent) {
+  return Math.min(BULLETS.length - 1, Math.floor(String(indent || "").length / BULLET_INDENT.length));
+}
+function bulletStart(level) {
+  return BULLET_INDENT.repeat(level) + BULLETS[level] + " ";
+}
+// What a key does to the text, or null when the key should do what it always does.
+function bulletEdit(value, start, end, key, shift) {
+  const text = String(value || "");
+  const lineStart = text.lastIndexOf("\n", start - 1) + 1;
+  let lineEnd = text.indexOf("\n", end);
+  if (lineEnd < 0) lineEnd = text.length;
+  if (key === " ") {
+    if (start !== end) return null;
+    const typed = text.slice(lineStart, start).match(/^( *)[-*]$/);
+    if (!typed) return null;
+    const made = bulletStart(bulletLevel(typed[1]));
+    return { value: text.slice(0, lineStart) + made + text.slice(start), start: lineStart + made.length, end: lineStart + made.length };
+  }
+  if (key === "Enter") {
+    if (start !== end || shift) return null;
+    const line = text.slice(lineStart, lineEnd).match(BULLET_LINE);
+    if (!line) return null;
+    const level = bulletLevel(line[1]);
+    if (!line[3].trim()) {
+      const made = level > 0 ? bulletStart(level - 1) : "";
+      return { value: text.slice(0, lineStart) + made + text.slice(lineEnd), start: lineStart + made.length, end: lineStart + made.length };
+    }
+    const made = "\n" + bulletStart(level);
+    return { value: text.slice(0, start) + made + text.slice(start), start: start + made.length, end: start + made.length };
+  }
+  if (key === "Tab") {
+    const lines = text.slice(lineStart, lineEnd).split("\n");
+    if (!BULLET_LINE.test(lines[0])) return null;
+    let firstDelta = 0;
+    let total = 0;
+    let changed = false;
+    const next = lines.map((line, index) => {
+      const m = line.match(BULLET_LINE);
+      if (!m) return line;
+      const level = bulletLevel(m[1]);
+      const to = Math.max(0, Math.min(BULLETS.length - 1, level + (shift ? -1 : 1)));
+      if (to === level) return line;
+      changed = true;
+      const made = bulletStart(to) + m[3];
+      if (index === 0) firstDelta = made.length - line.length;
+      total += made.length - line.length;
+      return made;
+    });
+    // Shift+Tab on a bullet already at the edge leaves the box, as Shift+Tab does anywhere else.
+    if (!changed) return shift ? null : { value: text, start, end };
+    const newStart = Math.max(lineStart, start + firstDelta);
+    return { value: text.slice(0, lineStart) + next.join("\n") + text.slice(lineEnd), start: newStart, end: start === end ? newStart : end + total };
+  }
+  return null;
+}
+function noteKey(ev) {
+  if (!ev || ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  const key = ev.key === "Spacebar" ? " " : ev.key;
+  if (key !== "Tab" && key !== "Enter" && key !== " ") return;
+  const el = ev.target;
+  if (!el || el.selectionStart == null) return;
+  const edit = bulletEdit(el.value, el.selectionStart, el.selectionEnd, key, ev.shiftKey);
+  if (!edit) return;
+  ev.preventDefault();
+  if (edit.value !== el.value) {
+    el.value = edit.value;
+    el.setSelectionRange(edit.start, edit.end);
+    if (typeof el.oninput === "function") el.oninput({ target: el });
+  }
+}
+// Boxes that sit side by side are all as tall as the fullest one, and never shorter than a few
+// lines, so the three line up whatever is in them and grow together as one fills.
+function fitNoteBoxes(scope) {
+  const root = scope && scope.querySelectorAll ? scope : document;
+  const sets = Array.from(root.querySelectorAll("[data-fit-group]")).map((group) => Array.from(group.querySelectorAll("textarea")))
+    .concat(Array.from(root.querySelectorAll("textarea[data-fit]")).map((box) => [box]))
+    .filter((boxes) => boxes.length);
+  if (!sets.length) return;
+  // All the writes, then all the reads, then all the writes: the page is laid out once, not
+  // once per box.
+  sets.forEach((boxes) => boxes.forEach((box) => { box.style.height = "auto"; }));
+  const heights = sets.map((boxes) => Math.max.apply(null, boxes.map((box) => box.scrollHeight || 0)));
+  sets.forEach((boxes, index) => {
+    if (heights[index]) boxes.forEach((box) => { box.style.height = (heights[index] + 2) + "px"; });
+  });
 }
 function readFoldedWeeks() {
   try {
@@ -1641,16 +1741,10 @@ function toggleWeekNote(week, ev) {
   if (!open) state.pendingFocus = "week-note-" + week;
   render();
 }
-function setWeekNote(week, value, box) {
+function setWeekNote(week, value) {
   const targetId = state.athleteId;
-  if (box === "goals" || box === "schedule") {
-    const extra = state.weekExtra[targetId] || (state.weekExtra[targetId] = {});
-    extra[week] = Object.assign({ goals: "", schedule: "" }, extra[week]);
-    extra[week][box] = value;
-  } else {
-    const notes = state.weekNotes[targetId] || (state.weekNotes[targetId] = {});
-    notes[week] = value;
-  }
+  const notes = state.weekNotes[targetId] || (state.weekNotes[targetId] = {});
+  notes[week] = value;
   const key = targetId + "|" + week;
   clearTimeout(weekNoteTimers[key]);
   weekNoteTimers[key] = setTimeout(() => saveWeekNote(targetId, week), WEEK_NOTE_SAVE_MS);
@@ -1665,14 +1759,13 @@ function flushWeekNote(week) {
 // same textarea, so the fold waits a tick and only lands on a real click-away.
 function blurWeekNote(week) {
   flushWeekNote(week);
+  flushPhaseBoxes();
   const targetId = state.athleteId;
   setTimeout(() => {
-    // Moving between the week's three boxes is not a click-away.
-    const stillIn = WEEK_BOXES.some(([box]) => {
-      const again = document.querySelector(`[data-focus="${weekBoxFocus(week, box)}"]`);
-      return again && document.activeElement === again;
-    });
-    if (stillIn) return;
+    // Moving between the week's boxes (its own notes and its phase's three) is not a click-away.
+    const active = document.activeElement;
+    const home = active && active.closest ? active.closest("[data-week-notes]") : null;
+    if (home && home.dataset && home.dataset.weekNotes === week) return;
     if (state.athleteId !== targetId || !weekNoteOpen(week, targetId)) return;
     // A week showing its phase's notes stays open; only the coach folds it.
     if (weekPhaseNotes(week, targetId).length) return;
@@ -1687,46 +1780,72 @@ async function saveWeekNote(targetId, week) {
   const target = weekNoteTarget(targetId);
   if (!target) return;
   try {
-    await api("PUT", "/api/calendar/week-notes", Object.assign({
-      week_start: week,
-      goals: weekBox(week, "goals", targetId),
-      schedule: weekBox(week, "schedule", targetId),
-      body: weekNote(week, targetId)
-    }, target));
+    await api("PUT", "/api/calendar/week-notes", Object.assign({ week_start: week, body: weekNote(week, targetId) }, target));
   } catch (err) {
     console.error("Failed to save week note:", err);
     toast("Week note did not save");
   }
 }
+// A phase's goals, schedule, and notes are typed right where they show: above the weeks of the
+// phase. Typing in one saves the phase a moment later, the way a week's own notes save.
+const phaseBoxTimers = {};
+function setPhaseBox(phaseId, box, value) {
+  const targetId = state.athleteId;
+  const p = phasesFor(targetId).find((row) => row.id === phaseId);
+  if (!p || !PHASE_BOXES.some(([key]) => key === box)) return;
+  p[box] = value;
+  if (state.phaseDraft && state.phaseDraft.id === phaseId) state.phaseDraft[box] = value;
+  const key = targetId + "|" + phaseId;
+  if (phaseBoxTimers[key]) clearTimeout(phaseBoxTimers[key].timer);
+  phaseBoxTimers[key] = { targetId, phaseId, timer: setTimeout(() => savePhaseBoxes(targetId, phaseId), WEEK_NOTE_SAVE_MS) };
+}
+function flushPhaseBoxes() {
+  Object.keys(phaseBoxTimers).forEach((key) => {
+    const waiting = phaseBoxTimers[key];
+    clearTimeout(waiting.timer);
+    savePhaseBoxes(waiting.targetId, waiting.phaseId);
+  });
+}
+async function savePhaseBoxes(targetId, phaseId) {
+  delete phaseBoxTimers[targetId + "|" + phaseId];
+  const target = weekNoteTarget(targetId);
+  const p = phasesFor(targetId).find((row) => row.id === phaseId);
+  if (!target || !p) return;
+  try {
+    await api("PUT", "/api/calendar/phases/" + phaseId, Object.assign({
+      name: p.name, goals: p.goals || "", schedule: p.schedule || "", notes: p.notes || "",
+      color: p.color || "", start_date: p.start_date, end_date: p.end_date
+    }, target));
+  } catch (err) {
+    console.error("Failed to save phase notes:", err);
+    toast("Phase notes did not save");
+  }
+}
+const BULLET_HINT = "Type - and a space for a bullet. Tab indents it.";
 function weekNoteHtml(week) {
   const open = weekNoteOpen(week);
+  const phases = weekPhases(week);
   const phaseNotes = weekPhaseNotes(week);
   const hasText = weekHasText(week);
-  const firstBox = WEEK_BOXES.map(([box]) => weekBox(week, box).trim()).find(Boolean) || "";
-  const firstPhase = phaseNotes[0] ? phaseNotes[0].name + ": " + (WEEK_BOXES.map(([box]) => String(phaseNotes[0][box] || "").trim()).find(Boolean) || "") : "";
-  const preview = (firstBox || firstPhase).split("\n")[0];
+  const own = weekNote(week);
+  const firstPhase = phaseNotes[0] ? phaseNotes[0].name + ": " + (PHASE_BOXES.map(([box]) => String(phaseNotes[0][box] || "").trim()).find(Boolean) || "") : "";
+  const preview = (own.trim() || firstPhase).split("\n")[0];
   const toggle = `<button type="button" class="week-note-toggle" aria-expanded="${open ? "true" : "false"}" onclick="toggleWeekNote('${week}', event)">${open ? "▾ Notes" : (hasText || phaseNotes.length) ? "▸ Notes" : "+ Notes"}</button>`;
   if (!open) return `${toggle}${preview ? `<span class="week-note-preview">${esc(preview)}</span>` : ""}`;
-  // Three columns: goals, schedule, notes. In each, the phase's text sits above the week's own.
-  // The phase's text is edited once, in the Programming builder.
-  const placeholders = {
-    goals: "Goals for this week",
-    schedule: "Schedule for this week",
-    notes: "Programming notes for this week. Athletes never see these."
-  };
-  const columns = WEEK_BOXES.map(([box, label]) => {
-    const text = weekBox(week, box);
-    const fromPhase = phaseNotes.filter((p) => String(p[box] || "").trim()).map((p) => `<div class="phase-note" style="border-left-color:${esc(p.color)}">
-        <div class="phase-note-h"><b>${esc(p.name)}</b><span>Phase</span><button type="button" class="week-note-toggle" onclick="openPhase(${p.id}, event)">Edit</button></div>
-        <div class="phase-note-body">${esc(String(p[box]).trim())}</div>
-      </div>`).join("");
-    const cls = box === "notes" ? "week-note" : "week-note week-note-" + box;
-    return `<div class="week-box" onclick="event.stopPropagation()">
-        <div class="week-box-h">${label}</div>${fromPhase}
-        <textarea class="${cls}" data-focus="${weekBoxFocus(week, box)}" aria-label="${label} for this week" rows="${Math.min(8, Math.max(2, text.split("\n").length))}" placeholder="${placeholders[box]}" oninput="setWeekNote('${week}', this.value, '${box}')" onblur="blurWeekNote('${week}')">${esc(text)}</textarea>
+  // The phase's goals, schedule, and notes: three columns the same height. Below them, the
+  // week's own notes, the full width.
+  const placeholders = { goals: "What this phase is for.", schedule: "Training days, testing, time off.", notes: "Loading, what to watch." };
+  const phaseBlocks = phases.map((p) => {
+    const columns = PHASE_BOXES.map(([box, label]) => `<label class="phase-col"><span class="week-box-h">${label}</span>
+        <textarea class="week-note phase-box" rows="3" data-focus="phase-${p.id}-${week}-${box}" aria-label="${label} for ${esc(p.name)}" placeholder="${placeholders[box]}" oninput="setPhaseBox(${p.id}, '${box}', this.value); fitNoteBoxes(this.closest('[data-fit-group]').parentNode)" onkeydown="noteKey(event)" onblur="blurWeekNote('${week}')">${esc(p[box] || "")}</textarea></label>`).join("");
+    return `<div class="phase-note" style="border-left-color:${esc(p.color)}">
+        <div class="phase-note-h"><b>${esc(p.name)}</b><span>Phase</span><button type="button" class="week-note-toggle" title="Change this phase's name, colour, or dates" onclick="openPhase(${p.id}, event)">Edit phase</button></div>
+        <div class="phase-cols" data-fit-group>${columns}</div>
       </div>`;
   }).join("");
-  return `${toggle}<span class="week-note-private">Coaches only</span><div class="week-boxes">${columns}</div>`;
+  const weekBox = `<label class="week-own"><span class="week-box-h">This week</span>
+      <textarea class="week-note" rows="2" data-fit data-focus="week-note-${week}" aria-label="Notes for this week" placeholder="Programming notes for this week. Athletes never see these." oninput="setWeekNote('${week}', this.value); fitNoteBoxes(this.parentNode)" onkeydown="noteKey(event)" onblur="blurWeekNote('${week}')">${esc(own)}</textarea></label>`;
+  return `${toggle}<span class="week-note-private">Coaches only · ${BULLET_HINT}</span><div class="week-open" data-week-notes="${week}" onclick="event.stopPropagation()">${phaseBlocks}${weekBox}</div>`;
 }
 
 function syncFromGymContext() {
@@ -1813,9 +1932,21 @@ function visibleChains() {
   return (state.chains || []).filter((chain) => !chain.hidden);
 }
 const VIDEO_ICON = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><rect x="1" y="3.5" width="9.5" height="9" rx="1.8" fill="currentColor"/><path d="M11.5 7 15 4.6v6.8L11.5 9z" fill="currentColor"/></svg>';
-// Marks an exercise that has a video attached.
+// Marks an exercise that has a video attached. Clicking the mark opens the video in a new tab,
+// without picking or opening the exercise it sits on.
+function safeVideoUrl(url) {
+  const text = String(url || "").trim();
+  return /^https?:\/\//i.test(text) ? text : "";
+}
 function videoMark(url) {
-  return url ? `<span class="vid-mark" title="Has a video" aria-label="Has a video">${VIDEO_ICON}</span>` : "";
+  const link = safeVideoUrl(url);
+  if (!link) return url ? `<span class="vid-mark" title="Has a video" aria-label="Has a video">${VIDEO_ICON}</span>` : "";
+  return `<span class="vid-mark vid-open" title="Watch the video" aria-label="Watch the video" data-video="${esc(link)}" onclick="openVideoMark(this, event)">${VIDEO_ICON}</span>`;
+}
+function openVideoMark(el, ev) {
+  if (ev) { ev.preventDefault(); ev.stopPropagation(); }
+  const link = safeVideoUrl(el && el.dataset ? el.dataset.video : "");
+  if (link) window.open(link, "_blank", "noopener");
 }
 function applyGymSaved(ctx) {
   const items = (ctx && ctx.items) || [];
@@ -2490,7 +2621,7 @@ function weekPhases(week, targetId = state.athleteId) {
   return phasesFor(targetId).filter((p) => p.start_date <= end && p.end_date >= week);
 }
 function weekPhaseNotes(week, targetId = state.athleteId) {
-  return weekPhases(week, targetId).filter((p) => WEEK_BOXES.some(([box]) => String(p[box] || "").trim()));
+  return weekPhases(week, targetId).filter((p) => PHASE_BOXES.some(([box]) => String(p[box] || "").trim()));
 }
 function phaseDate(date) {
   const d = new Date(date + "T12:00:00");
@@ -2718,10 +2849,12 @@ function phaseFormHtml() {
     ${clash ? `<div class="ph-warn">These days overlap ${esc(clash.name)}. Drag a range that is free.</div>` : ""}
     <label>Phase name<input type="text" data-focus="phase-name" maxlength="120" autocomplete="off" placeholder="4 week strength phase" value="${esc(draft.name)}" oninput="state.phaseDraft.name=this.value"></label>
     <div class="ph-swatches" role="group" aria-label="Phase colour">${swatches}</div>
-    <label>Goals<textarea data-focus="phase-goals" rows="3" placeholder="What this phase is for." oninput="state.phaseDraft.goals=this.value">${esc(draft.goals || "")}</textarea></label>
-    <label>Schedule<textarea data-focus="phase-schedule" rows="3" placeholder="Training days, testing, time off." oninput="state.phaseDraft.schedule=this.value">${esc(draft.schedule || "")}</textarea></label>
-    <label>Notes<textarea data-focus="phase-notes" rows="3" placeholder="Loading, what to watch." oninput="state.phaseDraft.notes=this.value">${esc(draft.notes || "")}</textarea></label>
-    <div class="bp-note">Each box shows in its own column above every week in the phase.</div>
+    <div class="ph-boxes" data-fit-group>
+      <label>Goals<textarea data-focus="phase-goals" rows="3" placeholder="What this phase is for." oninput="state.phaseDraft.goals=this.value; fitNoteBoxes(this.closest('form'))" onkeydown="noteKey(event)">${esc(draft.goals || "")}</textarea></label>
+      <label>Schedule<textarea data-focus="phase-schedule" rows="3" placeholder="Training days, testing, time off." oninput="state.phaseDraft.schedule=this.value; fitNoteBoxes(this.closest('form'))" onkeydown="noteKey(event)">${esc(draft.schedule || "")}</textarea></label>
+      <label>Notes<textarea data-focus="phase-notes" rows="3" placeholder="Loading, what to watch." oninput="state.phaseDraft.notes=this.value; fitNoteBoxes(this.closest('form'))" onkeydown="noteKey(event)">${esc(draft.notes || "")}</textarea></label>
+    </div>
+    <div class="bp-note">Each box shows in its own column above every week in the phase, and can be typed in there too. ${BULLET_HINT}</div>
     <div class="ph-actions">
       <button type="submit" class="ph-save">${draft.id ? "Save phase" : "Add phase"}</button>
       <button type="button" class="ghost" onclick="cancelPhaseDraft()">Cancel</button>
@@ -2742,7 +2875,7 @@ function phasesPanelHtml() {
       </button>
     </div>`).join("");
   return `<div class="bp-tools">
-      <div class="bp-note">Group weeks into phases. A phase colours its week banners in the calendar, and its goals, schedule, and notes show above each week's own. Athletes never see phases.</div>
+      <div class="bp-note">Group weeks into phases. A phase colours its week banners in the calendar, and its goals, schedule, and notes show in three columns above each week's own notes. Athletes never see phases.</div>
       <div class="ph-nav">
         <button type="button" class="ghost" aria-label="Earlier weeks" onclick="shiftPhaseMini(-4)">‹</button>
         <span>${esc(phaseDate(first))} – ${esc(phaseDate(last))}</span>
@@ -6668,17 +6801,22 @@ function primaryEntryField(it) {
   if (!keys.length || keys[0] === "reps") return "r";
   return keys[0];
 }
-function countsAsEntered(value) {
+// Whether a box holds an answer. A zero is an answer only for weight: a bodyweight set is
+// logged at 0, while 0 reps or 0 seconds is a set not done yet.
+function countsAsEntered(value, field) {
   if (value == null) return false;
   const text = String(value).trim();
-  if (!text || text === "0") return false;
+  if (!text) return false;
   const num = Number(text);
-  if (!Number.isNaN(num) && num === 0) return false;
+  if (!Number.isNaN(num) && num === 0) return field === "w";
   return true;
 }
+// What the athlete has to fill in for a set to count as done. Intensity (RPE and the like) is
+// never one of them: the coach's number stands unless the athlete changes it.
 function requiredEntryFields(it) {
   const lift = !!it && (it.type || "lift") === "lift";
   return ((it && it.props) || []).filter((key) => {
+    if (key === "intensity") return false;
     if (lift && key === "distance") return false;
     if (key === "load" && lift && it.completionOnly) return false;
     return true;
@@ -6697,13 +6835,13 @@ function prefillEntry(it, field, index) {
 function setIsComplete(it, entered) {
   const fields = requiredEntryFields(it);
   if (!fields.length) return false;
-  return fields.every((field) => countsAsEntered(entered && entered[field]));
+  return fields.every((field) => countsAsEntered(entered && entered[field], field));
 }
 // With nothing required, a set is done once the athlete enters any value in it (or completes
 // every set at once, which is the tick).
 function cellDone(it, entered, ticked) {
   if (requiredEntryFields(it).length) return setIsComplete(it, entered);
-  return !!ticked || entryColumns(it).some(([col]) => countsAsEntered(entered && entered[col]));
+  return !!ticked || entryColumns(it).some(([col]) => countsAsEntered(entered && entered[col], col));
 }
 function prescribedEntry(it, field, index) {
   const i = index || 0;
@@ -7164,8 +7302,10 @@ function feedCard(c, i) {
   if (thread) talk = threadHtml(thread);
   else if (c[3]) talk = `<blockquote class="ui-quote">${esc(c[3])}</blockquote>${s.id && s.athlete_note ? replyBoxHtml(s.id, "Reply to " + c[0]) : ""}`;
   const exerciseNotes = s.id
-    ? (state.coachNotes.items || []).filter((item) => item.kind === "exercise" && item.session_id === s.id)
-        .map((item) => `<div class="nt-exnote"><b>${esc(item.exercise_name)}</b>${esc(item.body)}</div>`).join("")
+    ? (state.coachNotes.items || []).filter((item) => item.session_id === s.id && (item.kind === "exercise" || item.kind === "feedback"))
+        .map((item) => item.kind === "feedback"
+          ? `<div class="nt-exnote nt-exfeed"><b>${esc(item.exercise_name)} · Feedback</b>${threadHtml(item)}</div>`
+          : `<div class="nt-exnote"><b>${esc(item.exercise_name)}</b>${esc(item.body)}</div>`).join("")
     : "";
   return `<article class="ui-feed-row">
     ${uiAvatar(c[0])}
@@ -8835,7 +8975,9 @@ function liftsView() {
     if (!server) return `<tr><td class="strong">${esc(l.name)}</td><td>${esc(l.type)}</td><td></td><td></td><td></td></tr>`;
     const tags = [
       l.hidden ? `<span class="ui-badge amber">Hidden</span>` : "",
-      l.video_url ? `<span class="ui-badge">${VIDEO_ICON} Video</span>` : "",
+      safeVideoUrl(l.video_url)
+        ? `<a class="ui-badge vid-badge" href="${esc(safeVideoUrl(l.video_url))}" target="_blank" rel="noopener" title="Watch the video" onclick="event.stopPropagation()">${VIDEO_ICON} Video</a>`
+        : (l.video_url ? `<span class="ui-badge">${VIDEO_ICON} Video</span>` : ""),
       l.completion_only ? `<span class="ui-badge green">Completion only</span>` : ""
     ].join(" ");
     const actions = l.hidden
@@ -8930,11 +9072,27 @@ function openQuestionnaireEditor(exerciseId) {
     exerciseId: record ? record.id : null,
     name: record ? record.name : "",
     pickQ: "",
-    questions: record ? (record.questions || []).map((q) => ({ id: q.id, text: q.text, answer_type: q.answer_type })) : []
+    questions: record ? (record.questions || []).map((q) => ({ id: q.id, text: q.text, answer_type: q.answer_type })) : [],
+    // What this questionnaire tells the coach ("" = their general setting), and their red flags.
+    notify: "",
+    flags: {}
   };
   state.pendingFocus = record ? "" : "questionnaire-name";
   if (!state.questionBank.length) loadQuestions().then(render);
+  fillNotifyChoices(state.modal);
   render();
+}
+// Puts the coach's stored choices into an editor that just opened, unless they already changed them.
+function fillNotifyChoices(m) {
+  wantNotifPrefs().then((prefs) => {
+    if (!prefs || state.modal !== m && !(state.modal && state.modal.parent === m)) return;
+    if (!m.flagsTouched) m.flags = JSON.parse(JSON.stringify(prefs.flags || {}));
+    if (m.type === "questionnaire" && !m.notifyTouched) {
+      m.notify = (m.exerciseId && ((prefs.questionnaire || {}).modes || {})[m.exerciseId]) || "";
+    }
+    m.prefsReady = true;
+    render();
+  });
 }
 function addQuestionnaireQuestion(questionId) {
   const m = state.modal;
@@ -8983,7 +9141,21 @@ async function saveQuestionnaire() {
     }
     refreshQuestionnaireItems();
     state.modal = null;
-    toast(m.exerciseId ? "Questionnaire updated" : "Questionnaire saved");
+    let told = true;
+    if (m.prefsReady) {
+      const stored = (((state.notifPrefs || {}).questionnaire || {}).modes || {})[saved.id] || "";
+      if ((m.notify || "") !== stored) {
+        try {
+          const res = await api("PUT", "/api/notifications/questionnaires/" + saved.id, { mode: m.notify || "" });
+          state.notifPrefs = res.prefs;
+        } catch (err) {
+          console.error(err);
+          told = false;
+        }
+      }
+      if (!(await saveQuestionFlags(m.flags || {}, m.questions.map((q) => q.id)))) told = false;
+    }
+    toast(told ? (m.exerciseId ? "Questionnaire updated" : "Questionnaire saved") : "Questionnaire saved, but its notification choices did not save");
   } catch (err) {
     toast(err.message || "Could not save that questionnaire");
   }
@@ -9007,9 +9179,12 @@ function openQuestionEditor(questionId, parent) {
     questionId: row ? row.id : null,
     text: row ? row.text : ((parent && String(parent.pickQ || "").trim()) || ""),
     answer_type: row ? row.answer_type : "scale",
-    parent: parent || null
+    parent: parent || null,
+    // This coach's red flag on the question, under its id (0 until a new question is saved).
+    flags: {}
   };
   state.pendingFocus = "question-text";
+  fillNotifyChoices(state.modal);
   render();
 }
 function createQuestionForQuestionnaire() {
@@ -9041,6 +9216,16 @@ async function saveQuestion() {
       row.questions = (row.questions || []).map((q) => (q.id === saved.id ? saved : q));
     });
     refreshQuestionnaireItems();
+    if (m.prefsReady) {
+      const rule = (m.flags || {})[m.questionId || 0] || null;
+      const flags = {};
+      if (rule && flagFitsAnswer(rule, saved.answer_type)) flags[saved.id] = rule;
+      if (!(await saveQuestionFlags(flags, [saved.id]))) toast("The question saved, but its red flag did not");
+      if (m.parent && m.parent.flags) {
+        if (flags[saved.id]) m.parent.flags[saved.id] = flags[saved.id];
+        else delete m.parent.flags[saved.id];
+      }
+    }
     if (m.parent) {
       const mine = m.parent.questions.find((q) => q.id === saved.id);
       if (mine) Object.assign(mine, { text: saved.text, answer_type: saved.answer_type });
@@ -9092,12 +9277,19 @@ function questionnaireEditorHtml(m) {
   m.questions.forEach((row) => { chosen[row.id] = true; });
   const matches = (state.questionBank || []).filter((row) => !chosen[row.id] && (!q || row.text.toLowerCase().includes(q)));
   const options = matches.slice(0, 6);
-  const members = m.questions.map((row, index) => `<div class="chain-member">
+  const members = m.questions.map((row, index) => `<div class="chain-member q-member">
       <span>${index + 1}. ${esc(row.text)} <span class="q-kind">${esc(answerTypeLabel(row.answer_type))}</span></span>
       <button type="button" aria-label="Move question ${index + 1} up" onclick="moveQuestionnaireQuestion(${index}, -1)">Up</button>
       <button type="button" aria-label="Move question ${index + 1} down" onclick="moveQuestionnaireQuestion(${index}, 1)">Down</button>
       <button type="button" aria-label="Remove question ${index + 1}" onclick="removeQuestionnaireQuestion(${index})">Remove</button>
+      ${m.prefsReady ? `<div class="q-flag"><span>⚑ Red flag</span>${notifFlagControl(row, (m.flags || {})[row.id])}</div>` : ""}
     </div>`).join("");
+  const general = ((state.notifPrefs || {}).questionnaire || {}).which === "flagged" ? "only red-flagged answers" : "every response";
+  const notify = m.prefsReady ? `<label class="edit-field"><span>Notify me</span><select class="field" aria-label="When to notify me about this questionnaire" onchange="state.modal.notify=this.value;state.modal.notifyTouched=true;render()">
+        <option value="" ${m.notify ? "" : "selected"}>My general setting (${general})</option>
+        ${QUESTIONNAIRE_NOTIFY.map(([value, label]) => `<option value="${value}" ${m.notify === value ? "selected" : ""}>${label}</option>`).join("")}
+      </select></label>
+      <p class="hint q-notify-hint">A red-flagged answer is marked ⚑ in the notification. Set a question's red flag on its row above. These choices are yours alone.</p>` : "";
   const rows = options.map((row) => `<button type="button" class="opt" onclick="addQuestionnaireQuestion(${row.id})"><span class="opt-name">${esc(row.text)}</span><span class="tag">${esc(answerTypeLabel(row.answer_type))}</span></button>`).join("");
   const more = matches.length > options.length ? `<div class="hint">${matches.length - options.length} more. Keep typing to narrow it down.</div>` : "";
   return `<div class="modal-back" onclick="if(event.target===this){state.modal=null;render()}"><div class="modal edit-modal chain-modal" onclick="event.stopPropagation()">
@@ -9113,6 +9305,7 @@ function questionnaireEditorHtml(m) {
         <button type="button" class="opt create-row" onclick="createQuestionForQuestionnaire()">+ Create new question${q ? ` “${esc(String(m.pickQ).trim())}”` : ""}</button>
       </div>
     </div>
+    ${notify}
     <button class="full save" type="button" onclick="saveQuestionnaire()">Save questionnaire</button>
     <button class="full" type="button" onclick="state.modal=null;render()">Cancel</button>
   </div></div>`;
@@ -9122,7 +9315,9 @@ function questionEditorHtml(m) {
     <h3>${m.questionId ? "Edit question" : "New question"}</h3>
     <div class="sub">${m.parent ? "Saved to your questions, then added to this questionnaire." : "Saved to your questions. Add it to a questionnaire to ask it."}</div>
     <label class="edit-field"><span>Question</span><input class="field" data-focus="question-text" maxlength="500" placeholder="How did you sleep last night?" value="${esc(m.text || "")}" oninput="state.modal.text=this.value" onkeydown="if(event.key==='Enter'){event.preventDefault();saveQuestion()}"></label>
-    <label class="edit-field"><span>Answer</span><select class="field" aria-label="Answer type" onchange="state.modal.answer_type=this.value">${ANSWER_TYPES.map(([value, label]) => `<option value="${value}" ${m.answer_type === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+    <label class="edit-field"><span>Answer</span><select class="field" aria-label="Answer type" onchange="state.modal.answer_type=this.value;render()">${ANSWER_TYPES.map(([value, label]) => `<option value="${value}" ${m.answer_type === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+    ${m.prefsReady ? `<div class="edit-field q-flag-field"><span>⚑ Red flag</span><div class="q-flag">${notifFlagControl({ id: m.questionId || 0, text: m.text || "this question", answer_type: m.answer_type }, flagFitsAnswer((m.flags || {})[m.questionId || 0], m.answer_type) ? m.flags[m.questionId || 0] : null)}</div>
+      <p class="hint">An answer that trips the red flag is marked ⚑ when you are notified, and is what "only red-flagged answers" looks for. This choice is yours alone.</p></div>` : ""}
     <button class="full save" type="button" onclick="saveQuestion()">Save question</button>
     <button class="full" type="button" onclick="closeQuestionEditor()">${m.parent ? "Back" : "Cancel"}</button>
   </div></div>`;
@@ -10726,6 +10921,8 @@ function modalHtml() {
   if (m.type === "question") return questionEditorHtml(m);
   if (m.type === "chain-scope") return chainScopeHtml(m);
   if (m.type === "ex-history") return exerciseHistoryHtml(m);
+  if (m.type === "ex-journal") return exerciseJournalHtml(m);
+  if (m.type === "ex-feedback") return exerciseFeedbackHtml(m);
   if (m.type === "notif-settings") return notificationSettingsHtml(m);
   if (m.type === "notif-detail") return notificationDetailHtml(m);
   if (m.type === "editor-name") {
@@ -11764,6 +11961,7 @@ function handleLogout(reason) {
   state.myNotes.items = [];
   state.coachNotes.items = [];
   state.replyDrafts = {};
+  state.notifPrefs = null;
   if (window.supabaseClient) {
     try { window.supabaseClient.auth.signOut(); } catch (_) {}
   }
@@ -11980,7 +12178,7 @@ window.toggleAttendance = toggleAttendance;
 window.loadCalendarSchedule = loadCalendarSchedule;
 
 // ---------------------------------------------------------------------------
-// Exercise history and exercise notes (the athlete's logging screen)
+// Exercise history, the exercise journal, and exercise feedback (the athlete's logging screen)
 // ---------------------------------------------------------------------------
 function fmtStamp(iso) {
   const d = new Date(iso);
@@ -11999,16 +12197,118 @@ function sessionExerciseNote(weId) {
   return row ? row.body || "" : "";
 }
 // Under an exercise's sets: a note for next time, and a button for every earlier day.
+function exerciseThreadCount(weId) {
+  const rows = (state.openSession && state.openSession.exercise_threads) || [];
+  const row = rows.find((r) => r.workout_exercise_id === weId);
+  return row ? row.count : 0;
+}
+// Under an exercise: buttons, not boxes. Journal is the athlete's own notes on the exercise,
+// kept with its history. Feedback is a thread with the coach, who is told and can reply.
 function entryExtrasHtml(it) {
   if (!it || it.type === "questionnaire" || it.type === "note" || it.type === "rest" || it.type === "break" || it.type === "video") return "";
   const canWrite = !!(it.weId && state.openSession && (state.role === "athlete" || state.coachSessionFor));
-  const who = state.role === "athlete" ? "Your coach can read it." : "The athlete sees it in their history.";
-  const note = canWrite ? `<label class="ex-note-field"><span>Note for next time</span>
-      <textarea rows="2" maxlength="2000" data-focus="exnote-${it.weId}" data-keep aria-label="Note on ${esc(it.name)}" placeholder="How it felt, what to change, what to remember." onchange="saveExerciseNote(${it.weId}, this.value)">${esc(sessionExerciseNote(it.weId))}</textarea>
-      <small>Kept with this exercise's history. ${who}</small></label>` : "";
-  const history = it.exerciseId ? `<button type="button" class="ex-history-btn" onclick="openExerciseHistory(${Number(it.exerciseId)})">↺ History</button>` : "";
-  if (!note && !history) return "";
-  return `<div class="entry-extras">${note}${history}</div>`;
+  const name = esc(it.name || "");
+  let buttons = "";
+  if (canWrite) {
+    const noted = !!sessionExerciseNote(it.weId);
+    const count = exerciseThreadCount(it.weId);
+    buttons += `<button type="button" class="ex-history-btn${noted ? " has" : ""}" data-name="${name}" title="${noted ? "Your notes on this exercise today" : "Write a note on this exercise for yourself"}" onclick="openExerciseJournal(${it.weId}, this.dataset.name)">✎ Journal${noted ? `<i class="ex-dot" aria-label="has a note"></i>` : ""}</button>`;
+    buttons += `<button type="button" class="ex-history-btn${count ? " has" : ""}" data-name="${name}" title="${state.role === "athlete" ? "Ask your coach or tell them something about this exercise" : "Messages with the athlete about this exercise"}" onclick="openExerciseFeedback(${it.weId}, this.dataset.name)">✉ Feedback${count ? `<i class="ex-count" aria-label="${count} message${count === 1 ? "" : "s"}">${count}</i>` : ""}</button>`;
+  }
+  if (it.exerciseId) buttons += `<button type="button" class="ex-history-btn" onclick="openExerciseHistory(${Number(it.exerciseId)})">↺ History</button>`;
+  return buttons ? `<div class="entry-extras">${buttons}</div>` : "";
+}
+function openExerciseJournal(weId, name) {
+  if (!state.openSession) return;
+  state.modal = { type: "ex-journal", weId, name: name || "", text: sessionExerciseNote(weId) };
+  state.pendingFocus = "ex-journal";
+  render();
+}
+async function saveExerciseJournal() {
+  const m = state.modal;
+  if (!m || m.type !== "ex-journal") return;
+  state.modal = null;
+  await saveExerciseNote(m.weId, m.text);
+  render();
+}
+function exerciseJournalHtml(m) {
+  const close = `state.modal=null;render()`;
+  const sub = state.role === "athlete"
+    ? "Your own notes on this exercise for today: how it felt, what to change, what to remember. They show when you open its History. Your coach can read them, but is not notified."
+    : "The athlete's notes on this exercise for this day. They show in its History.";
+  return `<div class="modal-back" onclick="if(event.target===this){${close}}"><div class="modal hx-modal" role="dialog" aria-label="Journal">
+    <h3>Journal · ${esc(m.name || "Exercise")}</h3>
+    <div class="modal-sub sub">${sub}</div>
+    <div class="modal-body"><textarea class="ex-pop-text" rows="5" maxlength="2000" data-focus="ex-journal" aria-label="Journal note on ${esc(m.name || "this exercise")}" placeholder="How it felt, what to change, what to remember." oninput="state.modal.text=this.value">${esc(m.text || "")}</textarea></div>
+    <div class="modal-foot ex-pop-foot"><button type="button" onclick="${close}">Cancel</button><button class="primary" type="button" onclick="saveExerciseJournal()">Save</button></div>
+  </div></div>`;
+}
+async function openExerciseFeedback(weId, name) {
+  const session = state.openSession;
+  if (!session) return;
+  state.modal = { type: "ex-feedback", weId, sessionId: session.id, name: name || "", loading: true, messages: [], draft: "", error: "" };
+  state.pendingFocus = "ex-feedback";
+  render();
+  const mine = () => state.modal && state.modal.type === "ex-feedback" && state.modal.weId === weId && state.modal.sessionId === session.id;
+  try {
+    const res = await api("GET", "/api/sessions/" + session.id + "/messages?workout_exercise_id=" + weId);
+    if (!mine()) return;
+    state.modal.messages = res.messages || [];
+  } catch (err) {
+    console.error(err);
+    if (!mine()) return;
+    state.modal.error = isOffline(err) ? OFFLINE_MESSAGE : (err.message || "Could not load the messages");
+  }
+  state.modal.loading = false;
+  render();
+}
+async function sendExerciseFeedback(ev) {
+  if (ev) ev.preventDefault();
+  const m = state.modal;
+  if (!m || m.type !== "ex-feedback" || m.sending) return;
+  const text = String(m.draft || "").trim();
+  if (!text) return;
+  m.sending = true;
+  try {
+    const res = await api("POST", "/api/sessions/" + m.sessionId + "/messages", { body: text, workout_exercise_id: m.weId });
+    m.messages = res.messages || [];
+    m.draft = "";
+    const session = state.openSession;
+    if (session && session.id === m.sessionId) {
+      session.exercise_threads = (session.exercise_threads || []).filter((r) => r.workout_exercise_id !== m.weId)
+        .concat([{ workout_exercise_id: m.weId, count: m.messages.length }]);
+    }
+    reloadNotes();
+    toast(state.role === "athlete" ? "Sent to your coach" : "Reply sent");
+  } catch (err) {
+    console.error(err);
+    toast(isOffline(err) ? "Not sent: " + OFFLINE_MESSAGE : (err.message || "That message was not sent"));
+  }
+  m.sending = false;
+  if (state.modal === m) state.pendingFocus = "ex-feedback";
+  render();
+}
+function exerciseFeedbackHtml(m) {
+  const close = `state.modal=null;render()`;
+  const athleteSide = state.role === "athlete";
+  const sub = athleteSide
+    ? "Questions or feedback about this exercise for your coach. They are notified and can reply here."
+    : "Messages with the athlete about this exercise. They are notified when you reply.";
+  let body = "";
+  if (m.loading) body = `<p class="hx-empty">Loading…</p>`;
+  else if (m.error) body = `<p class="hx-empty">${esc(m.error)}</p>`;
+  else if (!m.messages.length) body = `<p class="hx-empty">${athleteSide ? "Nothing sent yet." : "No messages on this exercise yet."}</p>`;
+  else body = `<div class="nt-thread">${messagesHtml(m.messages)}</div>`;
+  const label = athleteSide ? "Message your coach" : "Write to the athlete";
+  return `<div class="modal-back" onclick="if(event.target===this){${close}}"><div class="modal hx-modal" role="dialog" aria-label="Feedback">
+    <h3>Feedback · ${esc(m.name || "Exercise")}</h3>
+    <div class="modal-sub sub">${sub}</div>
+    <div class="modal-body hx-body">${body}</div>
+    <form class="ex-pop-send" onsubmit="sendExerciseFeedback(event); return false;">
+      <textarea class="ex-pop-text" rows="3" maxlength="2000" data-focus="ex-feedback" data-keep aria-label="${label}" placeholder="${label}" oninput="state.modal.draft=this.value">${esc(m.draft || "")}</textarea>
+      <div class="modal-foot ex-pop-foot"><button type="button" onclick="${close}">Close</button><button class="primary" type="submit"${m.sending ? " disabled" : ""}>Send</button></div>
+    </form>
+  </div></div>`;
 }
 async function saveExerciseNote(weId, value) {
   const session = state.openSession;
@@ -12090,7 +12390,7 @@ function exerciseHistoryHtml(m) {
 }
 
 // ---------------------------------------------------------------------------
-// Notes: exercise notes, the thread on a workout, and journal entries.
+// Notes: exercise journals, feedback on an exercise, the thread on a workout, and journal entries.
 // A coach reads their athletes'. An athlete reads their own, with the coach's replies.
 // ---------------------------------------------------------------------------
 const NOTES_FRESH_MS = 30000;
@@ -12110,8 +12410,15 @@ function reloadNotes() {
   state.coachNotes.at = 0;
   state.panelNotes = { key: "", loading: false, items: [] };
 }
-function threadFor(sessionId) {
-  const id = "s" + sessionId;
+// A thread is the one on a workout (kind "workout") or the Feedback on one exercise in it.
+function threadItemId(sessionId, weId) {
+  return weId ? "f" + sessionId + "-" + weId : "s" + sessionId;
+}
+function threadDraftKey(sessionId, weId) {
+  return weId ? sessionId + ":" + weId : String(sessionId);
+}
+function threadFor(sessionId, weId) {
+  const id = threadItemId(sessionId, weId);
   const stores = [state.myNotes.items, state.coachNotes.items, state.panelNotes.items];
   for (let i = 0; i < stores.length; i++) {
     const found = (stores[i] || []).find((item) => item.id === id);
@@ -12131,19 +12438,20 @@ function messagesHtml(messages) {
     </div>`;
   }).join("");
 }
-function replyBoxHtml(sessionId, label) {
-  const draft = state.replyDrafts[sessionId] || "";
-  return `<form class="nt-reply" onsubmit="sendThreadReply(event, ${sessionId}); return false;">
-    <textarea rows="1" maxlength="2000" data-focus="reply-${sessionId}" data-keep aria-label="${esc(label)}" placeholder="${esc(label)}" oninput="state.replyDrafts[${sessionId}]=this.value">${esc(draft)}</textarea>
+function replyBoxHtml(sessionId, label, weId) {
+  const key = threadDraftKey(sessionId, weId);
+  const draft = state.replyDrafts[key] || "";
+  return `<form class="nt-reply" onsubmit="sendThreadReply(event, ${sessionId}, ${weId || 0}); return false;">
+    <textarea rows="1" maxlength="2000" data-focus="reply-${key}" data-keep aria-label="${esc(label)}" placeholder="${esc(label)}" oninput="state.replyDrafts['${key}']=this.value">${esc(draft)}</textarea>
     <button type="submit" class="nt-send">Send</button>
   </form>`;
 }
 function threadHtml(item) {
   const label = state.role === "athlete" ? "Message your coach" : "Reply to " + (item.user_name || "the athlete");
-  return `<div class="nt-thread">${messagesHtml(item.messages)}${replyBoxHtml(item.session_id, label)}</div>`;
+  return `<div class="nt-thread">${messagesHtml(item.messages)}${replyBoxHtml(item.session_id, label, item.workout_exercise_id)}</div>`;
 }
-function applyThread(sessionId, messages) {
-  const id = "s" + sessionId;
+function applyThread(sessionId, weId, messages) {
+  const id = threadItemId(sessionId, weId);
   let found = false;
   [state.myNotes.items, state.coachNotes.items, state.panelNotes.items].forEach((items) => {
     (items || []).forEach((item) => {
@@ -12156,14 +12464,16 @@ function applyThread(sessionId, messages) {
   // A thread that was not on screen yet (the first reply to a note) arrives with the next read.
   if (!found) reloadNotes();
 }
-async function sendThreadReply(ev, sessionId) {
+async function sendThreadReply(ev, sessionId, weId) {
   if (ev) ev.preventDefault();
-  const text = String(state.replyDrafts[sessionId] || "").trim();
+  const key = threadDraftKey(sessionId, weId);
+  const text = String(state.replyDrafts[key] || "").trim();
   if (!text) return;
   try {
-    const res = await api("POST", "/api/sessions/" + sessionId + "/messages", { body: text });
-    delete state.replyDrafts[sessionId];
-    applyThread(sessionId, res.messages || []);
+    const body = weId ? { body: text, workout_exercise_id: weId } : { body: text };
+    const res = await api("POST", "/api/sessions/" + sessionId + "/messages", body);
+    delete state.replyDrafts[key];
+    applyThread(sessionId, weId, res.messages || []);
     toast(state.role === "athlete" ? "Sent to your coach" : "Reply sent");
   } catch (err) {
     console.error(err);
@@ -12175,10 +12485,11 @@ async function sendThreadReply(ev, sessionId) {
 function noteCardHtml(item, forAthlete) {
   let about = "";
   let badge = "";
-  if (item.kind === "exercise") { about = item.exercise_name + (item.workout_title ? " · " + item.workout_title : ""); badge = `<span class="ui-badge blue">Exercise note</span>`; }
+  if (item.kind === "exercise") { about = item.exercise_name + (item.workout_title ? " · " + item.workout_title : ""); badge = `<span class="ui-badge blue">Exercise journal</span>`; }
+  else if (item.kind === "feedback") { about = item.exercise_name + (item.workout_title ? " · " + item.workout_title : ""); badge = `<span class="ui-badge green">Feedback</span>`; }
   else if (item.kind === "workout") { about = item.workout_title || "Workout"; badge = `<span class="ui-badge green">Message</span>`; }
   else { about = item.title || "Journal entry"; badge = `<span class="ui-badge">Journal</span>${item.shared ? "" : ` <span class="ui-badge amber" title="Only you can see this">Private</span>`}`; }
-  const body = item.kind === "workout"
+  const body = item.kind === "workout" || item.kind === "feedback"
     ? threadHtml(item)
     : (item.body ? `<blockquote class="ui-quote">${esc(item.body)}</blockquote>` : "");
   return `<article class="ui-feed-row nt-card">
@@ -12207,9 +12518,9 @@ function notesFeedView() {
     ? uiEmpty("Loading…", "")
     : box.error
       ? uiEmpty("Could not load notes", "Check your connection and open this page again.")
-      : uiEmpty("No notes yet", "Notes athletes leave on an exercise, messages on a workout, and journal entries show up here.");
+      : uiEmpty("No notes yet", "Feedback on an exercise, messages on a workout, exercise journals, and journal entries show up here.");
   return uiPage(`
-    ${uiHead("Coach", "Athlete notes", "Notes on exercises, messages on workouts, and journal entries from your athletes. Reply to a message right here.", feedTabs())}
+    ${uiHead("Coach", "Athlete notes", "Feedback on exercises, messages on workouts, exercise journals, and journal entries from your athletes. Reply to feedback or a message right here.", feedTabs())}
     <section class="ui-card">
       <div class="ui-card-body ui-inline">
         ${uiSearch("Search notes", "feed-q", state.feedQ, "state.feedQ=this.value;render()")}
@@ -12234,7 +12545,7 @@ function athleteJournalView() {
   const items = box.items || [];
   const list = items.length
     ? `<section class="ui-card"><div class="ui-feed">${items.map((item) => noteCardHtml(item, true)).join("")}</div></section>`
-    : `<section class="ui-card">${!box.loaded ? uiEmpty("Loading…", "") : uiEmpty("Nothing here yet", "Notes you leave on an exercise, messages to your coach, and entries you write all show up here.", add)}</section>`;
+    : `<section class="ui-card">${!box.loaded ? uiEmpty("Loading…", "") : uiEmpty("Nothing here yet", "Your exercise journals, your feedback and messages with your coach, and entries you write all show up here.", add)}</section>`;
   return uiPage(`
     ${uiHead("", "Journal", "Your notes, your messages with your coach, and your entries. Your coach can read everything here.", add)}
     ${list}`, "journal", true);
@@ -12260,9 +12571,9 @@ function journalPanelHtml() {
   if (!target || target.id === "none") return `<div class="bp-scroll"><div class="bp-empty">Pick a calendar to read its athletes' notes.</div></div>`;
   const q = (state.panelQ || "").trim().toLowerCase();
   const rows = (box.items || []).filter((item) => !q || [item.user_name, item.body, item.title, item.exercise_name, item.workout_title].join(" ").toLowerCase().includes(q)).map((item) => {
-    const about = item.kind === "exercise" ? item.exercise_name : item.kind === "workout" ? (item.workout_title || "Workout") : (item.title || "Journal entry");
-    const kind = item.kind === "exercise" ? "Exercise note" : item.kind === "workout" ? "Message" : "Journal";
-    const body = item.kind === "workout" ? threadHtml(item) : `<div class="bp-note-b">${esc(item.body || "")}</div>`;
+    const about = item.kind === "exercise" || item.kind === "feedback" ? item.exercise_name : item.kind === "workout" ? (item.workout_title || "Workout") : (item.title || "Journal entry");
+    const kind = item.kind === "exercise" ? "Exercise journal" : item.kind === "feedback" ? "Feedback" : item.kind === "workout" ? "Message" : "Journal";
+    const body = item.kind === "workout" || item.kind === "feedback" ? threadHtml(item) : `<div class="bp-note-b">${esc(item.body || "")}</div>`;
     return `<div class="bp-note-item">
       <div class="bp-note-h"><b>${esc(item.user_name || "Athlete")}</b><span>${item.date ? esc(fmtShortDate(item.date)) : ""}</span></div>
       <div class="bp-note-k"><i>${kind}</i>${esc(about)}</div>
@@ -12275,7 +12586,7 @@ function journalPanelHtml() {
   else if ((box.items || []).length) empty = "No matches.";
   return `<div class="bp-tools">
       <input type="search" placeholder="Search notes" aria-label="Search notes" data-focus="panel-q" value="${esc(state.panelQ || "")}" oninput="state.panelQ=this.value;render()">
-      <div class="bp-note">${esc(target.name)}. Notes on exercises, messages on workouts, and journal entries.</div>
+      <div class="bp-note">${esc(target.name)}. Feedback, messages, exercise journals, and journal entries.</div>
     </div>
     <div class="bp-scroll nt-dark">${rows || `<div class="bp-empty">${empty}</div>`}</div>
     <div class="bp-foot"><button type="button" class="ghost" onclick="showCoachNotes()">Open all athlete notes →</button></div>`;
@@ -12301,9 +12612,9 @@ function showCoachNotes(athleteServerId) {
 const NOTIF_POLL_MS = 60000;
 const BELL_SVG = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9a6 6 0 0 1 12 0c0 6 2.5 7.5 2.5 7.5h-17S6 15 6 9zM10 20a2.2 2.2 0 0 0 4 0"/></svg>`;
 const NOTIF_KINDS = [
-  ["note", "Notes and messages", "An athlete leaves a note on an exercise, sends you a message on a workout, or writes in their journal."],
+  ["note", "Feedback and messages", "An athlete sends feedback on an exercise, sends you a message on a workout, or writes in their journal."],
   ["questionnaire", "Questionnaires", "An athlete finishes a questionnaire."],
-  ["pr", "PRs", "An athlete lifts more on an exercise than on any day before."]
+  ["pr", "PRs", "An athlete beats their best on an exercise."]
 ];
 function bellHtml() {
   const n = state.notif.unread || 0;
@@ -12323,7 +12634,7 @@ function bellPopHtml() {
   return `<div class="bell-pop" role="dialog" aria-label="Notifications" onclick="event.stopPropagation()">
     <div class="bell-h"><b>Notifications</b>
       ${box.unread ? `<button type="button" class="bell-link" onclick="markAllNotificationsRead()">Mark all read</button>` : ""}
-      ${staff ? `<button type="button" class="bell-link" onclick="openNotificationSettings()">Settings</button>` : ""}
+      <button type="button" class="bell-link" onclick="openNotificationSettings()">Settings</button>
     </div>
     <div class="bell-list">${rows || `<div class="bell-empty">${box.loaded ? (staff ? "Nothing yet. Notes, questionnaires, and PRs from your athletes show up here." : "Nothing yet. Replies from your coach show up here.") : "Loading…"}</div>`}</div>
   </div>`;
@@ -12436,13 +12747,10 @@ async function openNotificationSettings() {
   state.modal = { type: "notif-settings", loading: true, prefs: null, emailReady: false, email: "", saving: false };
   render();
   try {
-    const [res] = await Promise.all([
-      api("GET", "/api/notifications/settings"),
-      state.questionBank.length ? Promise.resolve() : loadQuestions(),
-      state.serverExercises.length ? Promise.resolve() : loadExercises()
-    ]);
+    const res = await api("GET", "/api/notifications/settings");
+    state.notifPrefs = res.prefs;
     if (!state.modal || state.modal.type !== "notif-settings") return;
-    Object.assign(state.modal, { loading: false, prefs: res.prefs, emailReady: !!res.email_ready, email: res.email || "" });
+    Object.assign(state.modal, { loading: false, prefs: JSON.parse(JSON.stringify(res.prefs)), emailReady: !!res.email_ready, email: res.email || "" });
   } catch (err) {
     console.error(err);
     state.modal = null;
@@ -12464,16 +12772,56 @@ function toggleNotifScope(kind, list, id, on) {
   m.prefs[kind][list] = ids;
   render();
 }
+// A coach's choices, kept for the question and questionnaire editors, where red flags and each
+// questionnaire's own choice are set.
+function wantNotifPrefs() {
+  if (state.notifPrefs) return Promise.resolve(state.notifPrefs);
+  if (!wantNotifPrefs.pending) {
+    wantNotifPrefs.pending = api("GET", "/api/notifications/settings")
+      .then((res) => { state.notifPrefs = res.prefs; return res.prefs; })
+      .catch((err) => { console.error(err); return null; })
+      .then((prefs) => { wantNotifPrefs.pending = null; return prefs; });
+  }
+  return wantNotifPrefs.pending;
+}
+// The red flags being edited: in the question editor or the questionnaire editor.
 function setNotifFlag(questionId, op, value) {
   const m = state.modal;
-  if (!m || m.type !== "notif-settings" || !m.prefs) return;
-  if (!op) delete m.prefs.flags[questionId];
-  else m.prefs.flags[questionId] = { op, value: value == null ? "" : String(value) };
+  if (!m || !m.flags) return;
+  if (!op) delete m.flags[questionId];
+  else m.flags[questionId] = { op, value: value == null ? "" : String(value) };
+  m.flagsTouched = true;
   render();
 }
-function notifQuestionnaires() {
-  return (state.serverExercises || []).filter((e) => /^question/i.test(e.category || "") && !e.hidden);
+// A red flag belongs to one kind of answer: a number for a scale, Yes or No, or any typed text.
+function flagFitsAnswer(rule, answerType) {
+  if (!rule) return false;
+  if (answerType === "scale") return rule.op === "lte" || rule.op === "gte";
+  if (answerType === "yes_no") return rule.op === "eq";
+  return rule.op === "any";
 }
+function sameFlag(a, b) {
+  if (!a && !b) return true;
+  return !!a && !!b && a.op === b.op && String(a.value || "") === String(b.value || "");
+}
+// Saves the red flags that differ from what is stored. Returns false if one did not save.
+async function saveQuestionFlags(flags, ids) {
+  const stored = (state.notifPrefs && state.notifPrefs.flags) || {};
+  let ok = true;
+  for (const id of ids) {
+    const rule = flags[id] || null;
+    if (sameFlag(rule, stored[id])) continue;
+    try {
+      const res = await api("PUT", "/api/notifications/questions/" + id + "/flag", rule ? { op: rule.op, value: rule.value } : { op: "", value: "" });
+      state.notifPrefs = res.prefs;
+    } catch (err) {
+      console.error(err);
+      ok = false;
+    }
+  }
+  return ok;
+}
+const QUESTIONNAIRE_NOTIFY = [["all", "Every response"], ["flagged", "Only red-flagged answers"], ["off", "Never"]];
 function notifFlagControl(q, rule) {
   const id = q.id;
   if (q.answer_type === "scale") {
@@ -12519,22 +12867,18 @@ function notificationSettingsHtml(m) {
       </div>` : "";
     let extra = "";
     if (kind === "questionnaire" && p.on) {
-      const forms = notifQuestionnaires();
-      const chosen = p.questionnaire_ids || [];
-      const limited = chosen.length > 0;
       extra = `<div class="ns-row"><span class="ns-label">Tell me about</span>
           <label class="ns-radio"><input type="radio" name="ns-which" ${p.which !== "flagged" ? "checked" : ""} onchange="setNotifPref('questionnaire','which','all')"> Every finished questionnaire</label>
           <label class="ns-radio"><input type="radio" name="ns-which" ${p.which === "flagged" ? "checked" : ""} onchange="setNotifPref('questionnaire','which','flagged')"> Only red-flagged answers</label>
         </div>
-        ${forms.length ? `<div class="ns-row"><span class="ns-label">Which questionnaires</span>
-          <label class="ns-radio"><input type="radio" name="ns-forms" ${limited ? "" : "checked"} onchange="setNotifPref('questionnaire','questionnaire_ids',[])"> All of them</label>
-          <label class="ns-radio"><input type="radio" name="ns-forms" ${limited ? "checked" : ""} onchange="setNotifPref('questionnaire','questionnaire_ids',[${forms[0].id}])"> Only these</label>
+        <p class="ns-hint">This is for questionnaires with no choice of their own. Each questionnaire's own choice, and each question's red flag, are set where you edit them: Workout tools → Exercises, then Edit on the questionnaire or the question.</p>`;
+    }
+    if (kind === "pr" && p.on) {
+      extra = `<div class="ns-row"><span class="ns-label">Count as a PR</span>
+          <label class="ns-radio"><input type="radio" name="ns-pr" ${p.reps ? "" : "checked"} onchange="setNotifPref('pr','reps',false)"> Heaviest weight only</label>
+          <label class="ns-radio"><input type="radio" name="ns-pr" ${p.reps ? "checked" : ""} onchange="setNotifPref('pr','reps',true)"> Heaviest weight, and rep maxes</label>
         </div>
-        ${limited ? `<div class="ns-pick">${forms.map((f) => check(chosen.indexOf(f.id) >= 0, `toggleNotifScope('questionnaire','questionnaire_ids',${f.id},this.checked)`, esc(f.name))).join("")}</div>` : ""}` : ""}
-        <div class="ns-row ns-flags"><span class="ns-label">Red flags</span>
-          <p class="ns-hint">Pick the answers you want flagged. A flagged answer is marked ⚑ in the notification.</p>
-          ${(state.questionBank || []).map((q) => `<div class="ns-flag"><span>${esc(q.text)}</span><div>${notifFlagControl(q, m.prefs.flags[q.id])}</div></div>`).join("") || `<p class="ns-hint">No questions yet. Write questions under Workout tools → Questionnaires.</p>`}
-        </div>`;
+        <p class="ns-hint">A rep max is more reps than ever before at that weight or heavier. The first day on an exercise never counts.</p>`;
     }
     return `<section class="ns-kind${p.on ? "" : " is-off"}">
       <div class="ns-kind-h"><div><b>${title}</b><p>${what}</p></div>
@@ -12552,10 +12896,17 @@ function notificationSettingsHtml(m) {
   const emailNote = !m.emailReady
     ? `<div class="ns-banner">Email is not set up on the server yet, so nothing is emailed. Notifications still show in the app.</div>`
     : (m.email ? `<div class="ns-banner ok">Emails go to ${esc(m.email)}.</div>` : `<div class="ns-banner">Your account has no real email address, so nothing can be emailed to you.</div>`);
+  // As an athlete there is one thing to be told about: a reply from the coach.
+  const reply = m.prefs.reply || { email: true };
+  const athleteSide = state.role === "athlete";
+  const mine = `<section class="ns-kind">
+      <div class="ns-kind-h"><div><b>Replies from your coach</b><p>Your coach answers your feedback or a message. It always shows under the bell.</p></div></div>
+      <div class="ns-row">${check(reply.email !== false, "state.modal.prefs.reply={email:this.checked};render()", "Also email me")}</div>
+    </section>`;
   return `<div class="modal-back"><div class="modal ns-modal" role="dialog" aria-label="Notification settings" onclick="event.stopPropagation()">
     <h3>Notification settings</h3>
-    <div class="modal-sub sub">You are told about athletes on calendars you own. These choices are yours alone.</div>
-    <div class="modal-body ns-body">${emailNote}${sections}</div>
+    <div class="modal-sub sub">${athleteSide ? "These choices are yours alone." : "You are told about athletes on calendars you own. These choices are yours alone."}</div>
+    <div class="modal-body ns-body">${emailNote}${athleteSide ? mine : sections}</div>
     <div class="modal-foot"><button class="full" type="button" onclick="${close}">Cancel</button><button class="full primary save" type="button" ${m.saving ? "disabled" : ""} onclick="saveNotificationSettings()">${m.saving ? "Saving…" : "Save"}</button></div>
   </div></div>`;
 }
@@ -12565,7 +12916,8 @@ async function saveNotificationSettings() {
   m.saving = true;
   render();
   try {
-    await api("PUT", "/api/notifications/settings", { prefs: m.prefs });
+    const res = await api("PUT", "/api/notifications/settings", { prefs: m.prefs });
+    state.notifPrefs = res.prefs;
     state.modal = null;
     toast("Notification settings saved");
   } catch (err) {
@@ -12581,9 +12933,17 @@ document.addEventListener("click", (ev) => {
   state.notif.open = false;
   render();
 });
+window.openVideoMark = openVideoMark;
 window.saveExerciseNote = saveExerciseNote;
 window.openExerciseHistory = openExerciseHistory;
 window.sendThreadReply = sendThreadReply;
+window.openExerciseJournal = openExerciseJournal;
+window.saveExerciseJournal = saveExerciseJournal;
+window.openExerciseFeedback = openExerciseFeedback;
+window.sendExerciseFeedback = sendExerciseFeedback;
+window.setPhaseBox = setPhaseBox;
+window.noteKey = noteKey;
+window.fitNoteBoxes = fitNoteBoxes;
 window.showCoachNotes = showCoachNotes;
 window.toggleBell = toggleBell;
 window.openNotification = openNotification;

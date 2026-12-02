@@ -126,28 +126,30 @@ class Round11Tests(unittest.TestCase):
 
     # ---- three boxes ---------------------------------------------------------------------
 
-    def test_week_and_phase_have_goals_schedule_and_notes(self):
+    def test_phase_has_goals_schedule_and_notes_and_a_week_has_one_box(self):
         auth, team_id = self._gym_coach()
         rows = self._athletes(auth, team_id, ["Ana Diaz"])
         calendar_id = self._calendar_with(auth, [rows[0]["user"]["id"]])
         week = {"calendar_id": calendar_id, "week_start": "2026-11-01"}
 
-        saved = self.client.put("/api/calendar/week-notes", json=dict(week, goals="Hit depth", schedule="Mon / Wed / Fri", body="Deload"), headers=auth)
+        saved = self.client.put("/api/calendar/week-notes", json=dict(week, body="Deload"), headers=auth)
         self.assertEqual(saved.status_code, 200, saved.text)
-        self.assertEqual(saved.json(), {"week_start": "2026-11-01", "goals": "Hit depth", "schedule": "Mon / Wed / Fri", "body": "Deload"})
+        self.assertEqual(saved.json(), {"week_start": "2026-11-01", "goals": "", "schedule": "", "body": "Deload"})
 
-        # A page that only knows the notes box changes notes and loses nothing else.
-        older = self.client.put("/api/calendar/week-notes", json=dict(week, body="Deload week"), headers=auth)
-        self.assertEqual(older.json()["goals"], "Hit depth")
-        self.assertEqual(older.json()["body"], "Deload week")
-
-        # Emptying one box keeps the row while another still has text.
-        self.client.put("/api/calendar/week-notes", json=dict(week, goals="", schedule="", body=""), headers=auth)
-        self.assertEqual(self.client.get(f"/api/calendar/week-notes?calendar_id={calendar_id}", headers=auth).json(), [])
-        only_goal = self.client.put("/api/calendar/week-notes", json=dict(week, goals="Sleep 8h", schedule="", body=""), headers=auth)
-        self.assertEqual(only_goal.status_code, 200, only_goal.text)
+        # A page opened while a week still had goals and schedule boxes sends them: the text is
+        # kept, as part of the week's one notes box.
+        older = self.client.put("/api/calendar/week-notes", json=dict(week, goals="Hit depth", schedule="Mon / Wed / Fri", body="Deload"), headers=auth)
+        self.assertEqual(older.json(), {
+            "week_start": "2026-11-01", "goals": "", "schedule": "",
+            "body": "Goals:\nHit depth\n\nSchedule:\nMon / Wed / Fri\n\nDeload",
+        })
         listed = self.client.get(f"/api/calendar/week-notes?calendar_id={calendar_id}", headers=auth).json()
-        self.assertEqual(listed, [{"week_start": "2026-11-01", "goals": "Sleep 8h", "schedule": "", "body": ""}])
+        self.assertEqual(listed, [older.json()])
+        # Saving the box again does not repeat that text, and emptying it removes the note.
+        again = self.client.put("/api/calendar/week-notes", json=dict(week, body="Deload week"), headers=auth)
+        self.assertEqual(again.json()["body"], "Deload week")
+        self.client.put("/api/calendar/week-notes", json=dict(week, body=""), headers=auth)
+        self.assertEqual(self.client.get(f"/api/calendar/week-notes?calendar_id={calendar_id}", headers=auth).json(), [])
 
         phase = self.client.post("/api/calendar/phases", json={
             "calendar_id": calendar_id, "name": "Strength", "start_date": "2026-11-01", "end_date": "2026-11-28",
@@ -287,9 +289,10 @@ class Round11Tests(unittest.TestCase):
                 mock.patch("app.notify.send_email", side_effect=lambda to, subject, text: sent.append((to, subject, text)) or True):
             self.client.post("/api/my/note", json={"workout_id": workout["id"], "note": "Felt heavy"}, headers=ctx["ana_auth"])
             session = self._session(ctx["ana_auth"], workout)
-            self.client.put(f"/api/sessions/{session['id']}/exercise-notes", json={"workout_exercise_id": row, "body": "Grip"}, headers=ctx["ana_auth"])
-            # Editing the same note changes the one notification: no second row and no second email.
-            self.client.put(f"/api/sessions/{session['id']}/exercise-notes", json={"workout_exercise_id": row, "body": "Grip slipped"}, headers=ctx["ana_auth"])
+            sent_feedback = self.client.post(f"/api/sessions/{session['id']}/messages", json={"workout_exercise_id": row, "body": "Grip slipped"}, headers=ctx["ana_auth"])
+            self.assertEqual(sent_feedback.status_code, 200, sent_feedback.text)
+            # The exercise journal is the athlete's own: the coach can read it but is not told.
+            self.client.put(f"/api/sessions/{session['id']}/exercise-notes", json={"workout_exercise_id": row, "body": "Chalk next time"}, headers=ctx["ana_auth"])
 
         told = self._told(ctx["auth"])
         self.assertEqual(told["unread"], 2)
@@ -333,8 +336,16 @@ class Round11Tests(unittest.TestCase):
         self.client.put("/api/notifications/settings", json={"prefs": prefs}, headers=ctx["auth"])
         self.client.post("/api/my/note", json={"workout_id": workout["id"], "note": "Unheard"}, headers=ctx["ana_auth"])
         self.assertNotIn("Unheard", [n["body"] for n in self._told(ctx["auth"])["items"]])
-        # Athletes have no settings to change.
-        self.assertEqual(self.client.put("/api/notifications/settings", json={"prefs": prefs}, headers=ctx["ana_auth"]).status_code, 403)
+        # An athlete has their own choice: whether a coach's reply is emailed too.
+        mine = self.client.get("/api/notifications/settings", headers=ctx["ana_auth"]).json()["prefs"]
+        self.assertEqual(mine["reply"], {"email": True})
+        mine["reply"]["email"] = False
+        kept = self.client.put("/api/notifications/settings", json={"prefs": mine}, headers=ctx["ana_auth"])
+        self.assertEqual(kept.status_code, 200, kept.text)
+        self.assertEqual(kept.json()["prefs"]["reply"], {"email": False})
+        # What a questionnaire tells a coach is a coach's choice.
+        self.assertEqual(self.client.put("/api/notifications/questionnaires/1", json={"mode": "off"}, headers=ctx["ana_auth"]).status_code, 403)
+        self.assertEqual(self.client.put("/api/notifications/questions/1/flag", json={"op": "any"}, headers=ctx["ana_auth"]).status_code, 403)
 
     def test_only_the_calendar_owner_is_told(self):
         ctx = self._setup(days=("2026-11-02",))
