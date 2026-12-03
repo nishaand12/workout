@@ -31,13 +31,14 @@ When running locally, access the app from any device on your Tailnet (e.g., iPho
   * Athletes and calendars are separate: removing an athlete keeps their calendar, and deleting a calendar leaves the people on it with no calendar (their accounts and logs stay). Nothing makes a calendar behind the coach's back.
 * **Programming builder (phases):**
   * From the Build calendar's left rail, drag across a small calendar of empty day boxes to group days or weeks into a phase, then name it, colour it, and add notes.
-  * A phase has three boxes: goals, schedule, and notes. So does each week. A week's banner shows them as three columns, the phase's text above the week's own. Phases are per calendar and coaches only.
+  * A phase has three boxes: goals, schedule, and notes. A week's banner shows them as three columns of the same height, typed in right there or in the phase form, with the week's own notes in one full-width box below. In these boxes `- ` starts a bullet, Enter carries the list on, and Tab indents a bullet. Phases are per calendar and coaches only.
 * **Exercise library across gyms (`app/library.py`):**
   * There is one shared list of exercises. A new exercise goes straight into it.
   * Each default (sets, reps, time, load, rest, video, intensity…) is worked out on its own: the coach's own value, else their gym's, else the shared list's. A coach's edit saves only the values they changed, so it reaches no other coach and no other gym. The editor tags each value "Yours" or "Gym", with Reset.
   * A gym admin switches the editor to **Gym defaults** to set values for every coach in the gym, and can **Apply to all coaches** to clear coaches' own values for that exercise.
   * Only the coach who added an exercise, or the app owner, renames it or changes its category. The app owner is whoever signs in with an email listed in `SUPER_ADMIN_EMAILS` (comma-separated); they can also edit the shared list's defaults.
   * Athletes see the video set by the coach who programmed the day (else the gym's, else the shared list's). Days already built keep the values they were built with.
+  * The video icon beside an exercise, in the library and in the calendar's exercise search, opens that exercise's video in a new tab.
 * **Chains:**
   * Chains belong to one gym, and every coach in it can use them. The coach who made a chain and the gym's admins change it; other coaches change it on one day, or save their own copy under a new name. Chains made before this were given to the gym whose days use them (a copy for each other gym that uses them).
   * Clicking a chain on a day opens every exercise in it, with sets and reps, time, or distance editable in place for that day.
@@ -56,14 +57,14 @@ When running locally, access the app from any device on your Tailnet (e.g., iPho
   * **Program Templates:** Save and load full weekly training templates.
   * **Edit Workout Sub-tab:** Modify existing workouts and update exercise parameters.
 * **Notes, messages, and the journal:**
-  * An athlete leaves a note on any exercise while logging it. The note is kept with that exercise's history and their coach reads it too.
-  * The note to the coach on a workout is a thread: the coach replies under it (Activity → Athlete activity or Athlete notes, or the Journal panel in Build), and the athlete sees the reply on the workout and in their Journal.
-  * Activity → **Athlete notes** lists every exercise note, message, and journal entry from the coach's athletes. Build's left rail has the same list for the calendar on screen (**Journal**), next to **Maxes / PRs**.
+  * Under each exercise an athlete has two buttons. **Journal** is their own note on the exercise for that day: it is kept with the exercise's history, their coach can read it, and nobody is notified. **Feedback** is a thread with their coach about that exercise: the coach is notified and replies in it.
+  * The note to the coach on a workout is a thread of the same kind. The coach replies to either (Activity → Athlete activity or Athlete notes, or the Journal panel in Build), and the athlete sees the reply where they wrote and in their Journal.
+  * Activity → **Athlete notes** lists all feedback, messages, exercise journals, and journal entries from the coach's athletes. Build's left rail has the same list for the calendar on screen (**Journal**), next to **Maxes / PRs**.
   * An athlete's journal entries are shared with their coach, and the Journal page says so. That includes entries written before the page said so. A coach's own journal stays private.
 * **Notifications (`app/notify.py`):**
-  * The bell in the top bar lists what happened: an athlete left a note or sent a message, finished a questionnaire, or hit a PR (a set heavier than on any earlier day; the first day an exercise is logged does not count). An athlete's bell shows their coach's replies.
-  * Only the coach who owns the athlete's calendar is told. An athlete on no calendar falls to their team's coach.
-  * **Settings** in the bell: each kind on or off, an email as well or not, and all athletes or only chosen groups and athletes. Questionnaires can be every finished one or only red-flagged answers, for all questionnaires or chosen ones. Red flags are set per question (a scale at or below / at or above a number, a Yes or a No, any typed answer) and belong to the coach who set them.
+  * The bell in the top bar lists what happened: an athlete sent feedback or a message or wrote in their journal, finished a questionnaire, or hit a PR (a set heavier than on any earlier day and, if the coach asks for them, rep maxes: more reps than before at that weight or heavier; the first day an exercise is logged does not count). An athlete's bell shows their coach's replies.
+  * Only the coach who owns the athlete's calendar is told. An athlete on no calendar falls to their team's coach. Someone who coaches and trains on their own programming is told about both sides: what they wrote as the athlete shows under the bell in the coach view, and their reply in the athlete view.
+  * **Settings** in the bell: each kind on or off, an email as well or not (on unless turned off), and all athletes or only chosen groups and athletes. An athlete's settings hold one choice: whether a coach's reply is emailed too. What a questionnaire tells a coach is set where it is edited: every response, only red-flagged answers, or never, with the general setting for those left alone. Red flags are set on each question in the question and questionnaire editors (a scale at or below / at or above a number, a Yes or a No, any typed answer) and belong to the coach who set them.
   * Emails go through [Resend](https://resend.com) once `RESEND_API_KEY` and `NOTIFY_FROM_EMAIL` are set (`APP_URL` adds a link back to the app). Without them no email is sent and the in-app notifications still work.
 * **Imports (no AI involved):**
   * **Roster:** Manage Users → Upload athletes takes a CSV file, cells pasted from a spreadsheet, or one athlete per line. A heading row (First name, Last name, Email…) picks the columns, a preview shows what each row will do, and new athletes start on the calendar you pick. Invite emails go out as for a single athlete.
@@ -72,8 +73,8 @@ When running locally, access the app from any device on your Tailnet (e.g., iPho
 
 ### 2. Athlete / Student Experience
 * **Focused Daily View:** Athletes exclusively see workouts prescribed to them or their training cohort for the selected date.
-* **Interactive Set Logging:** Real-time logging of weight and reps per set with auto-save and completion checkmarks.
-* **Exercise History:** A History button on every exercise shows each earlier day it was logged, with the weights and reps of every set and the note left that day.
+* **Interactive Set Logging:** Real-time logging of weight and reps per set with auto-save and completion checkmarks. A set counts as done with a 0 in the weight box (bodyweight), and RPE or other intensity is never a box the athlete has to fill: the coach's number stands unless they change it.
+* **Exercise History:** A History button on every exercise shows each earlier day it was logged, with the weights and reps of every set and the journal note left that day.
 * **Integrated Rest Timer:** Built-in countdown timer with sound chimes and quick-select presets (60s, 90s, 120s, etc.).
 * **Video Demonstrations:** Movement titles overlaid on preview thumbnails linking to exercise explainer videos.
 * **Personal Calendar:** Month-at-a-glance view showing their assigned workouts with green completion checkmarks.

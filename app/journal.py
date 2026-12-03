@@ -2,8 +2,9 @@
 
 Three kinds of writing meet here:
 
-* a note on one exercise of one day, which also shows in that exercise's history;
-* the note to the coach on a workout, which is a thread the coach can reply in;
+* a journal note on one exercise of one day, which shows in that exercise's history;
+* feedback on one exercise, which is a thread the coach is told about and can reply in;
+* the note to the coach on a workout, which is a thread of the same kind;
 * journal entries.
 
 The coach reads all three for the athletes they can see. An athlete reads their own.
@@ -190,28 +191,63 @@ def exercise_history(db: Session, viewer: User, exercise_id: int, user_id: Optio
 
 
 # ---------------------------------------------------------------------------
-# The thread on a workout: the athlete's note to their coach, and the replies
+# Threads: the athlete's note to their coach on a workout, feedback on one exercise, and the
+# replies to either
 # ---------------------------------------------------------------------------
+
+def writes_as_athlete(author: User, session: WorkoutSession) -> bool:
+    """Whether this person, writing in this session's thread now, is the athlete in it.
+
+    Someone who coaches their own calendar is both. They write as the athlete while they are in
+    the athlete view, and as the coach otherwise.
+    """
+    if author.id != session.user_id:
+        return False
+    if not crud._staff_user(author):
+        return True
+    return (author.role or "").lower() in ("athlete", "student")
+
+
+def _from_athlete(message: SessionMessage, session: WorkoutSession) -> bool:
+    if message.from_athlete is not None:
+        return bool(message.from_athlete)
+    return message.author_id == session.user_id
+
 
 def _message_payload(message: SessionMessage, session: WorkoutSession, viewer: User) -> dict:
     author = message.author
+    from_athlete = _from_athlete(message, session)
+    mine = message.author_id == viewer.id
+    if mine and viewer.id == session.user_id and crud._staff_user(viewer):
+        # Their own calendar: only the side they are looking from is "you".
+        mine = from_athlete == writes_as_athlete(viewer, session)
     return {
         "id": message.id,
         "author_id": message.author_id,
         "author_name": (author.name if author else "") or "",
-        "from_athlete": message.author_id == session.user_id,
-        "mine": message.author_id == viewer.id,
+        "from_athlete": from_athlete,
+        "mine": mine,
         "body": message.body or "",
         "at": _stamp(message.created_at),
     }
 
 
-def thread(session: WorkoutSession, viewer: User, owner: Optional[User] = None) -> List[dict]:
-    """The session's messages, oldest first. A note sent before threads existed opens the thread."""
-    rows = list(session.messages)
+def _thread_rows(session: WorkoutSession, workout_exercise_id: Optional[int]) -> List[SessionMessage]:
+    wanted = workout_exercise_id or None
+    return [m for m in session.messages if (m.workout_exercise_id or None) == wanted]
+
+
+def thread(
+    session: WorkoutSession, viewer: User, owner: Optional[User] = None, workout_exercise_id: Optional[int] = None,
+) -> List[dict]:
+    """One thread's messages, oldest first: the workout's, or one exercise's.
+
+    A note sent before threads existed opens the workout's thread.
+    """
+    rows = _thread_rows(session, workout_exercise_id)
     out = [_message_payload(m, session, viewer) for m in rows]
     opener = (session.athlete_note or "").strip()
-    if opener and not any(m.author_id == session.user_id for m in rows):
+    if not workout_exercise_id and opener and not any(_from_athlete(m, session) for m in rows):
         person = owner or session.user
         out.insert(0, {
             "id": None,
@@ -225,29 +261,48 @@ def thread(session: WorkoutSession, viewer: User, owner: Optional[User] = None) 
     return out
 
 
-def add_message(db: Session, session: WorkoutSession, author: User, body: str) -> Optional[SessionMessage]:
-    """Add one message to a session's thread. Returns None when the same text was just sent."""
+def exercise_row(db: Session, session: WorkoutSession, workout_exercise_id: Optional[int]) -> Optional[WorkoutExercise]:
+    """The exercise a thread is about, checked to be in this session's workout."""
+    if not workout_exercise_id:
+        return None
+    row = db.query(WorkoutExercise).filter(
+        WorkoutExercise.id == workout_exercise_id,
+        WorkoutExercise.workout_id == session.workout_id,
+    ).first()
+    if not row:
+        raise HTTPException(status_code=400, detail="That exercise is not in this session's workout.")
+    return row
+
+
+def add_message(
+    db: Session, session: WorkoutSession, author: User, body: str, workout_exercise_id: Optional[int] = None,
+) -> Optional[SessionMessage]:
+    """Add one message to a thread. Returns None when the same text was just sent."""
     text = _clean(body)
     if not text:
         raise HTTPException(status_code=400, detail="Write a message first.")
-    from_athlete = author.id == session.user_id
-    rows = list(session.messages)
+    from_athlete = writes_as_athlete(author, session)
+    we_id = workout_exercise_id or None
+    rows = _thread_rows(session, we_id)
     opener = (session.athlete_note or "").strip()
-    if opener and not any(m.author_id == session.user_id for m in rows):
+    if not we_id and opener and not any(_from_athlete(m, session) for m in rows):
         # Keep the note the athlete sent before threads existed as the thread's first message.
         db.add(SessionMessage(
-            session_id=session.id, author_id=session.user_id, body=opener,
+            session_id=session.id, author_id=session.user_id, body=opener, from_athlete=True,
             created_at=session.start_time or datetime.utcnow(),
         ))
         db.flush()
         if from_athlete and opener == text:
             db.commit()
             return None
-    elif rows and rows[-1].author_id == author.id and (rows[-1].body or "") == text:
+    elif rows and rows[-1].author_id == author.id and (rows[-1].body or "") == text \
+            and _from_athlete(rows[-1], session) == from_athlete:
         return None
-    message = SessionMessage(session_id=session.id, author_id=author.id, body=text)
+    message = SessionMessage(
+        session_id=session.id, author_id=author.id, body=text, workout_exercise_id=we_id, from_athlete=from_athlete,
+    )
     db.add(message)
-    if from_athlete:
+    if from_athlete and not we_id:
         session.athlete_note = text
     db.commit()
     db.refresh(message)
@@ -262,11 +317,31 @@ def athlete_message(db: Session, user: User, workout_id: int, note: str):
     return session, message
 
 
-def reply(db: Session, viewer: User, session_id: int, body: str):
-    """Anyone in the thread writes in it: the athlete, their coach, or a gym admin."""
+def reply(db: Session, viewer: User, session_id: int, body: str, workout_exercise_id: Optional[int] = None):
+    """Anyone in the thread writes in it: the athlete, their coach, or a gym admin.
+
+    Returns (session, message, exercise row or None).
+    """
     session = crud.session_for_writer(db, viewer, session_id)
-    message = add_message(db, session, viewer, body)
-    return session, message
+    row = exercise_row(db, session, workout_exercise_id)
+    message = add_message(db, session, viewer, body, row.id if row else None)
+    return session, message, row
+
+
+def read_thread(db: Session, viewer: User, session_id: int, workout_exercise_id: Optional[int] = None) -> dict:
+    session = crud.session_for_writer(db, viewer, session_id)
+    row = exercise_row(db, session, workout_exercise_id)
+    return thread_payload(db, session, viewer, row)
+
+
+def thread_payload(db: Session, session: WorkoutSession, viewer: User, row: Optional[WorkoutExercise] = None) -> dict:
+    owner = crud.get_user(db, session.user_id) if session.user_id else None
+    return {
+        "session_id": session.id,
+        "workout_exercise_id": row.id if row else None,
+        "exercise_name": (row.exercise.name if row and row.exercise else ""),
+        "messages": thread(session, viewer, owner, row.id if row else None),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -354,8 +429,37 @@ def feed(
         .limit(FEED_LIMIT)
         .all()
     )
+    asked_about = {m.workout_exercise_id for session in sessions for m in session.messages if m.workout_exercise_id}
+    exercise_names = {}
+    if asked_about:
+        for we_id, name in (
+            db.query(WorkoutExercise.id, Exercise.name)
+            .join(Exercise, WorkoutExercise.exercise_id == Exercise.id)
+            .filter(WorkoutExercise.id.in_(asked_about))
+            .all()
+        ):
+            exercise_names[we_id] = name
     for session in sessions:
         owner = by_id.get(session.user_id)
+        for we_id in sorted({m.workout_exercise_id for m in session.messages if m.workout_exercise_id}):
+            about = thread(session, viewer, owner, we_id)
+            if not about:
+                continue
+            items.append({
+                "id": f"f{session.id}-{we_id}",
+                "kind": "feedback",
+                "session_id": session.id,
+                "workout_exercise_id": we_id,
+                "workout_id": session.workout_id,
+                "user_id": session.user_id,
+                "user_name": (owner.name if owner else "") or "",
+                "date": _workout_date(session.workout, session.start_time),
+                "workout_title": session.workout.title if session.workout else "",
+                "exercise_name": exercise_names.get(we_id, "An exercise"),
+                "body": about[0]["body"],
+                "messages": about,
+                "at": about[-1]["at"],
+            })
         messages = thread(session, viewer, owner)
         if not messages:
             continue

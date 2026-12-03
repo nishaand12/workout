@@ -279,7 +279,9 @@ assert.deepEqual(sandbox.entryColumns(lift).map((col) => col[0]), ["r", "w"]);
 state.role = "coach";
 assert.ok(!sandbox.entryColumns(lift).some((col) => col[0] === "rest"));
 assert.equal(sandbox.setIsComplete(lift, {}), false);
-assert.equal(sandbox.setIsComplete(lift, { w: "0" }), false);
+// A zero in the weight box is an answer: a bodyweight set is logged at 0.
+assert.equal(sandbox.setIsComplete(lift, { w: "0" }), true);
+assert.equal(sandbox.setIsComplete(lift, { w: "" }), false);
 assert.equal(sandbox.setIsComplete(lift, { w: "40" }), true);
 assert.equal(sandbox.setIsComplete(sandbox.item({ name: "Bare", props: [], sets: 1, reps: ["5"] }), { r: "5" }), false);
 const liftKey = "ath:" + entryDate + ":" + lift.id;
@@ -288,11 +290,14 @@ sandbox.logCell(liftKey, 0, "done", true, entryDate, lift.id, 0);
 assert.equal(state.logs[liftKey].cells[0].done, true);
 assert.equal(state.logs[liftKey].cells[0].entered.r, "8");
 assert.equal(state.logs[liftKey].cells[0].entered.w, "100");
+// A zero stays done (a bodyweight set is logged at 0); an emptied box does not.
 sandbox.logCell(liftKey, 0, "w", "0", entryDate, lift.id, 0);
+assert.equal(state.logs[liftKey].cells[0].done, true);
+sandbox.logCell(liftKey, 0, "w", "", entryDate, lift.id, 0);
 assert.equal(state.logs[liftKey].cells[0].done, false);
 sandbox.logCell(liftKey, 0, "w", "40", entryDate, lift.id, 0);
 assert.equal(state.logs[liftKey].cells[0].done, true);
-sandbox.logCell(liftKey, 0, "w", "0", entryDate, lift.id, 0);
+sandbox.logCell(liftKey, 0, "w", "", entryDate, lift.id, 0);
 assert.equal(state.logs[liftKey].cells[0].done, false);
 // With no load prescribed the weight box is empty, so Done alone does not finish a required load.
 const unloaded = sandbox.item({ name: "Row", type: "lift", sets: 1, reps: ["8"], props: ["load"] });
@@ -336,7 +341,11 @@ const circuitKey = "ath:" + entryDate + ":" + circuit.id;
 sandbox.logCircuitField(circuitKey, "w", "15", entryDate, circuit.id, 0);
 circuitHtml = sandbox.entryItem("ath", entryDate, circuit);
 assert.ok(circuitHtml.includes('aria-pressed="true"'));
+// A zero weight is an answer; an emptied box is not.
 sandbox.logCircuitField(circuitKey, "w", "0", entryDate, circuit.id, 0);
+circuitHtml = sandbox.entryItem("ath", entryDate, circuit);
+assert.ok(circuitHtml.includes('aria-pressed="true"'));
+sandbox.logCircuitField(circuitKey, "w", "", entryDate, circuit.id, 0);
 circuitHtml = sandbox.entryItem("ath", entryDate, circuit);
 assert.ok(circuitHtml.includes('aria-pressed="false"'));
 circuit.props = [];

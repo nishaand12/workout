@@ -354,6 +354,15 @@ class WorkoutSession(Base):
         "SessionMessage", cascade="all, delete-orphan", order_by="SessionMessage.id"
     )
 
+    @property
+    def exercise_threads(self):
+        """How many messages each exercise's Feedback thread holds, for the athlete's screen."""
+        counts = {}
+        for message in self.messages:
+            if message.workout_exercise_id:
+                counts[message.workout_exercise_id] = counts.get(message.workout_exercise_id, 0) + 1
+        return [{"workout_exercise_id": key, "count": value} for key, value in sorted(counts.items())]
+
 class SetLog(Base):
     __tablename__ = "set_logs"
 
@@ -387,12 +396,18 @@ class ExerciseNote(Base):
 
 
 class SessionMessage(Base):
-    """One message in the thread on a workout: the athlete's note to their coach, and the replies."""
+    """One message between an athlete and their coach: about a whole workout, or about one
+    exercise in it (the exercise's Feedback thread)."""
     __tablename__ = "session_messages"
 
     id = Column(Integer, primary_key=True, index=True)
     session_id = Column(Integer, ForeignKey("workout_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
     author_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    # Set for a message about one exercise; empty for the thread on the workout as a whole.
+    workout_exercise_id = Column(Integer, nullable=True, index=True)
+    # Which side wrote it. Someone who coaches their own calendar writes as either, so the
+    # author alone does not say. Empty on messages from before this was recorded.
+    from_athlete = Column(Boolean, nullable=True)
     body = Column(Text, default="")
     created_at = Column(DateTime, default=datetime.utcnow)
 

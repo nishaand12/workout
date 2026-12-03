@@ -861,3 +861,32 @@ button.month-cell:hover { border-color: #555; }
 .ns-detail { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.5; color: var(--nt-text); }
 @media (max-width: 560px) { .ns-flag { flex-direction: column; align-items: flex-start; } }
 .ns-hint.ns-warn { color: #d97706; font-weight: 600; }
+
+/* ---------------------------------------------------------------------------
+   Round 12: the exercise's Journal and Feedback buttons and their pop-ups, and
+   red flags in the question and questionnaire editors.
+   --------------------------------------------------------------------------- */
+.entry-extras { align-items: center; gap: 8px; }
+.ex-history-btn { display: inline-flex; align-items: center; gap: 6px; }
+.ex-history-btn.has { border-color: var(--nt-accent); color: var(--nt-accent); }
+.ex-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--nt-accent); display: inline-block; }
+.ex-count { min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--nt-accent); color: #fff; font-size: 11px; font-weight: 700; font-style: normal; display: inline-flex; align-items: center; justify-content: center; }
+.ex-pop-text {
+  width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid var(--nt-line); border-radius: 8px;
+  background: var(--nt-field); color: var(--nt-text); font: inherit; font-size: 15px; line-height: 1.45; resize: vertical;
+}
+.ex-pop-text:focus { outline: none; border-color: var(--nt-accent); }
+.ex-pop-send { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; flex-shrink: 0; }
+#app.light .modal .ex-pop-send { padding: 0 22px; }
+#app.light .modal .ex-pop-send .modal-foot { padding: 12px 0 14px; }
+.modal .modal-foot.ex-pop-foot { display: flex; justify-content: flex-end; gap: 8px; }
+.modal .modal-foot.ex-pop-foot button { width: auto; margin: 0; padding: 8px 18px; }
+.nt-exnote.nt-exfeed { white-space: normal; }
+.nt-exnote.nt-exfeed .nt-thread { margin-top: 6px; }
+.chain-member.q-member .q-flag { flex: 1 0 100%; }
+.q-flag { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--nt-muted); }
+.q-flag > span { flex: none; }
+.q-flag select { height: 30px; padding: 0 8px; border: 1px solid var(--nt-line); border-radius: 6px; background: var(--nt-field); color: var(--nt-text); font: inherit; font-size: 13px; }
+.q-flag-field > .q-flag { margin-top: 2px; }
+.q-notify-hint { margin: 2px 0 8px; }
+.ex-history-btn { margin-bottom: 0; }

@@ -3646,12 +3646,25 @@ def list_week_notes(db: Session, viewer: User, user_id: Optional[int] = None, gr
     return [_week_note_payload(r) for r in rows if any(_week_note_payload(r)[key].strip() for key in WEEK_NOTE_BOXES)]
 
 
-# A week has three boxes. "body" is the notes box: it was the only one before goals and schedule.
+# A week has one notes box, "body". For a short while it also had goals and schedule boxes (a
+# phase still does): anything typed into those is shown as part of the notes, so none is lost.
 WEEK_NOTE_BOXES = ("goals", "schedule", "body")
 
 
+def _week_note_text(row: Optional[WeekNote]) -> str:
+    if not row:
+        return ""
+    parts = []
+    for label, text in (("Goals", row.goals), ("Schedule", row.schedule)):
+        if (text or "").strip():
+            parts.append(f"{label}:\n{text.strip()}")
+    if (row.body or "").strip() or not parts:
+        parts.append(row.body or "")
+    return "\n\n".join(parts)
+
+
 def _week_note_payload(row: WeekNote) -> dict:
-    return {"week_start": row.week_start, "goals": row.goals or "", "schedule": row.schedule or "", "body": row.body or ""}
+    return {"week_start": row.week_start, "goals": "", "schedule": "", "body": _week_note_text(row)}
 
 
 def save_week_note(
@@ -3665,16 +3678,18 @@ def save_week_note(
     goals: Optional[str] = None,
     schedule: Optional[str] = None,
 ) -> dict:
-    """Save a week's goals, schedule, and notes. A box left as None keeps what it had."""
+    """Save a week's notes. The text sent is the whole of it, so the older goals and schedule
+    boxes, already folded into what was shown, are emptied. None keeps what is there."""
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", week_start or ""):
         raise HTTPException(status_code=400, detail="week_start must be YYYY-MM-DD.")
     query, uid, gid, cid = _week_note_query(db, viewer, user_id, group_id, calendar_id)
     row = query.filter(WeekNote.week_start == week_start).first()
-    boxes = {
-        "goals": goals if goals is not None else (row.goals if row else ""),
-        "schedule": schedule if schedule is not None else (row.schedule if row else ""),
-        "body": body if body is not None else (row.body if row else ""),
-    }
+    text = body if body is not None else _week_note_text(row)
+    # A page opened before the change still sends its goals and schedule boxes: keep that text.
+    extra = [f"{label}:\n{value.strip()}" for label, value in (("Goals", goals), ("Schedule", schedule)) if (value or "").strip()]
+    if extra:
+        text = "\n\n".join(extra + ([text] if (text or "").strip() else []))
+    boxes = {"goals": "", "schedule": "", "body": text}
     boxes = {key: value or "" for key, value in boxes.items()}
     if not any(value.strip() for value in boxes.values()):
         if row:
