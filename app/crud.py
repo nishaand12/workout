@@ -118,12 +118,17 @@ def _invite_redirect(redirect_to: Optional[str]) -> Optional[str]:
     return url if url.startswith(("https://", "http://")) else None
 
 
-def send_login_invite(email: str, name: str = "", redirect_to: Optional[str] = None) -> dict:
+def send_login_invite(email: str, name: str = "", redirect_to: Optional[str] = None,
+                      temp_password: Optional[str] = None) -> dict:
     """Email an athlete a link that opens wourkout and asks them to choose a password.
 
     Supabase sends the email. Someone who already has a Supabase login (say, from Google)
     cannot be invited again, so they get a set-password email instead. Supabase only follows
     a redirect_to on its allowed Redirect URLs list; anything else goes to the project Site URL.
+
+    With temp_password, the invite carries it (and the sign-in address) as template data, so the
+    project's Invite email template can print them: {{ .Data.temp_password }} and
+    {{ .Data.sign_in_url }}. The README has the template.
     Returns {"status": sent | reset_sent | not_configured | no_email | failed, "message": ...}.
     """
     email = (email or "").strip().lower()
@@ -137,15 +142,21 @@ def send_login_invite(email: str, name: str = "", redirect_to: Optional[str] = N
     redirect = _invite_redirect(redirect_to)
     if redirect:
         params["redirect_to"] = redirect
+    data = {"full_name": (name or "").strip()}
+    if temp_password:
+        data["temp_password"] = temp_password
+        data["sign_in_url"] = settings.APP_URL or redirect or ""
     try:
         with httpx.Client(timeout=10.0) as client:
             res = client.post(
                 f"{settings.SUPABASE_URL}/auth/v1/invite",
                 params=params,
                 headers=headers,
-                json={"email": email, "data": {"full_name": (name or "").strip()}},
+                json={"email": email, "data": data},
             )
             if res.status_code in (200, 201):
+                if temp_password:
+                    _forget_invite_password(client, headers, res)
                 return {"status": "sent", "message": f"Invite emailed to {email}."}
             text = res.text.lower()
             if res.status_code in (400, 409, 422) and ("already" in text or "registered" in text or "exists" in text):
@@ -163,6 +174,35 @@ def send_login_invite(email: str, name: str = "", redirect_to: Optional[str] = N
     except Exception as exc:
         logger.warning(f"Supabase invite error: {exc}")
         return {"status": "failed", "message": "The invite email could not be sent. Try Send invite again from Manage Users."}
+
+
+def _forget_invite_password(client, headers: dict, invite_response) -> None:
+    """The email is written by now, so the password need not stay on the Supabase account."""
+    try:
+        uid = (invite_response.json() or {}).get("id")
+        if uid:
+            client.put(
+                f"{settings.SUPABASE_URL}/auth/v1/admin/users/{uid}",
+                headers=headers,
+                json={"user_metadata": {"temp_password": None}},
+            )
+    except Exception as exc:
+        logger.warning(f"Supabase invite cleanup error: {exc}")
+
+
+def issue_temporary_password(db: Session, user: User) -> str:
+    """A fresh temporary password for someone who has not chosen their own yet."""
+    password = _temporary_password()
+    user.password_hash = hash_password(password)
+    user.password_is_temporary = True
+    db.commit()
+    return password
+
+
+def set_own_password(db: Session, user: User, new_password: str) -> None:
+    user.password_hash = hash_password(new_password)
+    user.password_is_temporary = False
+    db.commit()
 
 
 def get_user_by_email_or_username(db: Session, identifier: str) -> Optional[User]:
@@ -3070,6 +3110,7 @@ def add_gym_athlete(db: Session, actor: User, name: str, email: str, team_id: in
             email=email,
             username=username,
             password_hash=hash_password(password),
+            password_is_temporary=True,
             role="athlete",
             title="Athlete",
             gym_id=actor.gym_id,
@@ -3142,6 +3183,7 @@ def bulk_add_gym_athletes(db: Session, actor: User, team_id: int, items: list,
                 email=email,
                 username=username,
                 password_hash=hash_password(password),
+                password_is_temporary=True,
                 role="athlete",
                 title="Athlete",
                 gym_id=actor.gym_id,

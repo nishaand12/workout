@@ -251,14 +251,36 @@ def _wanted(prefs: dict, kind: str, athlete: User) -> Optional[dict]:
 # Sending
 # ---------------------------------------------------------------------------
 
-def send_email(to: str, subject: str, text: str) -> bool:
+def send_welcome_email(user: User, password: str, link: str, coach: Optional[User] = None) -> bool:
+    """Tell someone a coach just added how to sign in: their email and a temporary password."""
+    first = (user.name or "").strip().split(" ")[0] or "there"
+    who = (coach.name or "").strip() if coach else ""
+    gym = (coach.gym.name if coach and coach.gym else "") or ""
+    added = f"{who or 'Your coach'} added you to {gym + ' on ' if gym else ''}wourkout, where your workouts are posted."
+    lines = [
+        f"Hi {first},",
+        "",
+        added,
+        "",
+        f"Sign in at {link} with:" if link else "Sign in with:",
+        f"  Email: {user.email}",
+        f"  Temporary password: {password}",
+        "",
+        "Once you are in, you can choose your own password under Profile.",
+    ]
+    return send_email(user.email, "Welcome to wourkout: how to sign in", "\n".join(lines), footer=False)
+
+
+def send_email(to: str, subject: str, text: str, footer: bool = True) -> bool:
     """One plain email through Resend. Never raises: a failed email must not fail the athlete's save."""
     to = (to or "").strip()
     if not email_ready() or not to or crud.is_placeholder_email(to):
         return False
     link = settings.APP_URL
-    body = text + (f"\n\nOpen wourkout: {link}" if link else "")
-    body += "\n\nYou can change which emails you get under Notification settings in wourkout."
+    body = text
+    if footer:
+        body += f"\n\nOpen wourkout: {link}" if link else ""
+        body += "\n\nYou can change which emails you get under Notification settings in wourkout."
     try:
         with httpx.Client(timeout=5.0) as client:
             res = client.post(

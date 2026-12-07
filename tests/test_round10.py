@@ -52,6 +52,10 @@ class FakeSupabase:
         path = url.rsplit("/auth/v1/", 1)[-1]
         return self.answers.get(path, FakeResponse(500))
 
+    def put(self, url, headers=None, json=None):
+        self.puts = getattr(self, "puts", []) + [{"url": url, "json": json or {}}]
+        return FakeResponse(200)
+
 
 def configured():
     return mock.patch.multiple(settings, SUPABASE_URL="https://example.supabase.co", SUPABASE_SERVICE_ROLE_KEY="service-key")
