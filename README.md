@@ -24,7 +24,7 @@ When running locally, access the app from any device on your Tailnet (e.g., iPho
 * **Roster & Cohort Management:**
   * Organize athletes into training groups (e.g. *Varsity Strength Cohort*, *Speed & Agility Track*, *Personal Training (1-on-1)*).
   * Assign / remove athletes from groups with instant UI updates.
-  * Register new athletes and coaches. A new athlete gets an invite email (sent by Supabase) with a link that opens the site and asks them to choose a password; **Send invite** in Manage Users sends it again.
+  * Register new athletes and coaches. A new account gets a welcome email as soon as it is made, with the email address and a temporary password to sign in with; the coach is shown the same details once, to pass on in person. **Send invite** in Manage Users sends it again: a new temporary password for someone still on the first one, or a set-password link for someone who has chosen their own. **Profile** (beside Log out) is where anyone signed in changes their name, their weight and distance units, and their password.
 * **Calendars:**
   * A calendar is a named programme of dated workouts. When a coach adds an athlete they pick the athlete's calendar: an existing one, a new one named after them, or none yet. A coach can move any athlete onto another calendar from Manage Calendars, Manage Users, the Athletes tab, or Build.
   * An athlete follows at most one calendar at a time and sees it live, so an edit to the calendar reaches everyone on it. Set logs stay per athlete.
@@ -146,6 +146,16 @@ gcloud run deploy workout-app \
 ```
 
 Set `SUPER_ADMIN_EMAILS` to the app owner's sign-in email (comma-separate several) so they can rename any exercise and edit the shared list's defaults.
+
+The welcome email goes through Resend when the notification email settings below are set. Without them Supabase sends its invite email, and the temporary password reaches it as template data, so paste this into the Supabase dashboard under Authentication → Emails → Invite user (until then the invite only carries the choose-a-password link):
+
+```html
+<h2>Welcome to wourkout</h2>
+<p>Your coach added you. Sign in at <a href="{{ .Data.sign_in_url }}">{{ .Data.sign_in_url }}</a> with:</p>
+<p>Email: <strong>{{ .Email }}</strong><br>Temporary password: <strong>{{ .Data.temp_password }}</strong></p>
+<p>Once you are in, you can choose your own password under Profile.</p>
+<p>Or <a href="{{ .ConfirmationURL }}">choose a password now</a>.</p>
+```
 
 For notification emails, add `RESEND_API_KEY` (a GitHub Actions secret) and `NOTIFY_FROM_EMAIL` and `APP_URL` (GitHub Actions variables). `NOTIFY_FROM_EMAIL` is the From line on a domain verified with Resend, such as `wourkout <notifications@yourdomain.com>`; `APP_URL` is the site's address.
 

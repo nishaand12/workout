@@ -30,6 +30,9 @@ class User(Base):
     email = Column(String(255), unique=True, index=True, nullable=False)
     username = Column(String(100), unique=True, index=True, nullable=True)
     password_hash = Column(String(255), nullable=True)  # Nullable for OAuth-only users
+    # True while the password is the one a coach's welcome email gave out, until the person
+    # chooses their own.
+    password_is_temporary = Column(Boolean, default=False, nullable=False)
     supabase_uid = Column(String(128), unique=True, index=True, nullable=True)
     # Active view. A login may also hold other roles via the flags below.
     role = Column(String(50), default="athlete", index=True)  # 'coach', 'athlete', 'admin' (or legacy 'student')

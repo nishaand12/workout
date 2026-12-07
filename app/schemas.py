@@ -451,6 +451,7 @@ class UserResponse(UserBase):
     supabase_uid: Optional[str] = None
     calendar_id: Optional[int] = None
     is_active: bool = True
+    password_is_temporary: Optional[bool] = False
     created_at: datetime
     groups: List[GroupBrief] = []
     is_admin: bool = False
@@ -496,6 +497,16 @@ class PasswordResetRequest(BaseModel):
 
 class PasswordResetConfirm(BaseModel):
     token: str
+    new_password: str
+
+class ProfileUpdate(BaseModel):
+    """What a person may change about their own account."""
+    name: Optional[str] = None
+    load_unit: Optional[str] = None
+    distance_unit: Optional[str] = None
+
+class PasswordChange(BaseModel):
+    current_password: Optional[str] = ""
     new_password: str
 
 class AuthConfigResponse(BaseModel):
@@ -698,6 +709,8 @@ class LoginInviteRequest(BaseModel):
 class LoginInviteResponse(BaseModel):
     status: str
     message: str
+    # A new temporary password, when sending the invite again made one.
+    temporary_password: Optional[str] = None
 
 class BulkAthleteItem(BaseModel):
     name: str

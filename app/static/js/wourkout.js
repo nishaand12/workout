@@ -308,6 +308,21 @@ function fmtShort(date) {
   return d.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", year: "numeric" });
 }
 
+// Searching for an exercise reads only letters and numbers: capitals, spaces, dashes, brackets and
+// accents make no difference, so "db bench" finds "DB-Bench (Incline)". Several words may come in
+// any order.
+function searchKey(text) {
+  return String(text == null ? "" : text).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+}
+function textMatches(text, query) {
+  const q = searchKey(query);
+  if (!q) return true;
+  const hay = searchKey(text);
+  if (hay.includes(q)) return true;
+  const words = String(query).split(/[^\p{L}\p{N}]+/u).map(searchKey).filter(Boolean);
+  return words.length > 1 && words.every((word) => hay.includes(word));
+}
+
 const state = {
   view: "build",
   athleteId: "",
@@ -399,6 +414,11 @@ const state = {
   panelBests: {},
   toolForm: {},
   recurPick: 4,
+  // Recurring a run of days at once: the day the menu is on through recurEnd.
+  recurRange: false,
+  recurEnd: null,
+  // The open mini calendar: { key, month } (month is its first day).
+  datePop: null,
   evals: [],
   prs: {},
   teamMode: "feed",
@@ -2195,6 +2215,7 @@ function drawerHtml(displayName, initial, roleClass, avatarBg, user) {
             <span class="role-badge ${roleClass}">${esc(roleClass.toUpperCase())}</span>
           </div>
         </div>
+        <button class="nav-logout-btn nav-profile-btn" type="button" onclick="openProfile()">Profile</button>
         <button class="nav-logout-btn" type="button" onclick="handleLogout()">Log out</button>
       </div>
     </aside>`;
@@ -2224,6 +2245,7 @@ function nav() {
         <span class="nav-user-name">${esc(displayName)}</span>
         <span class="role-badge ${roleClass}">${esc(roleClass.toUpperCase())}</span>
       </div>
+      <button class="nav-logout-btn nav-profile-btn" type="button" title="Your name, units and password" onclick="openProfile()">Profile</button>
       <button class="nav-logout-btn" onclick="handleLogout()">Log out</button>
     </div>
   </header>${drawerHtml(displayName, initial, roleClass, avatarBg, user)}${isAthlete ? athleteTabsHtml() : ""}`;
@@ -2482,13 +2504,13 @@ function buildPanelHtml() {
   </aside>`;
 }
 function libraryPanelHtml() {
-  const q = (state.panelQ || "").trim().toLowerCase();
+  const q = (state.panelQ || "").trim();
   const cat = state.panelCat || "All";
   const date = state.focusDay || APP_TODAY;
   const rows = (state.serverExercises || []).filter((e) => !e.hidden
     && (cat === "All" || canonicalCategory(e.category || "Strength") === cat)
-    && (!q || e.name.toLowerCase().includes(q)));
-  const chains = cat === "All" ? visibleChains().filter((c) => !q || c.name.toLowerCase().includes(q)) : [];
+    && textMatches(e.name, q));
+  const chains = cat === "All" ? visibleChains().filter((c) => textMatches(c.name, q)) : [];
   const exRows = rows.slice(0, 120).map((e) => {
     const open = state.panelOpen === e.id;
     const defaults = exerciseDefaultsText(e);
@@ -3614,18 +3636,17 @@ function endSwap() {
   return true;
 }
 function searchPop(date) {
-  const q = state.searchQ.toLowerCase();
+  const q = state.searchQ;
   const swap = state.swap && state.swap.date === date ? state.swap : null;
   const structural = (c) => c.type === "break" || c.type === "rest" || c.type === "video";
   const list = CATALOG.filter((c) => {
     if (swap && structural(c)) return false;
     const record = exerciseRecord(c.name);
     if (record && record.hidden) return false;
-    return !q || c.name.toLowerCase().includes(q);
+    return textMatches(c.name, q);
   }).slice(0, 8);
   const chains = swap ? [] : visibleChains().filter((chain) => {
-    if (!q) return true;
-    return chain.name.toLowerCase().includes(q) || String(chain.kind || "").toLowerCase().includes(q);
+    return textMatches(chain.name, q) || textMatches(chain.kind || "", q);
   }).slice(0, 8);
   const chainRows = chains.map((chain) => `<button class="opt chain-opt" onclick="addChainToDay('${date}', ${chain.id})"><span class="chain-mark">Chain</span><span>${esc(chain.name)}</span><span class="tag">${esc(chain.kind || "")}</span></button>`).join("");
   const pick = swap ? "swapFromCatalog" : "addFromCatalog";
@@ -4076,8 +4097,11 @@ function toggleEditorMenu(which, ev) {
 function isTextOnlyItem(it) {
   return !!it && !!it.completionOnly && !!it.textOnly && (it.type || "lift") === "lift";
 }
+// A note and a text-only exercise already are their text, and a rest's text is its seconds.
+function hasInfoBox(it) {
+  return !!it && !isTextOnlyItem(it) && it.type !== "note" && it.type !== "rest";
+}
 function editorHead(date, it, day) {
-  const textOnly = isTextOnlyItem(it);
   const letterBtn = it.chainInstance || it.type === "note"
     ? ""
     : `<button type="button" class="pill" onclick="toggleEditorMenu('letterMenu', event)">${esc(letterCode(day, it))} ▾</button>`;
@@ -4094,8 +4118,7 @@ function editorHead(date, it, day) {
       <button type="button" class="iconbtn" title="Close" onclick="closeEditor();event.stopPropagation()">✕</button>
     </div>
     ${letterPop}
-    ${textOnly ? "" : `<button type="button" class="linkish" onclick="openInfo('${date}','${it.id}')">+ Add Additional Info (Ctrl + I)</button>`}
-    ${it.note && !textOnly ? `<div class="note-line">${esc(it.note)}</div>` : ""}`;
+    ${!hasInfoBox(it) ? "" : `<textarea class="info-box" rows="1" maxlength="255" data-focus="info-${it.id}" aria-label="Additional info for ${esc(it.name)}" placeholder="Additional info (Ctrl + I)" oninput="setField('${date}','${it.id}','note', this.value)" onchange="renderSoon()">${esc(it.note || "")}</textarea>`}`;
 }
 // Rows of the set table: the tracked measures first, then the added properties.
 function setFieldKeys(it) {
@@ -4621,6 +4644,13 @@ function editDetail(date, id) {
     }
   });
 }
+// Additional info is a box in the editor. Ctrl+I puts the cursor in it.
+function focusInfo(date, id) {
+  const it = findItem(date, id);
+  if (!hasInfoBox(it)) return;
+  state.pendingFocus = "info-" + id;
+  render();
+}
 function openInfo(date, id) {
   const it = findItem(date, id);
   if (!it) return;
@@ -4703,31 +4733,230 @@ function dayMenu(date) {
 }
 function openRecur(date, ev) {
   ev.stopPropagation();
+  state.datePop = null;
   if (state.recurMenu === date) state.recurMenu = null;
   else {
     state.recurMenu = date;
     state.recurPick = ensureDay(date).recurWeeks || 4;
+    state.recurRange = false;
+    state.recurEnd = addDays(date, RECUR_RANGE_MAX_DAYS - 1);
   }
   render();
 }
+const RECUR_MAX_WEEKS = 8;
+// A run of days repeats week by week, so it is at most one week long.
+const RECUR_RANGE_MAX_DAYS = 7;
+function clampRecurWeeks(value, fallback) {
+  const typed = parseInt(value, 10);
+  return Math.max(1, Math.min(RECUR_MAX_WEEKS, isNaN(typed) ? (fallback || 4) : typed));
+}
+function setRecurWeeks(value) {
+  state.recurPick = clampRecurWeeks(value, state.recurPick);
+  render();
+}
+function changeRecurWeeks(d) {
+  setRecurWeeks((state.recurPick || 4) + d);
+}
+function setRecurRange(on) {
+  state.recurRange = !!on;
+  state.datePop = null;
+  render();
+}
+// The days the menu's choice covers: the one day, or each day of the run.
+function recurDates(date) {
+  if (!state.recurRange) return [date];
+  const last = state.recurEnd && state.recurEnd >= date ? state.recurEnd : date;
+  const n = Math.min(RECUR_RANGE_MAX_DAYS - 1, Math.max(0, daysBetween(date, last) || 0));
+  return Array.from({ length: n + 1 }, (_, i) => addDays(date, i));
+}
 function recurMenu(date) {
   const day = ensureDay(date);
-  const weeks = state.recurPick || day.recurWeeks || 4;
+  const weeks = clampRecurWeeks(state.recurPick, day.recurWeeks || 4);
   const source = day.recurFrom || date;
-  const end = addDays(source, weeks * 7);
+  const dates = recurDates(date);
+  const ranged = state.recurRange;
+  const withWork = dates.filter((d) => (ensureDay(d).items || []).length);
+  const anyRecurring = dates.some((d) => ensureDay(d).recurWeeks);
   const status = day.recurWeeks
     ? `Repeats this weekday for ${day.recurWeeks} weeks, through ${fmtShort(addDays(source, day.recurWeeks * 7))}. Past days stay.`
     : "This workout does not copy forward yet.";
-  return `<div class="pop" style="left:28px;top:78px;width:240px" onclick="event.stopPropagation()">
-    <div class="hint" style="padding:4px 8px">${status}</div>
-    <div class="row" style="padding:0 8px">
-      <span>Weeks</span>
-      <input data-focus="recur-weeks" type="number" min="1" max="8" value="${weeks}" style="width:64px" oninput="state.recurPick=Math.max(1, Math.min(8, parseInt(this.value, 10) || 1));render()">
+  const through = ranged
+    ? (withWork.length
+      ? `${withWork.length} day${withWork.length === 1 ? "" : "s"} with workouts, each repeating on its weekday through the week of ${fmtShort(addDays(dates[dates.length - 1], weeks * 7))}.`
+      : "No workouts on those days yet.")
+    : `Through ${fmtShort(addDays(source, weeks * 7))}`;
+  return `<div class="pop recur-pop" style="left:28px;top:78px" onclick="event.stopPropagation();shutDatePop()">
+    <div class="hint">${status}</div>
+    <div class="row"><button type="button" class="pill ${!ranged ? "on" : ""}" aria-pressed="${!ranged}" onclick="setRecurRange(false)">This day</button><button type="button" class="pill ${ranged ? "on" : ""}" aria-pressed="${ranged}" onclick="setRecurRange(true)">Range of days</button></div>
+    ${ranged ? `<div class="copy-range"><span>${esc(fmtDayShort(date))} to</span>${dateField("recur-end", dates[dates.length - 1], "Last day to repeat")}</div>` : ""}
+    <div class="row recur-weeks">
+      <span>Repeat for</span>
+      <div class="stepper">
+        <button type="button" aria-label="Fewer weeks" onclick="changeRecurWeeks(-1)">−</button>
+        <input class="sets-num" data-focus="recur-weeks" type="text" inputmode="numeric" maxlength="1" autocomplete="off" aria-label="Number of weeks to repeat" value="${weeks}" onfocus="this.select()" onchange="setRecurWeeks(this.value)" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}">
+        <button type="button" aria-label="More weeks" onclick="changeRecurWeeks(1)">+</button>
+      </div>
+      <span>week${weeks === 1 ? "" : "s"}</span>
     </div>
-    <div class="hint" style="padding:0 8px 4px">Through ${fmtShort(end)}</div>
-    <button class="opt" onclick="setRecur('${date}', state.recurPick || ${weeks})">Repeat for ${weeks} weeks</button>
-    <button class="opt" onclick="setRecur('${date}', 0)">Stop future copies</button>
+    <div class="hint">${through}</div>
+    <button type="button" class="opt recur-save" onclick="applyRecur('${date}')">Save</button>
+    ${anyRecurring ? `<button type="button" class="opt" onclick="applyRecur('${date}', true)">Stop future copies</button>` : ""}
   </div>`;
+}
+// Save the menu's choice: one day, or every day of the run that has a workout on it.
+async function applyRecur(date, stop) {
+  const weeks = stop ? 0 : clampRecurWeeks(state.recurPick, 4);
+  state.datePop = null;
+  if (!state.recurRange) return setRecur(date, weeks);
+  const all = recurDates(date);
+  const dates = all.filter((d) => stop ? ensureDay(d).recurWeeks : (ensureDay(d).items || []).length);
+  if (!dates.length) { toast(stop ? "None of those days repeat" : "No workouts on those days yet"); return; }
+  const last = all[all.length - 1];
+  if (calendarNeedsLoad(state.athleteId, date, addDays(last, 7 * RECUR_MAX_WEEKS)) && !(await ensureCalendarRange(state.athleteId, date, addDays(last, 7 * RECUR_MAX_WEEKS)))) {
+    toast("Could not load the weeks ahead. Try again.");
+    return;
+  }
+  snapshot();
+  state.recurMenu = null;
+  for (const d of dates) await setRecur(d, weeks, { quiet: true, noSnapshot: true });
+  const n = dates.length + " day" + (dates.length === 1 ? "" : "s");
+  toast(stop ? "Future copies removed for " + n : n + " repeat for " + weeks + " week" + (weeks === 1 ? "" : "s"));
+  render();
+}
+
+// ---- A small month calendar to pick a day from, in place of typing a date ----
+const MINI_CAL_MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+function fmtDayShort(date) {
+  const d = new Date(date + "T12:00:00");
+  return d.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+}
+function copyModal() {
+  return state.modal && state.modal.type === "copy" ? state.modal : null;
+}
+function copyIsRanged(m) {
+  return m.mode === "workout" && !!m.sourceRange;
+}
+// What a calendar shows for its field: the chosen day or run of days, the days that may be
+// picked, and whether the days with workouts are dotted.
+function datePopInfo(key) {
+  const m = copyModal();
+  if (m && (key === "copy-from" || key === "copy-from-end")) {
+    return { start: m.date, end: copyIsRanged(m) ? (m.sourceEnd >= m.date ? m.sourceEnd : m.date) : m.date, marks: state.athleteId, hint: key === "copy-from-end" ? "Pick the last day to copy" : (copyIsRanged(m) ? "Pick the first day to copy" : "Pick the day to copy") };
+  }
+  if (m && (key === "copy-to" || key === "copy-to-end")) {
+    const span = copyIsRanged(m) ? Math.max(0, daysBetween(m.date, m.sourceEnd) || 0) : 0;
+    const end = copyIsRanged(m) ? addDays(m.target, span) : (m.range && m.rangeEnd > m.target ? m.rangeEnd : m.target);
+    return { start: m.target, end, marks: m.athleteId || state.athleteId, hint: key === "copy-to-end" ? "Pick the last day to paste on" : (copyIsRanged(m) ? "Pick the day the copy starts on" : (m.range ? "Pick the first day to paste on" : "Pick the day to paste on")) };
+  }
+  if (key === "recur-end" && state.recurMenu) {
+    const first = state.recurMenu;
+    return { start: first, end: recurDates(first).slice(-1)[0], min: first, max: addDays(first, RECUR_RANGE_MAX_DAYS - 1), marks: state.athleteId, hint: "Pick the last day (up to a week)" };
+  }
+  return null;
+}
+function monthStart(date) {
+  return String(date).slice(0, 8) + "01";
+}
+function openDatePop(key, date, ev) {
+  if (ev) ev.stopPropagation();
+  if (state.datePop && state.datePop.key === key) state.datePop = null;
+  else {
+    state.datePop = { key, month: monthStart(date || APP_TODAY) };
+    loadDatePopMonth();
+  }
+  render();
+}
+// For a click anywhere else in the dialog or menu. Says whether a calendar was open.
+function shutDatePop() {
+  if (!state.datePop) return false;
+  state.datePop = null;
+  render();
+  return true;
+}
+function datePopMove(n) {
+  const pop = state.datePop;
+  if (!pop) return;
+  const d = new Date(pop.month + "T12:00:00");
+  d.setMonth(d.getMonth() + n);
+  pop.month = iso(d);
+  loadDatePopMonth();
+  render();
+}
+// The dots for days with workouts need that month of the calendar loaded.
+function loadDatePopMonth() {
+  const pop = state.datePop;
+  const info = pop && datePopInfo(pop.key);
+  if (!info || !info.marks) return;
+  const first = addDays(pop.month, -7);
+  const last = addDays(pop.month, 44);
+  if (!calendarNeedsLoad(info.marks, first, last)) return;
+  ensureCalendarRange(info.marks, first, last).then((ok) => { if (ok && state.datePop === pop) render(); }).catch(() => {});
+}
+function dateField(key, value, label) {
+  const open = state.datePop && state.datePop.key === key;
+  return `<div class="date-field" onclick="event.stopPropagation()">
+    <button type="button" class="field date-btn ${open ? "on" : ""}" data-focus="date-${key}" aria-haspopup="dialog" aria-expanded="${open ? "true" : "false"}" aria-label="${esc(label)}: ${esc(fmtShort(value))}" onclick="openDatePop('${key}','${value}', event)"><span>${esc(fmtShort(value))}</span><span class="date-ico" aria-hidden="true">▦</span></button>
+    ${open ? miniCalendar(key) : ""}
+  </div>`;
+}
+function miniCalendar(key) {
+  const pop = state.datePop;
+  const info = datePopInfo(key);
+  if (!pop || !info) return "";
+  const first = new Date(pop.month + "T12:00:00");
+  const month = first.getMonth();
+  const gridStart = addDays(pop.month, -first.getDay());
+  const marks = info.marks ? (state.calendars[info.marks] || {}) : {};
+  const cells = [];
+  for (let i = 0; i < 42; i++) {
+    const d = addDays(gridStart, i);
+    const inMonth = new Date(d + "T12:00:00").getMonth() === month;
+    // A sixth row that belongs wholly to next month is left off.
+    if (i === 35 && !inMonth) break;
+    const edge = d === info.start || d === info.end;
+    const between = d > info.start && d < info.end;
+    const off = (info.min && d < info.min) || (info.max && d > info.max);
+    const has = marks[d] && (marks[d].items || []).length;
+    const cls = ["mini-cal-day", inMonth ? "" : "out", d === APP_TODAY ? "today" : "", edge ? "edge" : "", between ? "in" : "", has ? "has" : ""].filter(Boolean).join(" ");
+    cells.push(`<button type="button" class="${cls}" ${off ? "disabled" : ""} aria-label="${esc(fmtShort(d))}${has ? ", has a workout" : ""}" aria-pressed="${edge || between ? "true" : "false"}" onclick="pickDate('${d}')">${parseInt(d.slice(8), 10)}</button>`);
+  }
+  return `<div class="mini-cal" role="dialog" aria-label="${esc(info.hint)}">
+    <div class="mini-cal-h">
+      <button type="button" class="mini-cal-nav" aria-label="Previous month" onclick="datePopMove(-1)">‹</button>
+      <b>${MINI_CAL_MONTHS[month]} ${first.getFullYear()}</b>
+      <button type="button" class="mini-cal-nav" aria-label="Next month" onclick="datePopMove(1)">›</button>
+    </div>
+    <div class="mini-cal-grid">${["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"].map((d) => `<span class="dow">${d}</span>`).join("")}${cells.join("")}</div>
+    <div class="hint mini-cal-hint">${esc(info.hint)}</div>
+  </div>`;
+}
+// A click on a day. In the copy dialog the clicks run on: first day, last day, then the paste day.
+function pickDate(date) {
+  const pop = state.datePop;
+  if (!pop) return;
+  const m = copyModal();
+  const show = (key, at) => { state.datePop = { key, month: monthStart(at) }; loadDatePopMonth(); };
+  if (pop.key === "recur-end") {
+    state.recurEnd = date;
+    state.datePop = null;
+  } else if (!m) {
+    state.datePop = null;
+  } else if (pop.key === "copy-from") {
+    m.date = date;
+    if (copyIsRanged(m)) { m.sourceEnd = date; show("copy-from-end", date); }
+    else state.datePop = null;
+  } else if (pop.key === "copy-from-end") {
+    if (date < m.date) { m.date = date; m.sourceEnd = date; }
+    else { m.sourceEnd = date; show("copy-to", m.target); }
+  } else if (pop.key === "copy-to") {
+    m.target = date;
+    if (m.range && !copyIsRanged(m)) { m.rangeEnd = date; show("copy-to-end", date); }
+    else state.datePop = null;
+  } else if (pop.key === "copy-to-end") {
+    if (date < m.target) { m.target = date; m.rangeEnd = date; }
+    else { m.rangeEnd = date; state.datePop = null; }
+  }
+  render();
 }
 function seriesSource(date) {
   const day = ensureDay(date);
@@ -4800,14 +5029,14 @@ async function unpublishDate(row) {
   const existing = await api("GET", "/api/assignments?user_id=" + user.id + "&date=" + row.date);
   for (const item of existing) await api("DELETE", "/api/assignments/" + item.id);
 }
-async function setRecur(date, weeks) {
+async function setRecur(date, weeks, opts = {}) {
   // The weeks the copies land on must be loaded, to reuse what is saved there.
   const firstSource = seriesSource(date);
   if (calendarNeedsLoad(state.athleteId, firstSource, addDays(firstSource, 7 * 8)) && !(await ensureCalendarRange(state.athleteId, firstSource, addDays(firstSource, 7 * 8)))) {
     toast("Could not load the weeks ahead. Try again.");
     return;
   }
-  snapshot();
+  if (!opts.noSnapshot) snapshot();
   const sourceDate = seriesSource(date);
   const source = ensureDay(sourceDate);
   const removed = clearFutureCopies(sourceDate);
@@ -4819,7 +5048,7 @@ async function setRecur(date, weeks) {
     source.recurFrom = null;
     noteDayEdit(sourceDate);
     noteHist("Stopped recurring");
-    toast("Future copies removed");
+    if (!opts.quiet) toast("Future copies removed");
     render();
     for (const row of removed) {
       try { await unpublishDate(row); } catch (err) { console.error(err); }
@@ -4832,7 +5061,7 @@ async function setRecur(date, weeks) {
   const created = refreshFutureCopies(sourceDate);
   noteDayEdit(sourceDate);
   noteHist("Recurring for " + weeks + " weeks");
-  toast(created.length ? "Repeats through " + fmtShort(created[created.length - 1]) : "No future weeks in that range");
+  if (!opts.quiet) toast(created.length ? "Repeats through " + fmtShort(created[created.length - 1]) : "No future weeks in that range");
   render();
   if (source.savedFor) {
     for (const d of created) {
@@ -5945,6 +6174,7 @@ function openCopy(date, mode) {
     sourceRange: false, sourceEnd: addDays(date, 6),
     includeLoads: true, includeTitles: true, placement: "bottom"
   };
+  state.datePop = null;
   state.dayMenu = null;
   render();
 }
@@ -6002,10 +6232,10 @@ async function applyCopy() {
   const span = ranged ? Math.max(0, daysBetween(m.date, m.sourceEnd) || 0) : 0;
   const srcEnd = ranged ? addDays(m.date, span) : m.date;
   const tgtEnd = m.target ? (ranged ? addDays(m.target, span) : (m.range && m.rangeEnd > m.target ? m.rangeEnd : m.target)) : null;
-  if (calendarNeedsLoad(athleteId, m.date, srcEnd) || (m.target && calendarNeedsLoad(athleteId, m.target, tgtEnd))) {
+  if (calendarNeedsLoad(state.athleteId, m.date, srcEnd) || (m.target && calendarNeedsLoad(athleteId, m.target, tgtEnd))) {
     m.busy = true;
     const ready = await Promise.all([
-      ensureCalendarRange(athleteId, m.date, srcEnd),
+      ensureCalendarRange(state.athleteId, m.date, srcEnd),
       m.target ? ensureCalendarRange(athleteId, m.target, tgtEnd) : Promise.resolve(true)
     ]);
     m.busy = false;
@@ -6018,6 +6248,8 @@ function applyCopyNow(m) {
   if (m.mode === "workout" && m.sourceRange) { applyCopyRange(m); return; }
   snapshot();
   const source = ensureDay(m.date);
+  // A whole workout is the day as it is now: the day to copy may have been picked in the dialog.
+  if (m.mode === "workout") m.ids = source.items.map((it) => it.id);
   const items = source.items.filter((it) => m.ids.includes(it.id)).map((it) => JSON.parse(JSON.stringify(it)));
   const dates = [m.target];
   if (m.range) {
@@ -7512,9 +7744,103 @@ function newAthleteCalendarSelect(ctx, elementId, formKey, newLabel) {
 function inviteRedirect() {
   return typeof location !== "undefined" && location.origin ? location.origin + "/" : null;
 }
+// The sign-in details of an account a coach just made (or sent a new invite for), to pass on in
+// person if the email goes astray. The password is not kept anywhere it can be read again.
+function showCredentials(title, message, email, password) {
+  state.modal = { type: "credentials", title, message: message || "", email: email || "", password };
+  render();
+}
+function credentialsHtml(m) {
+  const details = "wourkout sign-in\nEmail: " + m.email + "\nTemporary password: " + m.password;
+  return `<div class="modal-back"><div class="modal cred-modal" role="dialog" aria-label="${esc(m.title)}" onclick="event.stopPropagation()">
+    <h3>${esc(m.title)}</h3>
+    ${m.message ? `<div class="sub">${esc(m.message)}</div>` : ""}
+    <div class="modal-body">
+      <dl class="cred-box"><dt>Email</dt><dd>${esc(m.email)}</dd><dt>Temporary password</dt><dd class="cred-pass">${esc(m.password)}</dd></dl>
+      <div class="hint">They sign in with this email and password, and can choose their own under Profile. This password is not shown again.</div>
+    </div>
+    <button class="full primary" type="button" onclick="copyText(${esc(JSON.stringify(details))})">Copy sign-in details</button>
+    <button class="full" type="button" onclick="state.modal=null;render()">Done</button>
+  </div></div>`;
+}
+// Profile: a person's own name, units and password in one place.
+function openProfile() {
+  const user = state.auth && state.auth.user;
+  if (!user) return;
+  state.navOpen = false;
+  if (state.notif) state.notif.open = false;
+  state.modal = {
+    type: "profile", name: user.name || "", loadUnit: normalizeUnit(user.load_unit), distanceUnit: normalizeDistanceUnit(user.distance_unit),
+    current: "", next: "", again: "", saving: false
+  };
+  state.pendingFocus = "profile-name";
+  render();
+}
+function profileHtml(m) {
+  const user = (state.auth && state.auth.user) || {};
+  const set = (key) => `oninput="state.modal.${key}=this.value"`;
+  const pick = (key, value, label) => `<option value="${value}" ${m[key] === value ? "selected" : ""}>${label}</option>`;
+  return `<div class="modal-back" onclick="if(event.target===this){state.modal=null;render()}"><div class="modal edit-modal wide profile-modal" role="dialog" aria-label="Profile" onclick="event.stopPropagation()">
+    <h3>Profile</h3>
+    <div class="modal-body edit-fields grid">
+      <label class="edit-field span"><span>Name</span><input class="field" data-focus="profile-name" maxlength="255" autocomplete="name" value="${esc(m.name)}" ${set("name")}></label>
+      <label class="edit-field span"><span>Email</span><input class="field" value="${esc(user.email || "")}" disabled><div class="hint">You sign in with this.${state.role === "athlete" ? " Ask your coach to change it." : ""}</div></label>
+      <label class="edit-field"><span>Weight unit</span><select class="field" data-focus="profile-load" onchange="state.modal.loadUnit=this.value">${pick("loadUnit", "kg", "Kilograms (kg)")}${pick("loadUnit", "lbs", "Pounds (lbs)")}</select></label>
+      <label class="edit-field"><span>Distance unit</span><select class="field" data-focus="profile-distance" onchange="state.modal.distanceUnit=this.value">${["m", "km", "yd", "mi"].map((unit) => pick("distanceUnit", unit, distanceChoice(unit).replace(/^./, (c) => c.toUpperCase()))).join("")}</select></label>
+      <div class="edit-field span"><div class="hint">Units are for your own workouts: the weights and distances you see and log.</div></div>
+      <div class="edit-field span profile-section"><span class="edit-label">Password</span><div class="hint">${user.password_is_temporary ? "You are signed in with the temporary password from your welcome email. Choose your own here." : "Leave these empty to keep your password."}</div></div>
+      <label class="edit-field span"><span>Current password</span><input class="field" type="password" data-focus="profile-current" autocomplete="current-password" value="${esc(m.current)}" ${set("current")}><div class="hint">If you have only ever signed in with Google, leave this empty.</div></label>
+      <label class="edit-field"><span>New password</span><input class="field" type="password" data-focus="profile-next" autocomplete="new-password" value="${esc(m.next)}" ${set("next")}><div class="hint">At least 6 characters.</div></label>
+      <label class="edit-field"><span>New password again</span><input class="field" type="password" data-focus="profile-again" autocomplete="new-password" value="${esc(m.again)}" ${set("again")}></label>
+      <div class="edit-field span profile-section"><span class="edit-label">Notifications</span><button type="button" class="pill" onclick="openNotificationSettings()">Notification settings</button></div>
+    </div>
+    <div class="modal-foot"><button class="full" type="button" onclick="state.modal=null;render()">Cancel</button><button class="full save" type="button" ${m.saving ? "disabled" : ""} onclick="saveProfile()">${m.saving ? "Saving…" : "Save"}</button></div>
+  </div></div>`;
+}
+async function saveProfile() {
+  const m = state.modal;
+  if (!m || m.type !== "profile" || m.saving) return;
+  const name = (m.name || "").trim();
+  if (!name) { toast("A name is required"); return; }
+  const newPassword = !!(m.next || m.again || m.current);
+  if (newPassword && (m.next || "").length < 6) { toast("The new password needs at least 6 characters"); return; }
+  if (newPassword && m.next !== m.again) { toast("The two new passwords do not match"); return; }
+  m.saving = true;
+  render();
+  try {
+    const saved = await api("PUT", "/api/auth/me", { name, load_unit: m.loadUnit, distance_unit: m.distanceUnit });
+    const user = state.auth.user;
+    Object.assign(user, { name: saved.name || name });
+    applyAthleteUnit(user.id, saved.load_unit || m.loadUnit);
+    applyAthleteDistance(user.id, saved.distance_unit || m.distanceUnit);
+    ((state.gymContext && state.gymContext.athletes) || []).concat((state.gymContext && state.gymContext.coaches) || []).forEach((row) => { if (row.id === user.id) row.name = user.name; });
+    if (newPassword) {
+      // The name and units are saved by now; a wrong current password leaves the dialog open.
+      await api("POST", "/api/auth/change-password", { current_password: m.current || "", new_password: m.next });
+      user.password_is_temporary = false;
+      // Keep Supabase's copy in step too, for anything that signs in through it.
+      if (window.supabaseClient && window.supabaseClient.auth) {
+        try { await window.supabaseClient.auth.updateUser({ password: m.next }); } catch (_) { /* the app's own password is set */ }
+      }
+    }
+  } catch (err) {
+    m.saving = false;
+    toast(err.message || "Could not save your profile");
+    render();
+    return;
+  }
+  if (state.modal === m) state.modal = null;
+  toast(newPassword ? "Profile saved and password changed" : "Profile saved");
+  render();
+}
 async function sendAthleteInvite(userId) {
   try {
     const res = await api("POST", "/api/gym/athletes/" + userId + "/invite", { redirect_to: inviteRedirect() });
+    if (res.temporary_password) {
+      const row = ((state.gymContext && state.gymContext.athletes) || []).find((a) => a.id === userId);
+      showCredentials("Invite sent", (res.message || "") + " It carries a new temporary password; the earlier one no longer works.", row ? row.email : "", res.temporary_password);
+      return;
+    }
     toast(res.message || "Invite sent");
   } catch (err) {
     toast(err.message || "Could not send the invite");
@@ -8426,10 +8752,12 @@ async function addUserRecord(ev) {
   if (!first || !email) { toast("First name and email are required"); return; }
   const fullName = (first + " " + last).trim();
   let added = "";
+  let newLogin = null;
   try {
     if (state.auth && state.auth.token && state.auth.user && state.auth.user.gym_id) {
       if (role === "coach") {
-        await api("POST", "/api/gym/coaches", { name: fullName, email });
+        const created = await api("POST", "/api/gym/coaches", { name: fullName, email, redirect_to: inviteRedirect() });
+        if (created && created.temporary_password) newLogin = { title: "Coach added", message: created.invite_message || "", email: created.user.email, password: created.temporary_password };
       } else {
         const teams = ledTeams(state.gymContext);
         const teamEl = document.getElementById("user-team-id");
@@ -8447,14 +8775,15 @@ async function addUserRecord(ev) {
           redirect_to: inviteRedirect()
         });
         added = created && created.invite_message ? "Athlete added. " + created.invite_message : "Athlete added";
+        if (created && created.temporary_password) newLogin = { message: created.invite_message || "", email: created.user.email, password: created.temporary_password };
       }
       await loadGymContext();
       state.toolForm.first = "";
       state.toolForm.last = "";
       state.toolForm.email = "";
       state.userTab = role === "coach" ? "coaches" : "athletes";
-      toast(added || "User added");
-      render();
+      if (newLogin) showCredentials(newLogin.title || "Athlete added", newLogin.message, newLogin.email, newLogin.password);
+      else { toast(added || "User added"); render(); }
       return;
     }
     const user = await api("POST", "/api/users", {
@@ -8939,13 +9268,13 @@ function applyGymDefaultsToCoaches() {
   render();
 }
 function exerciseRows() {
-  const q = state.liftQ.toLowerCase();
+  const q = state.liftQ;
   if (state.serverExercises.length) {
-    return state.serverExercises.filter((e) => (state.showHiddenLibrary || !e.hidden) && categoryVisible(e.category) && e.name.toLowerCase().includes(q));
+    return state.serverExercises.filter((e) => (state.showHiddenLibrary || !e.hidden) && categoryVisible(e.category) && textMatches(e.name, q));
   }
   return state.lifts.filter((l) => {
     const mapped = l.type === "Circuits" || l.type === "circuit" ? "Circuit" : (l.type === "Questionnaires" || l.type === "questionnaire" ? "Questionnaire" : "Strength");
-    return categoryVisible(mapped) && l.name.toLowerCase().includes(q);
+    return categoryVisible(mapped) && textMatches(l.name, q);
   });
 }
 function exerciseDefaultsText(l) {
@@ -9323,9 +9652,9 @@ function questionEditorHtml(m) {
   </div></div>`;
 }
 function chainLibraryHtml() {
-  const q = state.liftQ.toLowerCase();
+  const q = state.liftQ;
   const chains = (state.chains || []).filter((chain) => (state.showHiddenLibrary || !chain.hidden)
-    && (!q || chain.name.toLowerCase().includes(q) || String(chain.kind || "").toLowerCase().includes(q)));
+    && (textMatches(chain.name, q) || textMatches(chain.kind || "", q)));
   const body = chains.map((chain) => {
     const actions = chain.hidden
       ? `<button class="btn btn-ghost btn-sm" type="button" onclick="unhideChain(${chain.id})">Unhide</button>`
@@ -10848,8 +11177,8 @@ function setChainMemberField(index, key, value) {
 }
 function chainEditorHtml(m) {
   const kinds = ["Warm up", "Circuit", "Cooldown"];
-  const q = String(m.pickQ || "").trim().toLowerCase();
-  const matches = (state.serverExercises || []).filter((row) => !row.hidden && (!q || row.name.toLowerCase().includes(q)));
+  const q = String(m.pickQ || "").trim();
+  const matches = (state.serverExercises || []).filter((row) => !row.hidden && textMatches(row.name, q));
   const options = matches.slice(0, 6);
   const members = (m.members || []).map((mem, index) => isRestName(mem.name) ? `<div class="chain-member chain-member-rest">
       <span>${index + 1}. Rest</span>
@@ -10924,6 +11253,8 @@ function modalHtml() {
   if (m.type === "ex-journal") return exerciseJournalHtml(m);
   if (m.type === "ex-feedback") return exerciseFeedbackHtml(m);
   if (m.type === "notif-settings") return notificationSettingsHtml(m);
+  if (m.type === "credentials") return credentialsHtml(m);
+  if (m.type === "profile") return profileHtml(m);
   if (m.type === "notif-detail") return notificationDetailHtml(m);
   if (m.type === "editor-name") {
     return `<div class="modal-back"><div class="modal" onclick="event.stopPropagation()"><h3>Name this exercise</h3><input class="field" data-focus="editor-name" aria-label="Exercise name" value="${esc(m.name || "")}" oninput="state.modal.name=this.value"><button class="full save" type="button" onclick="acceptEditorName()">Save</button><button class="full" type="button" onclick="dismissEditorName()">Cancel</button></div></div>`;
@@ -10935,17 +11266,22 @@ function modalHtml() {
     return `<div class="modal-back" onclick="state.modal=null;render()"><div class="modal" onclick="event.stopPropagation()"><h3>${m.chainName ? `Delete the chain "${esc(m.chainName)}" and its ${m.ids.length} exercise${m.ids.length > 1 ? "s" : ""}?` : `You are about to delete (${m.ids.length}) workout item${m.ids.length > 1 ? "s" : ""}`}</h3><button class="full red" onclick="confirmDelete()">DELETE</button><button class="full" onclick="state.modal=null;render()">CANCEL</button></div></div>`;
   }
   if (m.type === "copy") {
-    return `<div class="modal-back"><div class="modal" onclick="event.stopPropagation()"><div class="split"><h3>${m.mode === "move" ? "Move" : "Copy"}</h3><button class="iconbtn" onclick="state.modal=null;render()">✕</button></div>
-      ${m.mode === "workout" ? `<div>Copy from</div>
-      <div class="row"><button class="pill ${!m.sourceRange ? "on" : ""}" onclick="state.modal.sourceRange=false;render()">This day</button><button class="pill ${m.sourceRange ? "on" : ""}" onclick="state.modal.sourceRange=true;render()">Range of days</button></div>
-      ${m.sourceRange ? `<div class="copy-range"><span>${esc(fmtShort(m.date))} through</span> <input class="field" type="date" aria-label="Last day to copy" min="${m.date}" value="${m.sourceEnd}" onchange="state.modal.sourceEnd=this.value;render()"></div>
-      <div class="hint">${(() => { const n = daysBetween(m.date, m.sourceEnd) + 1; return n > 0 ? n + " day" + (n > 1 ? "s" : "") + ", pasted day for day from the date below." : "Pick a last day on or after the first."; })()}</div>` : `<div class="sub">${m.ids.length} workout items selected</div>`}` : `<div class="sub">${m.ids.length} workout items selected</div>`}
-      <div>To calendar</div>
-      <div class="row"><select class="ghost" onchange="state.modal.athleteId=this.value">${buildAthletes().filter((a) => a.id !== "none").map((a) => `<option value="${esc(a.id)}" ${a.id === (m.athleteId || state.athleteId) ? "selected" : ""}>${esc(a.name)}</option>`).join("")}</select></div>
-      <div>${m.mode === "workout" && m.sourceRange ? "Paste starting on" : "Paste on"}</div>
-      ${m.mode === "workout" && m.sourceRange ? "" : `<div class="row"><button class="pill ${!m.range ? "on" : ""}" onclick="state.modal.range=false;render()">Single date</button><button class="pill ${m.range ? "on" : ""}" onclick="state.modal.range=true;render()">Date range</button></div>`}
-      <input class="field" type="date" value="${m.target}" onchange="state.modal.target=this.value">
-      ${m.range && !(m.mode === "workout" && m.sourceRange) ? `<input class="field" type="date" value="${m.rangeEnd}" onchange="state.modal.rangeEnd=this.value" style="margin-top:6px">` : ""}
+    const ranged = copyIsRanged(m);
+    const count = ensureDay(m.date).items.length;
+    const fromHint = ranged
+      ? (() => { const n = daysBetween(m.date, m.sourceEnd) + 1; return n > 0 ? n + " day" + (n > 1 ? "s" : "") + ", pasted day for day from the date below." : "Pick a last day on or after the first."; })()
+      : count + " workout item" + (count === 1 ? "" : "s") + " on this day";
+    const from = m.mode === "workout" ? `<div class="split copy-head"><b>Copy from</b><div class="row"><button type="button" class="pill ${!m.sourceRange ? "on" : ""}" aria-pressed="${!m.sourceRange}" onclick="state.modal.sourceRange=false;state.datePop=null;render()">This day</button><button type="button" class="pill ${m.sourceRange ? "on" : ""}" aria-pressed="${!!m.sourceRange}" onclick="state.modal.sourceRange=true;state.datePop=null;render()">Range of days</button></div></div>
+      <div class="copy-range">${dateField("copy-from", m.date, ranged ? "First day to copy" : "Day to copy")}${ranged ? `<span>to</span>${dateField("copy-from-end", m.sourceEnd >= m.date ? m.sourceEnd : m.date, "Last day to copy")}` : ""}</div>
+      <div class="hint">${fromHint}</div>` : `<div class="sub">${m.ids.length} workout items selected</div>`;
+    const pasteRange = m.range && !ranged;
+    return `<div class="modal-back"><div class="modal copy-modal" onclick="event.stopPropagation();shutDatePop()"><div class="split"><h3>${m.mode === "move" ? "Move" : (m.mode === "workout" ? "Copy workouts" : "Copy")}</h3><button class="iconbtn" aria-label="Close" onclick="state.modal=null;render()">✕</button></div>
+      ${from}
+      <div class="copy-head"><b>To calendar</b></div>
+      <div class="row"><select class="ghost" aria-label="Calendar to paste on" onchange="state.modal.athleteId=this.value;state.datePop=null;render()">${buildAthletes().filter((a) => a.id !== "none").map((a) => `<option value="${esc(a.id)}" ${a.id === (m.athleteId || state.athleteId) ? "selected" : ""}>${esc(a.name)}</option>`).join("")}</select></div>
+      <div class="split copy-head"><b>${ranged ? "Paste starting on" : "Paste on"}</b>${ranged ? "" : `<div class="row"><button type="button" class="pill ${!m.range ? "on" : ""}" aria-pressed="${!m.range}" onclick="state.modal.range=false;state.datePop=null;render()">Single date</button><button type="button" class="pill ${m.range ? "on" : ""}" aria-pressed="${!!m.range}" onclick="state.modal.range=true;state.datePop=null;render()">Date range</button></div>`}</div>
+      <div class="copy-range">${dateField("copy-to", m.target, ranged ? "Day the copy starts on" : (pasteRange ? "First day to paste on" : "Day to paste on"))}${pasteRange ? `<span>to</span>${dateField("copy-to-end", m.rangeEnd > m.target ? m.rangeEnd : m.target, "Last day to paste on")}` : ""}</div>
+      ${ranged ? `<div class="hint">Through ${esc(fmtShort(addDays(m.target, Math.max(0, daysBetween(m.date, m.sourceEnd) || 0))))}</div>` : ""}
       <div style="margin-top:8px">Options · Include</div>
       <label class="chk"><input type="checkbox" ${m.includeLoads ? "checked" : ""} onchange="state.modal.includeLoads=this.checked"> Prescribed loads</label>
       <label class="chk"><input type="checkbox" ${m.includeTitles ? "checked" : ""} onchange="state.modal.includeTitles=this.checked"> Workout titles and colors</label>
@@ -11044,7 +11380,7 @@ document.addEventListener("keydown", (ev) => {
     return;
   }
   // Shortcuts use Ctrl (or Cmd on a Mac), never Shift, so capital letters can still be typed.
-  if (state.editor && (ev.metaKey || ev.ctrlKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "i") { ev.preventDefault(); openInfo(state.editor.day, state.editor.id); return; }
+  if (state.editor && (ev.metaKey || ev.ctrlKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "i") { ev.preventDefault(); focusInfo(state.editor.day, state.editor.id); return; }
   if (state.editor && (ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "p") {
     ev.preventDefault();
     state.propMenu = !state.propMenu;
@@ -11108,6 +11444,8 @@ window.previewUpload = previewUpload;
 window.placeOnCalendar = placeOnCalendar;
 window.newCalendarFor = newCalendarFor;
 window.sendAthleteInvite = sendAthleteInvite;
+window.openProfile = openProfile;
+window.saveProfile = saveProfile;
 window.completeAllSets = completeAllSets;
 window.addChainRest = addChainRest;
 window.removeChainRest = removeChainRest;
@@ -11134,6 +11472,14 @@ window.renameDay = renameDay;
 window.openDayMenu = openDayMenu;
 window.openRecur = openRecur;
 window.setRecur = setRecur;
+window.applyRecur = applyRecur;
+window.setRecurWeeks = setRecurWeeks;
+window.changeRecurWeeks = changeRecurWeeks;
+window.setRecurRange = setRecurRange;
+window.openDatePop = openDatePop;
+window.shutDatePop = shutDatePop;
+window.datePopMove = datePopMove;
+window.pickDate = pickDate;
 window.setColor = setColor;
 window.saveDay = saveDay;
 window.saveFocused = saveFocused;
@@ -11432,10 +11778,12 @@ async function addCoach(e) {
   try {
     const created = await api("POST", "/api/gym/coaches", {
       name: document.getElementById("coach-name").value.trim(),
-      email: document.getElementById("coach-email").value.trim()
+      email: document.getElementById("coach-email").value.trim(),
+      redirect_to: inviteRedirect()
     });
     await loadGymContext();
-    toast(created.temporary_password ? "Coach added. Temporary password " + created.temporary_password : "Coach added");
+    if (created.temporary_password) showCredentials("Coach added", created.invite_message || "", created.user.email, created.temporary_password);
+    else toast("Coach added");
   } catch (err) {
     state.roleError = err.message || "Could not add that coach";
   }
@@ -11786,7 +12134,9 @@ async function handleLogin(e) {
   try {
     const data = await api("POST", "/api/auth/login", { email_or_username: identity, identity, password });
     await enterApp(data);
-    toast("Welcome back, " + (data.user.name || data.user.username));
+    toast(data.user.password_is_temporary
+      ? "Signed in with your temporary password. Choose your own any time under Profile."
+      : "Welcome back, " + (data.user.name || data.user.username));
   } catch (err) {
     state.auth.error = err.message || "Failed to sign in";
   } finally {

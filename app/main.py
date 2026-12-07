@@ -32,7 +32,7 @@ from app.schemas import (
     WorkoutAssignmentResponse, WorkoutAssignmentCreate, ProgramAssignmentCreate,
     CoachComplianceReport,
     AuthConfigResponse, UserRegister, UserLogin, Token,
-    PasswordResetRequest, PasswordResetConfirm, SupabaseAuthSync,
+    PasswordResetRequest, PasswordResetConfirm, PasswordChange, ProfileUpdate, SupabaseAuthSync,
     ViewSwitch, GymCreate, JoinCodeCreate, JoinCodeRedeem, JoinCodeResponse,
     GymContext, GymMemberCreate, GymMemberCreated, MoveTeamRequest, ExerciseImportRequest, ExerciseImportResponse, LoginInviteRequest, LoginInviteResponse,
     GymSavedItem, GymItemCreate, GymItemUpdate, HideExerciseRequest, HideChainRequest,
@@ -87,6 +87,7 @@ def ensure_schema_migrations():
             ("load_unit", "VARCHAR(8) DEFAULT 'kg'"),
             ("distance_unit", "VARCHAR(16) DEFAULT 'm'"),
             ("calendar_id", "INTEGER"),
+            ("password_is_temporary", "BOOLEAN DEFAULT FALSE"),
         )
         for name, ddl in additions:
             if name not in cols:
@@ -95,6 +96,7 @@ def ensure_schema_migrations():
             "UPDATE users SET is_admin = COALESCE(is_admin, FALSE)",
             "UPDATE users SET is_coach = COALESCE(is_coach, FALSE)",
             "UPDATE users SET is_athlete = COALESCE(is_athlete, FALSE)",
+            "UPDATE users SET password_is_temporary = COALESCE(password_is_temporary, FALSE)",
             "UPDATE users SET is_admin = TRUE WHERE LOWER(COALESCE(role, '')) = 'admin' AND is_admin = FALSE",
             "UPDATE users SET is_coach = TRUE WHERE LOWER(COALESCE(role, '')) = 'coach' AND is_coach = FALSE",
             "UPDATE users SET is_athlete = TRUE WHERE LOWER(COALESCE(role, '')) IN ('athlete', 'student') AND is_athlete = FALSE",
@@ -1023,6 +1025,22 @@ def login_user(login_in: UserLogin, db: Session = Depends(get_db)):
 def get_my_profile(current_user: crud.User = Depends(require_auth)):
     return current_user
 
+@app.put("/api/auth/me", response_model=UserResponse)
+def update_my_profile(body: ProfileUpdate, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    """A person's own name and units. Their email, role and team are not theirs to change here."""
+    if body.name is not None:
+        name = body.name.strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="A name is required.")
+        current_user.name = name[:255]
+    if body.load_unit is not None:
+        current_user.load_unit = "lbs" if body.load_unit.strip().lower() == "lbs" else "kg"
+    if body.distance_unit is not None:
+        current_user.distance_unit = crud.normalize_distance_unit(body.distance_unit)
+    db.commit()
+    db.refresh(current_user)
+    return current_user
+
 @app.post("/api/auth/refresh", response_model=Token)
 def refresh_session(current_user: crud.User = Depends(require_auth)):
     """A fresh token for a signed-in user, so a session lasts from the last visit, not the first."""
@@ -1080,8 +1098,7 @@ async def reset_password(req: PasswordResetConfirm, db: Session = Depends(get_db
         user_id = int(payload.get("sub", 0))
         user = crud.get_user(db, user_id)
         if user:
-            user.password_hash = crud.hash_password(req.new_password)
-            db.commit()
+            crud.set_own_password(db, user, req.new_password)
             return {"message": "Password updated successfully."}
 
     if settings.SUPABASE_URL:
@@ -1091,11 +1108,21 @@ async def reset_password(req: PasswordResetConfirm, db: Session = Depends(get_db
             email = supa_user.get("email")
             user = crud.get_user_by_supabase_uid(db, uid) or crud.get_user_by_email_or_username(db, email)
             if user:
-                user.password_hash = crud.hash_password(req.new_password)
-                db.commit()
+                crud.set_own_password(db, user, req.new_password)
                 return {"message": "Password updated successfully."}
 
     raise HTTPException(status_code=400, detail="Invalid or expired reset token.")
+
+@app.post("/api/auth/change-password")
+def change_password(req: PasswordChange, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    """A signed-in person swaps their password, such as the temporary one from their welcome email."""
+    if not req.new_password or len(req.new_password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+    # Someone who has only ever signed in with Google has no password to give.
+    if current_user.password_hash and not crud.verify_password(req.current_password or "", current_user.password_hash):
+        raise HTTPException(status_code=400, detail="The current password is not right.")
+    crud.set_own_password(db, current_user, req.new_password)
+    return {"message": "Password changed."}
 
 # -------------------------------------------------------------
 # User & Team/Group Endpoints
@@ -1494,10 +1521,28 @@ def unhide_chain(
 ):
     return crud.unhide_chain_for_coach(db, current_user, chain_id)
 
+def _send_welcome(user: crud.User, password: str, redirect_to: Optional[str], coach: crud.User) -> dict:
+    """Email a new athlete how to sign in: their email address and a temporary password.
+
+    wourkout's own email (Resend) is used when it is set up. Otherwise Supabase sends its invite,
+    with the password handed to its template. Returns send_login_invite's {"status", "message"}.
+    """
+    if notify.email_ready() and not crud.is_placeholder_email(user.email):
+        link = settings.APP_URL or crud._invite_redirect(redirect_to) or ""
+        if notify.send_welcome_email(user, password, link, coach):
+            return {"status": "sent", "message": f"Welcome email with a temporary password sent to {user.email}."}
+    return crud.send_login_invite(user.email, user.name, redirect_to, temp_password=password)
+
 @app.post("/api/gym/coaches", response_model=GymMemberCreated, status_code=status.HTTP_201_CREATED)
 def add_coach(body: GymMemberCreate, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
     user, password = crud.add_gym_coach(db, current_user, body.name, body.email)
-    return {"user": user, "temporary_password": password}
+    invite = _send_welcome(user, password, body.redirect_to, current_user) if password else None
+    return {
+        "user": user,
+        "temporary_password": password,
+        "invite_status": invite and invite["status"],
+        "invite_message": invite and invite["message"],
+    }
 
 @app.delete("/api/gym/coaches/{user_id}")
 def remove_coach(user_id: int, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
@@ -1513,7 +1558,7 @@ def add_athlete(body: GymMemberCreate, db: Session = Depends(get_db), current_us
         calendar_id=body.calendar_id, new_calendar=body.new_calendar,
     )
     # Only a brand-new account needs onboarding; someone already in the system can sign in already.
-    invite = crud.send_login_invite(user.email, user.name, body.redirect_to) if password else None
+    invite = _send_welcome(user, password, body.redirect_to, current_user) if password else None
     return {
         "user": user,
         "temporary_password": password,
@@ -1529,6 +1574,11 @@ def invite_athlete(user_id: int, body: LoginInviteRequest, db: Session = Depends
         raise HTTPException(status_code=404, detail="Athlete not found in this gym.")
     if not access.is_admin(current_user):
         access.assert_own_athlete(db, current_user, athlete)
+    # Someone still on the password they were given gets a new one, since the old one is not
+    # kept anywhere to send again. Someone who chose their own gets a set-password link.
+    if athlete.password_is_temporary and not crud.is_placeholder_email(athlete.email):
+        password = crud.issue_temporary_password(db, athlete)
+        return {**_send_welcome(athlete, password, body.redirect_to, current_user), "temporary_password": password}
     return crud.send_login_invite(athlete.email, athlete.name, body.redirect_to)
 
 @app.post("/api/gym/athletes/bulk", response_model=BulkAthleteUploadResponse, status_code=status.HTTP_201_CREATED)
@@ -1544,7 +1594,7 @@ def add_athletes_bulk(
     for row in result["users"]:
         user = row["user"]
         if row.get("temporary_password") and not crud.is_placeholder_email(user.email):
-            invite = crud.send_login_invite(user.email, user.name, body.redirect_to)
+            invite = _send_welcome(user, row["temporary_password"], body.redirect_to, current_user)
             row["invite_status"], row["invite_message"] = invite["status"], invite["message"]
     return result
 
