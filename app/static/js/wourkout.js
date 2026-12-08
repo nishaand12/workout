@@ -8238,6 +8238,16 @@ function openProgramLink(userId) {
   };
   render();
 }
+// A patient was just added with a link: show it, so "copy the link" has a link to copy.
+function showNewProgramLink(made) {
+  openProgramLink(made.userId);
+  const m = state.modal;
+  if (!m || m.type !== "program-link" || m.userId !== made.userId) return false;
+  m.linkSignIn = true;
+  m.result = { status: made.status, message: "Athlete added. " + made.message, link: made.link };
+  render();
+  return true;
+}
 async function sendProgramLink() {
   const m = state.modal;
   if (!m || m.type !== "program-link" || m.busy) return;
@@ -9206,6 +9216,7 @@ async function addUserRecord(ev) {
   const fullName = (first + " " + last).trim();
   let added = "";
   let newLogin = null;
+  let newLink = null;
   try {
     if (state.auth && state.auth.token && state.auth.user && state.auth.user.gym_id) {
       if (role === "coach") {
@@ -9229,6 +9240,7 @@ async function addUserRecord(ev) {
           link_only: state.toolForm.userSignIn === "link"
         });
         added = created && created.invite_message ? "Athlete added. " + created.invite_message : "Athlete added";
+        if (created && created.invite_link) newLink = { userId: created.user.id, status: created.invite_status, message: created.invite_message || "", link: created.invite_link };
         if (created && created.temporary_password) newLogin = { message: created.invite_message || "", email: created.user.email, password: created.temporary_password };
       }
       await loadGymContext();
@@ -9237,6 +9249,7 @@ async function addUserRecord(ev) {
       state.toolForm.email = "";
       state.userTab = role === "coach" ? "coaches" : "athletes";
       if (newLogin) showCredentials(newLogin.title || "Athlete added", newLogin.message, newLogin.email, newLogin.password);
+      else if (newLink && showNewProgramLink(newLink)) { /* the dialog shows the link to copy */ }
       else { toast(added || "User added"); render(); }
       return;
     }

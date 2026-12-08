@@ -134,6 +134,9 @@ class PatientLinkTests(_Base):
         self.assertEqual(made["invite_status"], "sent")
         self.assertTrue(made["user"]["link_sign_in"])
         self.assertEqual(len(sent), 1)
+        # The link comes back too, so the coach has something to copy when no email goes out.
+        self.assertTrue(made["invite_link"].startswith("https://wourkout.example.com/?link="))
+        self.assertIn(made["invite_link"], sent[0]["text"])
         self.assertIn("https://wourkout.example.com/?link=", sent[0]["text"])
         self.assertNotIn("password:", sent[0]["text"].lower())
         self.assertIn("Hi Pat,", sent[0]["text"])

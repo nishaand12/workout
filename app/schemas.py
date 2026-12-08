@@ -745,6 +745,8 @@ class GymMemberCreated(BaseModel):
     temporary_password: Optional[str] = None
     invite_status: Optional[str] = None
     invite_message: Optional[str] = None
+    # A patient added with a link: the link itself, so the coach can pass it on when no email went.
+    invite_link: Optional[str] = None
 
 class LoginInviteRequest(BaseModel):
     redirect_to: Optional[str] = None
