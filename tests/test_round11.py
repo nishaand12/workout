@@ -16,7 +16,8 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app import notify  # noqa: E402
 from app.config import settings  # noqa: E402
-from app.database import Base, engine  # noqa: E402
+from app.database import Base, SessionLocal, engine  # noqa: E402
+from app.models import User  # noqa: E402
 from app.main import app  # noqa: E402
 
 
@@ -274,6 +275,27 @@ class Round11Tests(unittest.TestCase):
         other_auth, _ = self._gym_coach("Other")
         self.assertEqual(self.client.get("/api/notes/feed", headers=other_auth).json(), [])
         self.assertEqual(self.client.get(f"/api/notes/feed?user_id={ctx['ana']}", headers=other_auth).status_code, 403)
+
+    def test_a_coach_who_also_trains_sees_their_own_notes_on_the_notes_page(self):
+        # Their own feedback notifies them as the coach, and the notification opens this page.
+        ctx = self._setup(days=("2026-11-02",))
+        workout = ctx["workouts"][0]
+        row = workout["exercises"][0]["id"]
+        me = self.client.get("/api/auth/me", headers=ctx["auth"]).json()
+        self.assertEqual(self.client.get("/api/notes/feed", headers=ctx["auth"]).json(), [])
+        with SessionLocal() as db:
+            db.query(User).filter(User.id == me["id"]).update({"is_athlete": True})
+            db.commit()
+        session = self.client.get(f"/api/sessions/active/{workout['id']}?user_id={me['id']}", headers=ctx["auth"]).json()
+        sent = self.client.post(f"/api/sessions/{session['id']}/messages", json={"body": "Is there a progression for this?", "workout_exercise_id": row}, headers=ctx["auth"])
+        self.assertEqual(sent.status_code, 200, sent.text)
+        feed = self.client.get("/api/notes/feed", headers=ctx["auth"]).json()
+        self.assertEqual([(i["kind"], i["user_id"], i["body"]) for i in feed], [("feedback", me["id"], "Is there a progression for this?")])
+        # Their athletes' notes are still there beside their own.
+        theirs = self._session(ctx["ana_auth"], workout)
+        self.client.put(f"/api/sessions/{theirs['id']}/exercise-notes", json={"workout_exercise_id": row, "body": "Grip slipped"}, headers=ctx["ana_auth"])
+        both = self.client.get("/api/notes/feed", headers=ctx["auth"]).json()
+        self.assertEqual(sorted(i["user_id"] for i in both), sorted([me["id"], ctx["ana"]]))
 
     # ---- notifications -------------------------------------------------------------------
 
