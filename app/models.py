@@ -53,6 +53,11 @@ class User(Base):
     # Distance labels for this athlete. Not stored on each exercise.
     distance_unit = Column(String(16), default="m", nullable=False)
     is_active = Column(Boolean, default=True)
+    # A patient or client who opens their workouts from a link in an email, not with a password.
+    # They are an athlete in every other way.
+    link_sign_in = Column(Boolean, default=False, nullable=False)
+    # The last day (YYYY-MM-DD, in their coach's time zone) a workout reminder went to them.
+    reminded_on = Column(String(10), default="", nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     gym = relationship("Gym", back_populates="users")
@@ -567,3 +572,40 @@ class CoachExerciseDefault(_ExerciseDefaultColumns, Base):
 
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     exercise_id = Column(Integer, ForeignKey("exercises.id", ondelete="CASCADE"), primary_key=True)
+
+
+class SavedProgram(Base):
+    """A run of days a coach saved to use again: a title, notes on what is in it, and the days
+    themselves as the builder holds them. Putting it on a calendar copies it; the two are not
+    linked afterwards."""
+    __tablename__ = "saved_programs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    gym_id = Column(Integer, ForeignKey("gyms.id", ondelete="CASCADE"), nullable=True, index=True)
+    coach_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    title = Column(String(255), nullable=False)
+    notes = Column(Text, default="")
+    # Days from the first saved day to the last, counting both.
+    day_count = Column(Integer, default=1, nullable=False)
+    # Days in that run that hold a workout.
+    workout_count = Column(Integer, default=0, nullable=False)
+    # JSON: {"days": [{"offset": 0, "title": "", "color": "", "items": [...]}]}
+    body = Column(Text, default="", nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class AccessLink(Base):
+    """A link in an email that signs one athlete in without a password, for a limited time.
+    Only a hash of the link's token is kept, so the table alone signs nobody in."""
+    __tablename__ = "access_links"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    token_hash = Column(String(64), unique=True, index=True, nullable=False)
+    # The coach who sent it. Empty for a reminder or a link the athlete asked to have sent again.
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    purpose = Column(String(20), default="program")  # 'program', 'reminder', 'renewal'
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    expires_at = Column(DateTime, nullable=False)
+    last_used_at = Column(DateTime, nullable=True)

@@ -124,7 +124,8 @@ state.view = "build";
   assert.equal(ramp.note, "Jog 2 min\nLeg swings");
   assert.equal(lib.scriptLine(ramp), "Jog 2 min");
   const squat = lib.fromCatalog({ name: "Squat", type: "lift" });
-  assert.equal(squat.note, "");
+  // Since Round 13 a lift's notes and cues follow it onto the calendar, as its additional info.
+  assert.equal(squat.note, "Stay tall");
   assert.equal(squat.completionOnly, false);
 
   const day = lib.ensureDay("2026-10-21");

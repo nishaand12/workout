@@ -229,7 +229,8 @@ function fromCatalog(entry) {
   return item(withPropertyDefaults({
     name: entry.name, type: "lift", letter: "A", sets, reps: Array(sets).fill(rep),
     videoUrl: defaults && defaults.videoUrl ? defaults.videoUrl : "",
-    note: textOnly && defaults ? (defaults.note || "") : "",
+    // The library's notes and cues land in the item's additional info, where the athlete reads them.
+    note: defaults ? (defaults.note || "") : "",
     completionOnly, textOnly
   }, defaults));
 }
@@ -814,12 +815,14 @@ function placeSearchPop() {
   pop.style.position = "fixed";
   pop.style.right = "auto";
   pop.style.bottom = "auto";
-  pop.style.width = Math.min(280, maxW) + "px";
-  pop.style.maxHeight = maxH + "px";
+  // Pictures need room: three or four across, and a list that scrolls inside the popup.
+  const visual = searchIsVisual();
+  pop.style.width = Math.min(visual ? 460 : 280, maxW) + "px";
+  pop.style.maxHeight = (visual ? Math.min(maxH, 480) : maxH) + "px";
   pop.style.left = "0px";
   pop.style.top = minTop + "px";
   const pw = pop.offsetWidth;
-  const ph = Math.min(pop.scrollHeight, maxH);
+  const ph = Math.min(pop.scrollHeight, visual ? Math.min(maxH, 480) : maxH);
   const rect = anchor.getBoundingClientRect();
   let top = rect.top - ph - gap;
   const below = rect.bottom + gap;
@@ -1903,6 +1906,7 @@ function syncFromGymContext() {
       distance_unit: normalizeDistanceUnit(u.distance_unit),
       cals: u.calendar_name || "—",
       calendar_id: u.calendar_id || null,
+      linkSignIn: !!u.link_sign_in,
       role: "athlete"
     });
     if (!state.calendars[id]) state.calendars[id] = {};
@@ -2470,6 +2474,8 @@ const BUILD_PANELS = [
   // A trophy: the best set each athlete on this calendar has logged, and their goals.
   ["prs", RAIL_SVG('<path d="M7 4h10v5a5 5 0 0 1-10 0zM7 6H4v1.5A3.5 3.5 0 0 0 7.5 11M17 6h3v1.5a3.5 3.5 0 0 1-3.5 3.5M12 14v3.5M8.5 20h7M10 17.5h4"/>'), "Maxes / PRs"],
   ["history", "↺", "Action history"],
+  // A bookmark: runs of days saved to put on a calendar again.
+  ["programs", RAIL_SVG('<path d="M7 3.5h10a1 1 0 0 1 1 1v16l-6-4-6 4v-16a1 1 0 0 1 1-1z"/>'), "Saved programs"],
   ["phases", "▦", "Programming builder"],
   ["journal", RAIL_SVG('<path d="M6.5 3.5h11a1.5 1.5 0 0 1 1.5 1.5v14a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 19V5a1.5 1.5 0 0 1 1.5-1.5zM9 8h6M9 12h6M9 16h3.5"/>'), "Journal"]
 ];
@@ -2487,6 +2493,8 @@ function toggleBuildPanel(key) {
   else state.phaseMiniStart = null;
   // Opening the journal reads it again: an athlete may have written since.
   if (state.buildPanel === "journal") state.panelNotes = { key: "", loading: false, items: [] };
+  if (state.buildPanel === "programs") loadSavedPrograms();
+  else { state.programDraft = null; state.programApply = null; }
   render();
 }
 function buildPanelHtml() {
@@ -2497,6 +2505,7 @@ function buildPanelHtml() {
   else if (panel[0] === "prs") inner = prsPanelHtml();
   else if (panel[0] === "phases") inner = phasesPanelHtml();
   else if (panel[0] === "journal") inner = journalPanelHtml();
+  else if (panel[0] === "programs") inner = programsPanelHtml();
   else inner = historyPanelHtml();
   return `<aside class="build-panel" data-panel="${panel[0]}" aria-label="${panel[2]}">
     <div class="bp-head"><strong>${panel[2]}</strong><button type="button" class="iconbtn" aria-label="Close panel" onclick="toggleBuildPanel('${panel[0]}')">✕</button></div>
@@ -2884,6 +2893,313 @@ function phaseFormHtml() {
     </div>
   </form>`;
 }
+// ---------------------------------------------------------------------------
+// Saved programs. A run of days from a calendar, kept under a title with notes on what is in
+// it, to put on any calendar again from any start date. The server keeps the days as the
+// builder holds them; putting one on a calendar pastes those days the way Copy days does, so
+// each lands as an ordinary edit: saved by autosave, and undone with Undo.
+// ---------------------------------------------------------------------------
+const PROGRAM_MAX_DAYS = 366;
+function savedPrograms() {
+  if (!state.savedPrograms) state.savedPrograms = { loaded: false, loading: false, items: [], open: null };
+  return state.savedPrograms;
+}
+async function loadSavedPrograms() {
+  const box = savedPrograms();
+  if (box.loading) return;
+  box.loading = true;
+  try {
+    box.items = (await api("GET", "/api/saved-programs")) || [];
+    box.loaded = true;
+  } catch (err) {
+    console.error(err);
+    toast(err.message || "Could not load your saved programs");
+  }
+  box.loading = false;
+  render();
+}
+// The server stamps in UTC with no zone on it. The day it was, where the coach is.
+function localDateOf(stamp) {
+  const text = String(stamp || "");
+  const when = new Date(/(Z|[+-]\d\d:?\d\d)$/.test(text) ? text : text + "Z");
+  if (Number.isNaN(when.getTime())) return text.slice(0, 10);
+  try { return todayIso(when); } catch (err) { return text.slice(0, 10); }
+}
+function programLength(days) {
+  const n = Math.max(1, days || 1);
+  if (n % 7 === 0) return (n / 7) + " week" + (n === 7 ? "" : "s");
+  return n + " day" + (n === 1 ? "" : "s");
+}
+function programSummary(p) {
+  const n = p.workout_count || 0;
+  return n + " workout" + (n === 1 ? "" : "s") + " over " + programLength(p.day_count);
+}
+function validDate(value) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value || "");
+}
+// The days start..end of a calendar as a program holds them. Ids that belong to the calendar
+// they came from (the row saved for each exercise) are left behind.
+function programDaysFrom(targetId, start, end) {
+  const calObj = state.calendars[targetId] || {};
+  const days = [];
+  const span = daysBetween(start, end);
+  for (let k = 0; k <= span; k++) {
+    const day = calObj[addDays(start, k)];
+    if (!day || !(day.items || []).length) continue;
+    days.push({
+      offset: k,
+      title: day.title || "",
+      color: day.color || "",
+      items: day.items.map((it) => {
+        const copy = JSON.parse(JSON.stringify(it));
+        delete copy.id;
+        delete copy.weId;
+        delete copy.selected;
+        return copy;
+      })
+    });
+  }
+  return days;
+}
+function startProgramDraft() {
+  const start = state.weekStart || sundayOf(APP_TODAY);
+  state.programApply = null;
+  state.programDraft = { id: null, title: "", notes: "", start, end: addDays(start, 27), saving: false };
+  state.pendingFocus = "program-title";
+  render();
+}
+function editSavedProgram(id) {
+  const p = savedPrograms().items.find((row) => row.id === id);
+  if (!p) return;
+  state.programApply = null;
+  state.programDraft = { id, title: p.title, notes: p.notes || "", saving: false };
+  state.pendingFocus = "program-title";
+  render();
+}
+function programDraftInfo(d) {
+  if (!validDate(d.start) || !validDate(d.end)) return { error: "Choose the first and last day." };
+  const span = daysBetween(d.start, d.end);
+  if (!(span >= 0)) return { error: "The last day must be on or after the first." };
+  if (span >= PROGRAM_MAX_DAYS) return { error: "A program can run up to " + PROGRAM_MAX_DAYS + " days." };
+  const target = state.athleteId;
+  if (calendarNeedsLoad(target, d.start, d.end)) return { span, text: programLength(span + 1) + ". Workouts are counted when you save." };
+  const count = programDaysFrom(target, d.start, d.end).length;
+  return { span, count, text: programLength(span + 1) + ", " + count + " with a workout." };
+}
+async function saveProgramDraft() {
+  const d = state.programDraft;
+  if (!d || d.saving) return;
+  const title = (d.title || "").trim();
+  if (!title) { toast("Give the program a title"); return; }
+  const box = savedPrograms();
+  if (d.id) {
+    d.saving = true;
+    render();
+    try {
+      const saved = await api("PUT", "/api/saved-programs/" + d.id, { title, notes: d.notes || "" });
+      box.items = box.items.map((row) => (row.id === saved.id ? saved : row));
+      state.programDraft = null;
+      toast("Program saved");
+    } catch (err) {
+      d.saving = false;
+      toast(err.message || "Could not save that program");
+    }
+    render();
+    return;
+  }
+  const target = state.athleteId;
+  if (!target || target === "none") { toast("Open the calendar to save days from"); return; }
+  const info = programDraftInfo(d);
+  if (info.error) { toast(info.error); return; }
+  d.saving = true;
+  render();
+  try {
+    if (calendarNeedsLoad(target, d.start, d.end) && !(await ensureCalendarRange(target, d.start, d.end))) {
+      throw new Error("Could not load those days. Try again.");
+    }
+    const days = programDaysFrom(target, d.start, d.end);
+    if (!days.length) throw new Error("There are no workouts in those days to save.");
+    const made = await api("POST", "/api/saved-programs", { title, notes: d.notes || "", day_count: info.span + 1, days });
+    box.items = box.items.concat([made]).sort((a, b) => String(a.title).localeCompare(String(b.title)));
+    box.open = made.id;
+    if (state.programDraft === d) state.programDraft = null;
+    noteHist("Saved program " + made.title);
+    toast("Saved " + made.title + ": " + programSummary(made));
+  } catch (err) {
+    d.saving = false;
+    toast(err.message || "Could not save that program");
+  }
+  render();
+}
+function askDeleteSavedProgram(id) {
+  const p = savedPrograms().items.find((row) => row.id === id);
+  if (!p) return;
+  state.modal = {
+    type: "confirm",
+    title: `Delete the saved program "${p.title}"?`,
+    body: "Calendars it was put on keep their workouts. Only the saved copy is removed, and this cannot be undone.",
+    confirmLabel: "Delete program",
+    onConfirm: () => deleteSavedProgram(id)
+  };
+  render();
+}
+async function deleteSavedProgram(id) {
+  const box = savedPrograms();
+  state.modal = null;
+  try {
+    await api("DELETE", "/api/saved-programs/" + id);
+    box.items = box.items.filter((row) => row.id !== id);
+    if (state.programApply && state.programApply.id === id) state.programApply = null;
+    if (state.programDraft && state.programDraft.id === id) state.programDraft = null;
+    toast("Program deleted");
+  } catch (err) {
+    toast(err.message || "Could not delete that program");
+  }
+  render();
+}
+function startProgramApply(id) {
+  state.programDraft = null;
+  const open = state.athleteId && state.athleteId !== "none" ? state.athleteId : "";
+  state.programApply = { id, target: open, start: state.weekStart || sundayOf(APP_TODAY), placement: "bottom", busy: false };
+  render();
+}
+// Put a saved program on a calendar. The days it lands on are read first, so it adds to (or
+// replaces) what is really saved there.
+async function applySavedProgram(confirmed) {
+  const a = state.programApply;
+  if (!a || a.busy) return;
+  const p = savedPrograms().items.find((row) => row.id === a.id);
+  if (!p) return;
+  const target = a.target || state.athleteId;
+  const person = targetById(target);
+  if (!target || target === "none" || !person) { toast("Choose a calendar"); return; }
+  if (!validDate(a.start)) { toast("Choose the day the program starts on"); return; }
+  const end = addDays(a.start, Math.max(1, p.day_count || 1) - 1);
+  a.busy = true;
+  render();
+  try {
+    if (calendarNeedsLoad(target, a.start, end) && !(await ensureCalendarRange(target, a.start, end))) {
+      throw new Error("Could not load the days this program lands on. Try again.");
+    }
+    if (state.programApply !== a) return;
+    if (a.placement === "clear" && !confirmed) {
+      const calObj = state.calendars[target] || {};
+      let taken = 0;
+      for (let d = a.start; d <= end; d = addDays(d, 1)) if (calObj[d] && (calObj[d].items || []).length) taken += 1;
+      if (taken) {
+        a.busy = false;
+        state.modal = {
+          type: "confirm",
+          title: `Replace ${taken} day${taken === 1 ? "" : "s"} on ${person.name}?`,
+          body: `${fmtShort(a.start)} – ${fmtShort(end)} already has ${taken} day${taken === 1 ? "" : "s"} with a workout. Replacing clears them, along with anything athletes logged on them. Undo brings the workouts back, but not what was logged.`,
+          confirmLabel: "Replace those days",
+          onConfirm: () => { state.modal = null; applySavedProgram(true); }
+        };
+        render();
+        return;
+      }
+    }
+    const full = await api("GET", "/api/saved-programs/" + a.id);
+    if (state.programApply !== a) return;
+    const byOffset = {};
+    (full.days || []).forEach((day) => { byOffset[day.offset] = day; });
+    const sources = [];
+    for (let k = 0; k < Math.max(1, full.day_count || 1); k++) {
+      const day = byOffset[k];
+      sources.push({ offset: k, title: day ? day.title : "", color: day ? day.color : "", items: day ? (day.items || []).map(upgradeDose) : [] });
+    }
+    snapshot();
+    const { count } = pasteDays(sources, { start: a.start, athleteId: target, placement: a.placement, includeLoads: true, includeTitles: true });
+    flushAutosaves();
+    const workouts = (full.days || []).length;
+    state.programApply = null;
+    if (target === state.athleteId) {
+      state.weekStart = sundayOf(a.start);
+      state.buildOrigin = null;
+      state.buildWeekCount = 0;
+      state.buildJumpWeek = sundayOf(a.start);
+    }
+    noteHist("Added program " + full.title + " to " + person.name + " (" + count + " items)");
+    toast(`${full.title}: ${workouts} workout${workouts === 1 ? "" : "s"} on ${person.name} from ${fmtShort(a.start)}. Saving…`);
+  } catch (err) {
+    a.busy = false;
+    toast(err.message || "Could not add that program");
+  }
+  render();
+}
+function programFormHtml() {
+  const d = state.programDraft;
+  if (!d) return "";
+  const info = d.id ? null : programDraftInfo(d);
+  const person = targetById(state.athleteId);
+  return `<form class="ph-form sp-form" onsubmit="saveProgramDraft(); return false;">
+    ${d.id ? "" : `<div class="ph-range"><b>From ${esc((person && person.name) || "this calendar")}</b></div>`}
+    <label>Title<input type="text" data-focus="program-title" maxlength="255" autocomplete="off" placeholder="ACL return to run, weeks 1–4" value="${esc(d.title)}" oninput="state.programDraft.title=this.value"></label>
+    ${d.id ? "" : `<div class="sp-dates">
+      <label>First day<input type="date" value="${esc(d.start)}" onchange="state.programDraft.start=this.value;render()"></label>
+      <label>Last day<input type="date" value="${esc(d.end)}" onchange="state.programDraft.end=this.value;render()"></label>
+    </div>
+    <div class="${info.error ? "ph-warn" : "bp-note"}">${esc(info.error || info.text)}</div>`}
+    <label>Notes<textarea data-focus="program-notes" rows="3" maxlength="4000" placeholder="What is in it, who it is for." oninput="state.programDraft.notes=this.value">${esc(d.notes || "")}</textarea></label>
+    <div class="ph-actions">
+      <button type="submit" class="ph-save" ${d.saving ? "disabled" : ""}>${d.saving ? "Saving…" : (d.id ? "Save" : "Save program")}</button>
+      <button type="button" class="ghost" onclick="state.programDraft=null;render()">Cancel</button>
+    </div>
+  </form>`;
+}
+function programApplyHtml(p) {
+  const a = state.programApply;
+  const targets = buildAthletes().filter((t) => t.id !== "none");
+  const end = validDate(a.start) ? addDays(a.start, Math.max(1, p.day_count || 1) - 1) : "";
+  return `<form class="ph-form sp-form" onsubmit="applySavedProgram(); return false;">
+    <label>Calendar<select aria-label="Calendar to put the program on" onchange="state.programApply.target=this.value">
+      ${targets.map((t) => `<option value="${esc(t.id)}" ${t.id === a.target ? "selected" : ""}>${esc(t.name)}</option>`).join("")}
+    </select></label>
+    <label>Starts on<input type="date" aria-label="Day the program starts on" value="${esc(a.start)}" onchange="state.programApply.start=this.value;render()"></label>
+    ${end ? `<div class="bp-note">Runs through ${esc(fmtShort(end))}.</div>` : ""}
+    <div class="sp-place" role="group" aria-label="Days that already have a workout">
+      <label class="chk"><input type="radio" name="sp-place" ${a.placement !== "clear" ? "checked" : ""} onchange="state.programApply.placement='bottom'"> Add to what is already there</label>
+      <label class="chk"><input type="radio" name="sp-place" ${a.placement === "clear" ? "checked" : ""} onchange="state.programApply.placement='clear'"> Replace what is already there</label>
+    </div>
+    <div class="ph-actions">
+      <button type="submit" class="ph-save" ${a.busy ? "disabled" : ""}>${a.busy ? "Adding…" : "Add to calendar"}</button>
+      <button type="button" class="ghost" onclick="state.programApply=null;render()">Cancel</button>
+    </div>
+  </form>`;
+}
+function programsPanelHtml() {
+  const box = savedPrograms();
+  const draft = state.programDraft;
+  const apply = state.programApply;
+  const rows = box.items.map((p) => {
+    const open = box.open === p.id;
+    const editing = draft && draft.id === p.id;
+    const applying = apply && apply.id === p.id;
+    return `<div class="bp-row sp-row${open || applying || editing ? " open" : ""}">
+      <button type="button" class="bp-main" aria-expanded="${open ? "true" : "false"}" onclick="savedPrograms().open=savedPrograms().open===${p.id}?null:${p.id};render()">
+        <b>${esc(p.title)}</b><small>${esc(programSummary(p))}${p.created_at ? " · saved " + esc(fmtShortDate(localDateOf(p.created_at))) : ""}</small>
+      </button>
+      ${open || applying || editing ? `<div class="bp-detail">
+        ${p.notes && !editing ? `<p>${esc(p.notes)}</p>` : ""}
+        ${editing ? programFormHtml() : applying ? programApplyHtml(p) : `<div class="sp-acts">
+          <button type="button" class="ph-save" onclick="startProgramApply(${p.id})">Add to a calendar</button>
+          <button type="button" class="ghost" onclick="editSavedProgram(${p.id})">Edit title and notes</button>
+          <button type="button" class="ghost sp-del" onclick="askDeleteSavedProgram(${p.id})">Delete</button>
+        </div>`}
+      </div>` : ""}
+    </div>`;
+  }).join("");
+  return `<div class="bp-tools">
+      <div class="bp-note">Save a run of days from this calendar, then put it on any calendar from any start date. A saved program is a copy: changing a calendar later does not change it. Only you see yours.</div>
+      <button type="button" class="ghost" ${draft && !draft.id ? "disabled" : ""} onclick="startProgramDraft()">＋ Save days as a program</button>
+    </div>
+    <div class="bp-scroll">
+      ${draft && !draft.id ? programFormHtml() : ""}
+      <div class="bp-group">Saved programs</div>
+      ${rows || `<div class="bp-empty">${box.loaded ? "No saved programs yet." : "Loading…"}</div>`}
+    </div>`;
+}
+
 function phasesPanelHtml() {
   const target = weekNoteTarget(state.athleteId);
   if (!target) return `<div class="bp-scroll"><div class="bp-empty">Pick a calendar to plan its phases.</div></div>`;
@@ -3635,16 +3951,50 @@ function endSwap() {
   state.searchDay = null;
   return true;
 }
+function videoThumb(url) {
+  const id = youtubeId(url);
+  return id ? "https://i.ytimg.com/vi/" + id + "/mqdefault.jpg" : "";
+}
+const SEARCH_VIEW_KEY = "wourkout_search_view";
+function searchIsVisual() {
+  if (state.searchView == null) {
+    let saved = "";
+    try { saved = localStorage.getItem(SEARCH_VIEW_KEY) || ""; } catch (err) { saved = ""; }
+    state.searchView = saved === "visual" ? "visual" : "text";
+  }
+  return state.searchView === "visual";
+}
+function setSearchView(view) {
+  state.searchView = view === "visual" ? "visual" : "text";
+  try { localStorage.setItem(SEARCH_VIEW_KEY, state.searchView); } catch (err) { /* private mode */ }
+  state.pendingFocus = "ex-search";
+  render();
+}
+const SEARCH_TEXT_ROWS = 8;
+const SEARCH_VISUAL_TILES = 60;
+function searchTile(c, pick, date) {
+  const record = exerciseRecord(c.name);
+  const thumb = videoThumb(record && record.video_url);
+  const picture = thumb
+    ? `<img src="${esc(thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentNode.classList.add('none');this.remove()">`
+    : "";
+  return `<button type="button" class="tile" title="${esc(c.name)}" onclick="${pick}('${date}', ${CATALOG.indexOf(c)})">
+      <span class="tile-pic${thumb ? "" : " none"}">${picture}<span class="tile-blank" aria-hidden="true">${esc(String(c.name || "?").trim().charAt(0).toUpperCase())}</span></span>
+      <span class="tile-name">${esc(c.name)}</span>
+    </button>`;
+}
 function searchPop(date) {
   const q = state.searchQ;
   const swap = state.swap && state.swap.date === date ? state.swap : null;
+  const visual = searchIsVisual();
   const structural = (c) => c.type === "break" || c.type === "rest" || c.type === "video";
   const list = CATALOG.filter((c) => {
     if (swap && structural(c)) return false;
+    if (visual && structural(c)) return false;
     const record = exerciseRecord(c.name);
     if (record && record.hidden) return false;
     return textMatches(c.name, q);
-  }).slice(0, 8);
+  }).slice(0, visual ? SEARCH_VISUAL_TILES : SEARCH_TEXT_ROWS);
   const chains = swap ? [] : visibleChains().filter((chain) => {
     return textMatches(chain.name, q) || textMatches(chain.kind || "", q);
   }).slice(0, 8);
@@ -3654,11 +4004,18 @@ function searchPop(date) {
     const record = exerciseRecord(c.name);
     return `<button class="opt" onclick="${pick}('${date}', ${CATALOG.indexOf(c)})"><span class="opt-name">${esc(c.name)}</span>${videoMark(record && record.video_url)}</button>`;
   }).join("");
-  return `<div class="pop search-pop" onclick="event.stopPropagation()">
-    <input data-focus="ex-search" type="text" autocomplete="off" placeholder="${swap ? "Swap for another exercise" : "Search Exercises"}" aria-label="${swap ? "Search for a different exercise" : "Search exercises"}" value="${esc(state.searchQ)}" oninput="state.searchQ=this.value;render()">
+  const viewPill = (view, label) => `<button type="button" class="pill ${visual === (view === "visual") ? "on" : ""}" aria-pressed="${visual === (view === "visual")}" onclick="setSearchView('${view}')">${label}</button>`;
+  const tiles = visual
+    ? (list.length ? `<div class="search-tiles">${list.map((c) => searchTile(c, pick, date)).join("")}</div>` : `<div class="hint search-none">No exercises match.</div>`)
+    : "";
+  return `<div class="pop search-pop${visual ? " visual" : ""}" onclick="event.stopPropagation()">
+    <div class="search-top">
+      <input data-focus="ex-search" type="text" autocomplete="off" placeholder="${swap ? "Swap for another exercise" : "Search Exercises"}" aria-label="${swap ? "Search for a different exercise" : "Search exercises"}" value="${esc(state.searchQ)}" oninput="state.searchQ=this.value;render()">
+      <div class="search-view" role="group" aria-label="Show exercises as">${viewPill("text", "Text")}${viewPill("visual", "Visual")}</div>
+    </div>
     <div class="search-results">
       ${chainRows}
-      ${rows}
+      ${visual ? tiles : rows}
       <button class="opt create-row" onclick="createExercise('${date}')">+ Create New Exercise <span class="tag">Ctrl+Enter</span></button>
       ${swap ? "" : `<button class="opt create-row" onclick="createChainFromDay('${date}')">+ Create New Chain</button>`}
     </div>
@@ -4137,6 +4494,12 @@ function addPropButton(date, it) {
     ${state.propMenu ? propMenu(date, it.id) : ""}
   </div>`;
 }
+// Opens the library's editor for the exercise in this box, where its video, defaults and cues live.
+function editInLibraryButton(it) {
+  const record = it && exerciseRecord(it.name);
+  if (!record) return "";
+  return `<button type="button" class="pill edit-library" title="Open this exercise in the library" onclick="editExercise(${record.id})">Edit in library</button>`;
+}
 function circuitActions(date, it) {
   return `<div class="row editor-actions">
       <div class="superset-anchor">
@@ -4149,6 +4512,7 @@ function circuitActions(date, it) {
         ${optionsPop(date, it)}
       </div>
       <button type="button" class="pill ${it.completionOnly ? "on" : ""}" onclick="toggleFlag('${date}','${it.id}','completionOnly')">${it.completionOnly ? "✓ " : ""}Completion Only</button>
+      ${editInLibraryButton(it)}
     </div>`;
 }
 function editorActions(date, it) {
@@ -4165,6 +4529,7 @@ function editorActions(date, it) {
       </div>
       ${trackControl(date, it)}
       <button type="button" class="pill ${it.trackVolume ? "on" : ""}" onclick="toggleFlag('${date}','${it.id}','trackVolume')">${it.trackVolume ? "✓ " : ""}Track Volume ▾</button>
+      ${editInLibraryButton(it)}
     </div>${volume}`;
 }
 function setVolume(it) {
@@ -6182,6 +6547,31 @@ function openCopy(date, mode) {
 // the paste date, so a copied week keeps its shape. With "Clear existing workouts", a day with
 // nothing on it clears its target too; otherwise an empty day adds nothing.
 const COPY_RANGE_MAX_DAYS = 62;
+// Put a run of days on a calendar, day for day from opts.start. Each source is one day:
+// { offset, title, color, items }. "clear" replaces what each day holds, and empties a day whose
+// source is a rest day; anything else adds to the bottom and leaves rest days alone.
+function pasteDays(sources, opts) {
+  let days = 0;
+  let count = 0;
+  sources.forEach((src) => {
+    const items = src.items || [];
+    if (!items.length && opts.placement !== "clear") return;
+    const d = addDays(opts.start, src.offset);
+    const day = ensureDay(d, opts.athleteId);
+    const clones = freshenChainInstances(items.map((it) => Object.assign(JSON.parse(JSON.stringify(it)), { id: uid(), selected: false })));
+    if (!opts.includeLoads) clones.forEach((it) => { it.loads = (it.loads || []).map(() => ""); it.props = (it.props || []).filter((p) => p !== "load"); });
+    if (opts.placement === "clear") day.items = clones;
+    else day.items = day.items.concat(clones);
+    if (opts.includeTitles && (items.length || opts.placement === "clear")) {
+      day.title = items.length ? src.title : "Rest";
+      if (src.color) day.color = src.color;
+    }
+    days += 1;
+    count += clones.length;
+    noteDayEdit(d, opts.athleteId);
+  });
+  return { days, count };
+}
 function applyCopyRange(m) {
   const span = daysBetween(m.date, m.sourceEnd);
   if (!(span >= 0)) { toast("The last day must be on or after the first"); return; }
@@ -6199,23 +6589,8 @@ function applyCopyRange(m) {
       items: (src.items || []).map((it) => JSON.parse(JSON.stringify(it)))
     });
   }
-  let days = 0;
-  let count = 0;
-  sources.forEach((src) => {
-    if (!src.items.length && m.placement !== "clear") return;
-    const d = addDays(m.target, src.offset);
-    const day = ensureDay(d, athleteId);
-    const clones = freshenChainInstances(src.items.map((it) => Object.assign(JSON.parse(JSON.stringify(it)), { id: uid(), selected: false })));
-    if (!m.includeLoads) clones.forEach((it) => { it.loads = (it.loads || []).map(() => ""); it.props = (it.props || []).filter((p) => p !== "load"); });
-    if (m.placement === "clear") day.items = clones;
-    else day.items = day.items.concat(clones);
-    if (m.includeTitles && (src.items.length || m.placement === "clear")) {
-      day.title = src.items.length ? src.title : "Rest";
-      day.color = src.color;
-    }
-    days += 1;
-    count += clones.length;
-    noteDayEdit(d, athleteId);
+  const { days, count } = pasteDays(sources, {
+    start: m.target, athleteId, placement: m.placement, includeLoads: m.includeLoads, includeTitles: m.includeTitles
   });
   toast(days ? `${span + 1} day${span ? "s" : ""} copied to ${fmtShort(m.target)} – ${fmtShort(addDays(m.target, span))}` : "Nothing to copy in those days");
   noteHist("Copied " + (span + 1) + " days (" + count + " items)");
@@ -6504,7 +6879,8 @@ function previewLog(it, create) {
   return state.logs[key];
 }
 function youtubeId(url) {
-  const m = String(url || "").match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?v=|embed\/|shorts\/))([\w-]{6,})/);
+  // Any of the links YouTube hands out: watch (with v anywhere in the query), short, embed, shorts, live.
+  const m = String(url || "").match(/(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:watch\?(?:[^#]*&)?v=|embed\/|shorts\/|live\/|v\/))([\w-]{6,})/);
   return m ? m[1] : "";
 }
 function previewHasLoad(it) {
@@ -7684,11 +8060,11 @@ function usersView() {
       const name = ((r.first || "") + " " + (r.last || "")).trim();
       const active = r.activity && r.activity !== "N/A";
       return `<tr>
-        <td><span class="ui-person">${uiAvatar(name)}<span class="who"><b>${esc(name)}</b><small>${esc(r.email || "")}</small></span></span></td>
+        <td><span class="ui-person">${uiAvatar(name)}<span class="who"><b>${esc(name)}${r.linkSignIn ? ` <span class="ui-badge" title="Opens their workouts from an emailed link, with no password">Link sign-in</span>` : ""}</b><small>${esc(r.email || "")}</small></span></span></td>
         <td>${assignedGroups(r.groups).map((g) => `<span class="ui-badge blue">${esc(g)}</span>`).join(" ") || `<span class="muted">—</span>`}</td>
         <td class="hide-sm">${r.role === "athlete" ? `<span class="ui-badge">${esc(r.cals || "—")}</span>` : `<span class="muted">${esc(r.cals || "—")}</span>`}</td>
         <td class="hide-sm">${active ? `<span class="ui-badge green">${esc(r.activity)}</span>` : `<span class="ui-badge amber">No activity</span>`}</td>
-        <td class="row-actions">${r.role === "athlete" && r.serverId && ctx && r.email && !/\.wourkout\.app$/i.test(r.email) ? `<button class="btn btn-ghost btn-sm" type="button" title="Email ${esc(r.email)} a link to set a password and sign in" onclick="sendAthleteInvite(${r.serverId})">Send invite</button>` : ""}<button class="btn btn-ghost btn-sm" type="button" onclick="editUser('${r.id}')">Edit</button><button class="btn btn-ghost btn-sm btn-danger" type="button" onclick="removeUser('${r.id}')">Remove</button></td>
+        <td class="row-actions">${r.role === "athlete" && r.serverId && ctx && r.email && !/\.wourkout\.app$/i.test(r.email) ? `<button class="btn btn-ghost btn-sm" type="button" title="Email ${esc(r.email)} a link to set a password and sign in" onclick="sendAthleteInvite(${r.serverId})">Send invite</button>` : ""}${r.role === "athlete" && r.serverId && ctx ? `<button class="btn btn-ghost btn-sm" type="button" title="A link that opens their workouts with no password. It works for 72 hours." onclick="openProgramLink(${r.serverId})">Send program link</button>` : ""}<button class="btn btn-ghost btn-sm" type="button" onclick="editUser('${r.id}')">Edit</button><button class="btn btn-ghost btn-sm btn-danger" type="button" onclick="removeUser('${r.id}')">Remove</button></td>
       </tr>`;
     }).join("");
     main = `${uiHead("", coaches ? "Coaches" : "Athletes", coaches ? "Coaches in this gym." : "Athletes on teams you lead, plus anyone without a group.", "")}
@@ -7701,9 +8077,12 @@ function usersView() {
           ${uiField("Role", `<select class="select" onchange="state.toolForm.role=this.value;render()"><option value="student" ${selectedRole !== "coach" ? "selected" : ""}>Athlete</option><option value="coach" ${selectedRole === "coach" ? "selected" : ""}>Coach</option></select>`)}
           ${selectedRole !== "coach" && teams.length ? uiField("Group", `<select class="select" id="user-team-id" onchange="state.toolForm.userTeamId=this.value">${teams.map((t) => `<option value="${t.id}" ${String(t.id) === chosenTeamId ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select>`) : ""}
           ${selectedRole !== "coach" && ctx ? uiField("Calendar", newAthleteCalendarSelect(ctx)) : ""}
+          ${selectedRole !== "coach" && ctx ? uiField("Signs in with", `<select class="select" id="user-sign-in" aria-label="How they sign in" onchange="state.toolForm.userSignIn=this.value;render()"><option value="password" ${state.toolForm.userSignIn === "link" ? "" : "selected"}>A password</option><option value="link" ${state.toolForm.userSignIn === "link" ? "selected" : ""}>A link, no password</option></select>`) : ""}
           <button class="btn btn-primary" type="submit">Add</button>
         </form>
-        ${selectedRole !== "coach" && ctx ? `<div class="ui-card-body ui-hint" style="padding-top:0">The athlete gets an email with a link to wourkout, where they choose their own password.</div>` : ""}
+        ${selectedRole !== "coach" && ctx ? `<div class="ui-card-body ui-hint" style="padding-top:0">${state.toolForm.userSignIn === "link"
+          ? "For a patient or client who will not make an account. They get an email with a link that opens their workouts in a browser: no password, nothing to install. Each link works for 72 hours, and you can send another at any time."
+          : "The athlete gets an email with a link to wourkout, where they choose their own password."}</div>` : ""}
       </section>
       <section class="ui-card">
         ${uiCardHead(coaches ? "Coaches" : "Athletes", filtered.length, null, `<span class="ui-inline">
@@ -7845,6 +8224,80 @@ async function sendAthleteInvite(userId) {
   } catch (err) {
     toast(err.message || "Could not send the invite");
   }
+}
+// A link that opens one athlete's workouts with no password, for a patient who will not make
+// an account. The coach may add a line to the email, and gets the link back to pass on another
+// way if they like.
+function openProgramLink(userId) {
+  const row = (state.athletes || []).find((a) => a.serverId === userId);
+  if (!row) return;
+  state.modal = {
+    type: "program-link", userId, name: ((row.first || "") + " " + (row.last || "")).trim(), email: row.email || "",
+    hasEmail: !!row.email && !/\.wourkout\.app$/i.test(row.email), linkSignIn: !!row.linkSignIn,
+    note: "", busy: false, result: null
+  };
+  render();
+}
+async function sendProgramLink() {
+  const m = state.modal;
+  if (!m || m.type !== "program-link" || m.busy) return;
+  m.busy = true;
+  render();
+  try {
+    m.result = await api("POST", "/api/gym/athletes/" + m.userId + "/program-link", { redirect_to: inviteRedirect(), note: m.note || "" });
+    m.linkSignIn = true;
+    const row = (state.athletes || []).find((a) => a.serverId === m.userId);
+    if (row) row.linkSignIn = true;
+  } catch (err) {
+    toast(err.message || "Could not send the link");
+  }
+  m.busy = false;
+  render();
+}
+function askTurnOffLinks() {
+  const m = state.modal;
+  if (!m || m.type !== "program-link") return;
+  state.modal = {
+    type: "confirm", parent: m,
+    title: `Turn off links for ${m.name}?`,
+    body: "Every link they have been sent stops working now, and reminders stop carrying new ones. Their workouts and what they logged stay. You can send a new link at any time.",
+    confirmLabel: "Turn off links",
+    onConfirm: () => turnOffLinks(m)
+  };
+  render();
+}
+async function turnOffLinks(m) {
+  try {
+    await api("DELETE", "/api/gym/athletes/" + m.userId + "/program-link");
+    const row = (state.athletes || []).find((a) => a.serverId === m.userId);
+    if (row) row.linkSignIn = false;
+    state.modal = null;
+    toast("Links turned off for " + m.name);
+  } catch (err) {
+    state.modal = m;
+    toast(err.message || "Could not turn the links off");
+  }
+  render();
+}
+function programLinkHtml(m) {
+  const r = m.result;
+  const close = `<button class="full" type="button" onclick="state.modal=null;render()">${r ? "Done" : "Cancel"}</button>`;
+  const body = r
+    ? `<div class="ns-banner${r.status === "sent" ? " ok" : ""}">${esc(r.message || "")}</div>
+       <label class="edit-field span"><span>The link</span><input class="field" readonly aria-label="Link to their workouts" value="${esc(r.link || "")}" onfocus="this.select()"></label>
+       <div class="hint">Anyone with this link can open ${esc(m.name)}'s workouts and log for them until it runs out, so send it only to them.</div>`
+    : `<div class="sub">${m.hasEmail ? `Emails ${esc(m.email)} a link that opens their workouts in a browser.` : `${esc(m.name)} has no email address, so nothing is emailed. You get a link to send them yourself.`} No password, nothing to install. They tick off exercises and you see what they log.</div>
+       <label class="edit-field span"><span>Add a note to the email (optional)</span><textarea maxlength="1000" data-focus="link-note" oninput="state.modal.note=this.value">${esc(m.note || "")}</textarea></label>
+       <div class="hint">The link works for 72 hours. A link that has run out offers to email them a new one, and each workout reminder carries a fresh one.</div>`;
+  return `<div class="modal-back"><div class="modal cred-modal" role="dialog" aria-label="Send program link" onclick="event.stopPropagation()">
+    <h3>${r ? "Program link" : `Send ${esc(m.name)} their program`}</h3>
+    <div class="modal-body">${body}</div>
+    ${r
+      ? `<button class="full primary" type="button" onclick="copyText(${esc(JSON.stringify(r.link || ""))})">Copy link</button>`
+      : `<button class="full primary" type="button" ${m.busy ? "disabled" : ""} onclick="sendProgramLink()">${m.busy ? "Sending…" : (m.hasEmail ? "Send link" : "Make link")}</button>`}
+    ${close}
+    ${m.linkSignIn ? `<button class="full btn-danger-text" type="button" onclick="askTurnOffLinks()">Turn off links for ${esc(m.name)}</button>` : ""}
+  </div></div>`;
 }
 function assignedGroups(value) {
   return String(value || "").split(",").map((part) => part.trim()).filter(Boolean);
@@ -8772,7 +9225,8 @@ async function addUserRecord(ev) {
           name: fullName, email, team_id: teamId,
           calendar_id: calChoice && calChoice !== "new" ? parseInt(calChoice, 10) : null,
           new_calendar: calChoice === "new",
-          redirect_to: inviteRedirect()
+          redirect_to: inviteRedirect(),
+          link_only: state.toolForm.userSignIn === "link"
         });
         added = created && created.invite_message ? "Athlete added. " + created.invite_message : "Athlete added";
         if (created && created.temporary_password) newLogin = { message: created.invite_message || "", email: created.user.email, password: created.temporary_password };
@@ -9097,6 +9551,10 @@ function exerciseFields(row) {
     { key: "default_pct", label: "Default %PR", value: row.default_pct || "" }
   );
   fields.push.apply(fields, intensityEditorFields(row));
+  fields.push({
+    key: "default_notes", label: "Notes and cues", value: row.default_notes || "", multiline: true, maxlength: 255,
+    hint: "Fills in the additional info each time this exercise is added to a calendar. Athletes read it. Days already built do not change."
+  });
   fields.push({
     key: "completion_only", label: "Workout options", checkbox: "Completion only",
     hint: "Athletes log their sets with no weight box. Sets, reps, and everything else work as usual. Applies when it is next added to a calendar.",
@@ -11254,6 +11712,7 @@ function modalHtml() {
   if (m.type === "ex-feedback") return exerciseFeedbackHtml(m);
   if (m.type === "notif-settings") return notificationSettingsHtml(m);
   if (m.type === "credentials") return credentialsHtml(m);
+  if (m.type === "program-link") return programLinkHtml(m);
   if (m.type === "profile") return profileHtml(m);
   if (m.type === "notif-detail") return notificationDetailHtml(m);
   if (m.type === "editor-name") {
@@ -12022,6 +12481,8 @@ function renderLoginGate() {
         </div>
       </form>
     `;
+  } else if (mode === "link") {
+    content = linkGateHtml();
   } else if (mode === "forgot") {
     content = `
       <form class="auth-form" onsubmit="handleForgotPassword(event); return false;">
@@ -12294,10 +12755,74 @@ async function handleResetPassword(e) {
   }
 }
 
+// A patient's emailed link. It signs them in with no password, for as long as the link lasts.
+// The link is kept on this device only so that, once it has run out, they can ask for a new one
+// to be emailed without having to find the old email.
+const LINK_KEY = "wourkout_link";
+function storedLink() {
+  try { return localStorage.getItem(LINK_KEY) || ""; } catch (err) { return ""; }
+}
+function forgetLink() {
+  try { localStorage.removeItem(LINK_KEY); } catch (err) { /* ignore */ }
+}
+function showLinkGate(token, expired, message) {
+  state.auth.isAuthenticated = false;
+  state.auth.mode = "link";
+  state.auth.error = "";
+  state.auth.success = "";
+  state.auth.link = { token, expired: !!expired, message: message || "", sending: false, sent: false };
+}
+async function signInWithLink(token) {
+  let res = null;
+  let payload = null;
+  try {
+    res = await fetch("/api/auth/link", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token }) });
+    try { payload = await res.json(); } catch (err) { payload = null; }
+  } catch (err) {
+    showLinkGate(token, false, OFFLINE_MESSAGE);
+    return false;
+  }
+  if (!res.ok || !payload || !payload.access_token) {
+    showLinkGate(token, res.status === 410, (payload && payload.detail) || "This link does not work. Ask your coach or physio to send a new one.");
+    return false;
+  }
+  try { localStorage.setItem(LINK_KEY, token); } catch (err) { /* private mode */ }
+  await enterApp(payload);
+  return true;
+}
+async function requestNewLink() {
+  const link = state.auth.link;
+  if (!link || link.sending || link.sent) return;
+  link.sending = true;
+  render();
+  try {
+    const res = await api("POST", "/api/auth/link/renew", { token: link.token, redirect_to: inviteRedirect() });
+    link.sent = true;
+    link.message = (res && res.message) || "If that link was yours, a new one is on its way to your email.";
+  } catch (err) {
+    link.message = isOffline(err) ? OFFLINE_MESSAGE : (err.message || "Could not send a new link. Try again.");
+  }
+  link.sending = false;
+  render();
+}
+function linkGateHtml() {
+  const link = state.auth.link || {};
+  return `<div class="auth-form">
+      <p class="auth-link-note">${esc(link.message || "This link has expired.")}</p>
+      ${link.expired && !link.sent ? `<button class="auth-submit-btn" type="button" ${link.sending ? "disabled" : ""} onclick="requestNewLink()">${link.sending ? "Sending…" : "Email me a new link"}</button>` : ""}
+      <div class="auth-footer-links" style="justify-content:center">
+        <button type="button" class="auth-link" onclick="setAuthMode('login')">Sign in with a password instead</button>
+      </div>
+    </div>`;
+}
 function handleLogout(reason) {
   localStorage.removeItem("wourkout_token");
   localStorage.removeItem("wourkout_token_at");
   localStorage.removeItem(APP_SIGN_IN_KEY);
+  // Someone who came in by link and whose session has ended is offered a new link, not a
+  // password box. Signing out on purpose forgets the link.
+  const lapsedLink = reason ? storedLink() : "";
+  if (!reason) forgetLink();
   state.auth.returnToApp = false;
   state.auth.token = null;
   state.auth.user = null;
@@ -12314,6 +12839,11 @@ function handleLogout(reason) {
   state.notifPrefs = null;
   if (window.supabaseClient) {
     try { window.supabaseClient.auth.signOut(); } catch (_) {}
+  }
+  if (lapsedLink) {
+    showLinkGate(lapsedLink, true, "Your link has expired. We can email you a new one.");
+    render();
+    return;
   }
   if (reason) toast(reason);
   render();
@@ -12357,6 +12887,19 @@ async function initAuth() {
       await syncSupabaseSession(accessToken);
       return;
     }
+  }
+
+  // A link from an email signs its owner in, whoever was signed in on this device before.
+  const linkToken = new URLSearchParams(window.location.search || "").get("link");
+  if (linkToken) {
+    const rest = new URLSearchParams(window.location.search);
+    rest.delete("link");
+    const query = rest.toString();
+    history.replaceState(null, "", window.location.pathname + (query ? "?" + query : ""));
+    state.auth.token = null;
+    await signInWithLink(linkToken);
+    render();
+    return;
   }
 
   await resumeStoredSession();
@@ -13100,12 +13643,25 @@ async function openNotificationSettings() {
     const res = await api("GET", "/api/notifications/settings");
     state.notifPrefs = res.prefs;
     if (!state.modal || state.modal.type !== "notif-settings") return;
-    Object.assign(state.modal, { loading: false, prefs: JSON.parse(JSON.stringify(res.prefs)), emailReady: !!res.email_ready, email: res.email || "" });
+    Object.assign(state.modal, { loading: false, prefs: JSON.parse(JSON.stringify(res.prefs)), emailReady: !!res.email_ready, email: res.email || "", remindersReady: !!res.reminders_ready });
   } catch (err) {
     console.error(err);
     state.modal = null;
     toast(err.message || "Could not load notification settings");
   }
+  render();
+}
+function deviceTimeZone() {
+  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || FALLBACK_TIME_ZONE; } catch (err) { return FALLBACK_TIME_ZONE; }
+}
+// Turning reminders on sets their clock to where the coach is.
+function setReminderOn(on) {
+  const m = state.modal;
+  if (!m || m.type !== "notif-settings" || !m.prefs) return;
+  if (!m.prefs.reminder) m.prefs.reminder = { on: false, time: "09:00", tz: "", scope: "all", athlete_ids: [], group_ids: [] };
+  const rem = m.prefs.reminder;
+  if (on && !rem.on) rem.tz = deviceTimeZone();
+  rem.on = !!on;
   render();
 }
 function setNotifPref(kind, key, value) {
@@ -13243,20 +13799,49 @@ function notificationSettingsHtml(m) {
         </div>${scopeBox}${extra}` : ""}
     </section>`;
   }).join("");
+  // Workout reminders: an email to the coach's athletes on each day that has a workout.
+  const rem = m.prefs.reminder || { on: false, time: "09:00", tz: deviceTimeZone(), scope: "all", athlete_ids: [], group_ids: [] };
+  const remSome = rem.scope === "some";
+  const remNobody = remSome && !rem.group_ids.length && !rem.athlete_ids.length;
+  const here = deviceTimeZone();
+  const remPick = remSome ? `${remNobody ? `<p class="ns-hint ns-warn">Nothing is picked yet, so nobody is reminded.</p>` : ""}<div class="ns-pick">
+      ${teams.length ? `<div class="ns-pick-h">Groups</div>${teams.map((t) => check(rem.group_ids.indexOf(t.id) >= 0, `toggleNotifScope('reminder','group_ids',${t.id},this.checked)`, esc(t.name))).join("")}` : ""}
+      <div class="ns-pick-h">Athletes</div>
+      ${people.map((a) => check(rem.athlete_ids.indexOf(a.serverId) >= 0, `toggleNotifScope('reminder','athlete_ids',${a.serverId},this.checked)`, esc(a.name))).join("") || `<p class="ns-hint">No athletes yet.</p>`}
+    </div>` : "";
+  const reminderSection = `<section class="ns-kind${rem.on ? "" : " is-off"}">
+      <div class="ns-kind-h"><div><b>Workout reminders</b><p>Your athletes and patients get an email on each day that has a workout, unless they have already finished it. Someone who signs in by link gets a fresh link in it.</p></div>
+        ${check(rem.on, "setReminderOn(this.checked)", "Send reminders")}
+      </div>
+      ${rem.on ? `<div class="ns-row"><span class="ns-label">Send at</span>
+          <input type="time" class="ns-time" step="900" aria-label="Time of day reminders are sent" value="${esc(rem.time || "09:00")}" onchange="setNotifPref('reminder','time',this.value||'09:00')">
+          <span class="ns-hint ns-inline">${esc(String(rem.tz || here).replace(/_/g, " "))} time${rem.tz && rem.tz !== here ? ` <button type="button" class="auth-link" onclick="setNotifPref('reminder','tz',deviceTimeZone())">Use ${esc(here.replace(/_/g, " "))}</button>` : ""}</span>
+        </div>
+        <div class="ns-row"><span class="ns-label">To</span>
+          <label class="ns-radio"><input type="radio" name="ns-scope-reminder" ${remSome ? "" : "checked"} onchange="setNotifPref('reminder','scope','all')"> All my athletes</label>
+          <label class="ns-radio"><input type="radio" name="ns-scope-reminder" ${remSome ? "checked" : ""} onchange="setNotifPref('reminder','scope','some')"> Only the groups and athletes I pick</label>
+        </div>${remPick}
+        <p class="ns-hint">Each person gets at most one a day, and every reminder has a link to stop them.${m.remindersReady ? "" : " Reminders are not being sent yet: the server's reminder schedule is not set up."}</p>` : ""}
+    </section>`;
   const emailNote = !m.emailReady
     ? `<div class="ns-banner">Email is not set up on the server yet, so nothing is emailed. Notifications still show in the app.</div>`
     : (m.email ? `<div class="ns-banner ok">Emails go to ${esc(m.email)}.</div>` : `<div class="ns-banner">Your account has no real email address, so nothing can be emailed to you.</div>`);
   // As an athlete there is one thing to be told about: a reply from the coach.
   const reply = m.prefs.reply || { email: true };
   const athleteSide = state.role === "athlete";
+  const reminders = m.prefs.reminders || { email: true };
   const mine = `<section class="ns-kind">
       <div class="ns-kind-h"><div><b>Replies from your coach</b><p>Your coach answers your feedback or a message. It always shows under the bell.</p></div></div>
       <div class="ns-row">${check(reply.email !== false, "state.modal.prefs.reply={email:this.checked};render()", "Also email me")}</div>
+    </section>
+    <section class="ns-kind">
+      <div class="ns-kind-h"><div><b>Workout reminders</b><p>If your coach sends reminders, you get an email on each day that has a workout.</p></div></div>
+      <div class="ns-row">${check(reminders.email !== false, "state.modal.prefs.reminders={email:this.checked};render()", "Email me reminders")}</div>
     </section>`;
   return `<div class="modal-back"><div class="modal ns-modal" role="dialog" aria-label="Notification settings" onclick="event.stopPropagation()">
     <h3>Notification settings</h3>
     <div class="modal-sub sub">${athleteSide ? "These choices are yours alone." : "You are told about athletes on calendars you own. These choices are yours alone."}</div>
-    <div class="modal-body ns-body">${emailNote}${athleteSide ? mine : sections}</div>
+    <div class="modal-body ns-body">${emailNote}${athleteSide ? mine : sections + reminderSection}</div>
     <div class="modal-foot"><button class="full" type="button" onclick="${close}">Cancel</button><button class="full primary save" type="button" ${m.saving ? "disabled" : ""} onclick="saveNotificationSettings()">${m.saving ? "Saving…" : "Save"}</button></div>
   </div></div>`;
 }

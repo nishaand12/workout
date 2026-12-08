@@ -124,8 +124,13 @@ jobs:
           flags: "--allow-unauthenticated --concurrency=15"
           # Plain environment variables (Secret Manager bills past 6 versions
           # per billing account). Merged, so SUPABASE_URL set on the service stays.
-          # The last three are for notification emails and may be left unset:
-          # without them the app sends no email and still notifies in the app.
+          # RESEND_API_KEY, NOTIFY_FROM_EMAIL and APP_URL are for emails and may be
+          # left unset: without them the app sends no email and still notifies in
+          # the app. CRON_SECRET is what the reminder scheduler sends in its
+          # X-Cron-Key header; unset, no workout reminders are sent.
+          # JWT_SECRET signs session tokens: unset, the app falls back to the
+          # value in app/config.py, which anyone can read. Changing it signs
+          # everyone out once.
           env_vars: |
             DATABASE_URL=${{ secrets.DATABASE_URL }}
             SUPABASE_ANON_KEY=${{ vars.SUPABASE_ANON_KEY }}
@@ -133,6 +138,8 @@ jobs:
             RESEND_API_KEY=${{ secrets.RESEND_API_KEY }}
             NOTIFY_FROM_EMAIL=${{ vars.NOTIFY_FROM_EMAIL }}
             APP_URL=${{ vars.APP_URL }}
+            CRON_SECRET=${{ secrets.CRON_SECRET }}
+            JWT_SECRET=${{ secrets.JWT_SECRET }}
 
       - name: Smoke check
         env:
