@@ -787,6 +787,9 @@ table.data tr:hover td { background: #fafafa; }
 .bp-hist span { display: block; color: #777; font-size: 11px; }
 .bp-empty { color: #8d8d8d; padding: 16px 8px; text-align: center; }
 .bp-foot { padding: 10px 12px; border-top: 1px solid #262626; }
+/* The library panel's Visual view: two pictures across in the narrow panel. */
+.bp-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 6px 2px 8px; }
+.bp-more { padding: 4px 8px 8px; text-align: center; }
 
 /* Programming builder: phases */
 .ph-nav { display: flex; align-items: center; justify-content: space-between; gap: 6px; color: #cfcfcf; font-size: 12px; font-weight: 600; }

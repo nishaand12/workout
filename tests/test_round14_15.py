@@ -64,7 +64,7 @@ class _Base(_Helpers, unittest.TestCase):
         return workout.json()
 
     def _token_from(self, text):
-        return text.split("/?link=", 1)[1].split()[0]
+        return text.split("/?link=", 1)[1].split()[0].split("&")[0]
 
 
 class SavedProgramTests(_Base):
@@ -322,6 +322,8 @@ class ReminderTests(_Base):
         # A patient's reminder carries a link that signs them in. An athlete with a password gets the plain address.
         token = self._token_from(mail["text"])
         self.assertEqual(self.client.post("/api/auth/link", json={"token": token}).status_code, 200)
+        # It names today, so the app opens on this workout; a program link names no day.
+        self.assertIn(f"/?link={token}&day={today}", mail["text"])
         self.assertNotIn("?link=", by_to[member["user"]["email"]]["text"])
 
         _, again = self._run(at_local(9, 20))
