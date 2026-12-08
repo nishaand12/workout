@@ -364,6 +364,10 @@ def _feed_people(db: Session, viewer: User, mine: bool, calendar_id: Optional[in
         ]
     else:
         people = access.athletes_for(db, viewer)
+    # Someone who coaches and also trains is one of their own athletes: their notes notify them,
+    # so their notes page has to show them.
+    if "athlete" in viewer.roles and all(u.id != viewer.id for u in people):
+        people.append(viewer)
     if calendar_id:
         calendar = crud.require_calendar(db, viewer, calendar_id)
         on_calendar = {u.id for u in crud.calendar_athletes(db, calendar.id)}
