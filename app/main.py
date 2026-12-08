@@ -1632,7 +1632,7 @@ def add_athlete(body: GymMemberCreate, db: Session = Depends(get_db), current_us
         # A patient: no password to hand over, only a link that opens their workouts.
         sent = links.send_program_link(db, current_user, user, body.redirect_to)
         db.refresh(user)
-        return {"user": user, "temporary_password": None, "invite_status": sent["status"], "invite_message": sent["message"]}
+        return {"user": user, "temporary_password": None, "invite_status": sent["status"], "invite_message": sent["message"], "invite_link": sent["link"]}
     # Only a brand-new account needs onboarding; someone already in the system can sign in already.
     invite = _send_welcome(user, password, body.redirect_to, current_user) if password else None
     return {
