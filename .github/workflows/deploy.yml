@@ -131,6 +131,10 @@ jobs:
           # JWT_SECRET signs session tokens: unset, the app falls back to the
           # value in app/config.py, which anyone can read. Changing it signs
           # everyone out once.
+          # SUPER_ADMIN_EMAILS is the app owner, who turns printed handouts on per gym.
+          # OPENAI_API_KEY lets coaches in those gyms draft exercise descriptions with AI;
+          # unset, they write them by hand. OPENAI_MODEL and AI_DRAFTS_PER_DAY (drafts a
+          # gym may ask for in a day) have defaults when left unset.
           env_vars: |
             DATABASE_URL=${{ secrets.DATABASE_URL }}
             SUPABASE_ANON_KEY=${{ vars.SUPABASE_ANON_KEY }}
@@ -140,6 +144,10 @@ jobs:
             APP_URL=${{ vars.APP_URL }}
             CRON_SECRET=${{ secrets.CRON_SECRET }}
             JWT_SECRET=${{ secrets.JWT_SECRET }}
+            SUPER_ADMIN_EMAILS=${{ vars.SUPER_ADMIN_EMAILS }}
+            OPENAI_API_KEY=${{ secrets.OPENAI_API_KEY }}
+            OPENAI_MODEL=${{ vars.OPENAI_MODEL }}
+            AI_DRAFTS_PER_DAY=${{ vars.AI_DRAFTS_PER_DAY }}
 
       - name: Smoke check
         env:

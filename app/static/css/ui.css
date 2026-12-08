@@ -897,3 +897,29 @@ button.month-cell:hover { border-color: #555; }
 .ns-hint.ns-inline .auth-link { text-decoration: underline; margin-left: 6px; }
 .auth-link-note { margin: 0; text-align: center; line-height: 1.5; color: var(--ui-text, #1c1c1c); }
 #app.light .modal .full.btn-danger-text, .modal .full.btn-danger-text { background: transparent; border-color: transparent; color: var(--ui-red, #c8102e); font-size: 13px; }
+
+/* Handout descriptions: one row per exercise, opening to the text that prints. */
+.modal.ns-modal.ho-modal { width: min(760px, 100%); }
+.ho-tools { display: flex; gap: 8px; align-items: center; }
+.ho-tools .field { flex: 1; min-width: 0; }
+.ho-filter { display: flex; flex-wrap: wrap; gap: 6px; }
+#app .ho-filter .pill { font-size: 12px; padding: 4px 10px; background: var(--nt-soft); border: 1px solid var(--nt-line); color: var(--nt-text-2); border-radius: 999px; cursor: pointer; }
+#app .ho-filter .pill.on { background: var(--nt-accent); border-color: var(--nt-accent); color: var(--nt-field); }
+.ho-list { display: flex; flex-direction: column; border: 1px solid var(--nt-line); border-radius: 8px; overflow: hidden; }
+.ho-list > .hx-empty, .ho-list > .ns-hint { padding: 10px 12px; margin: 0; }
+.ho-row + .ho-row { border-top: 1px solid var(--nt-line); }
+.ho-row.open { background: var(--nt-soft); }
+.ho-main { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; background: transparent; border: 0; color: inherit; text-align: left; cursor: pointer; font: inherit; }
+.ho-main:hover { background: var(--nt-soft); }
+.ho-pic { flex: 0 0 64px; height: 36px; border-radius: 4px; overflow: hidden; background: var(--nt-soft); border: 1px solid var(--nt-line); }
+.ho-pic img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.ho-name { flex: 1; min-width: 0; }
+.ho-name b { display: block; font-size: 14px; font-weight: 600; color: var(--nt-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ho-name small { display: block; font-size: 12px; color: var(--nt-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ho-edit { display: flex; flex-direction: column; gap: 8px; padding: 4px 12px 12px; }
+.ho-edit textarea { width: 100%; min-height: 150px; resize: vertical; font: inherit; line-height: 1.45; }
+.ho-edit .edit-field { margin: 0; }
+.ho-draft { border: 1px dashed var(--nt-line); border-radius: 8px; padding: 8px 10px; font-size: 13px; color: var(--nt-text-2); }
+.ho-draft p { margin: 4px 0 6px; white-space: pre-wrap; }
+.ho-gym { white-space: normal; padding: 4px 0; }
+@media (max-width: 560px) { .ho-tools { flex-wrap: wrap; } .ho-pic { display: none; } }

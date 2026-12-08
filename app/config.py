@@ -34,6 +34,15 @@ class Settings:
     # Where the app lives, for the link at the foot of each email.
     APP_URL: str = os.getenv("APP_URL", "").strip().rstrip("/")
 
+    # Exercise descriptions for printed handouts can be drafted by an OpenAI model. Leave the key
+    # unset and coaches write them by hand; everything else about handouts still works.
+    OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "").strip()
+    OPENAI_MODEL: str = os.getenv("OPENAI_MODEL", "").strip() or "gpt-6-luna"
+    # Any service that speaks OpenAI's chat completions API.
+    OPENAI_BASE_URL: str = (os.getenv("OPENAI_BASE_URL", "").strip() or "https://api.openai.com/v1").rstrip("/")
+    # The most drafts one gym may ask for in a day, so a mistake cannot run up the bill.
+    AI_DRAFTS_PER_DAY: int = int(os.getenv("AI_DRAFTS_PER_DAY", "").strip() or 100)
+
     # A patient's sign-in link stops working this long after it is sent.
     PATIENT_LINK_HOURS: int = int(os.getenv("PATIENT_LINK_HOURS", 72))
     # Workout reminders are sent when a scheduler calls POST /api/cron/reminders with this value

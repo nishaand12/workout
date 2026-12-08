@@ -3471,6 +3471,7 @@ function buildView() {
           ${unitSelect(currentTarget.id)}
           <button class="ghost" onclick="saveFocused()">${saveLabel}</button>
           <button class="ghost" onclick="openAsAthlete(state.athleteId)">Open as athlete</button>
+          ${handoutsOn() ? `<button class="ghost" title="A page to print or save as a PDF" onclick="openHandout()">Handout</button>` : ""}
           <button class="ghost" onclick="undo()">↺ UNDO</button>
           <div class="seg">
             <button onclick="shiftWeek(-1)">‹</button>
@@ -4328,7 +4329,9 @@ async function postLibraryExercise(values) {
   if (payload.error) { toast(payload.error); return null; }
   if (!payload.name) { toast("Name the exercise"); return null; }
   try {
-    return await api("POST", "/api/exercises", payload);
+    const made = await api("POST", "/api/exercises", payload);
+    autoDraftDescription(made);
+    return made;
   } catch (err) {
     const message = err.message || "";
     if (message.toLowerCase().indexOf("already exists") >= 0) {
@@ -5526,7 +5529,9 @@ async function api(method, url, body) {
     throw new Error("Unauthorized");
   }
   if (!res.ok) {
-    throw new Error(errorText(payload, raw) || String(res.status));
+    const failure = new Error(errorText(payload, raw) || String(res.status));
+    failure.status = res.status;
+    throw failure;
   }
   return payload;
 }
@@ -9830,7 +9835,7 @@ function liftsView() {
   }).join("");
   return `<section class="stage ui-page"><div class="ui-wrap">
     ${uiHead("Coach tools", "Exercise library", `${total} exercise${total === 1 ? "" : "s"} in your library. Defaults here fill in when an exercise is added to a calendar.`,
-      `<button class="btn btn-secondary" type="button" onclick="openLibraryImport()">Import</button><button class="btn btn-secondary" type="button" onclick="openQuestionnaireEditor()">New questionnaire</button><button class="btn btn-secondary" type="button" onclick="openChainEditor()">New chain</button>`)}
+      `${state.gymContext && state.gymContext.can_manage_features ? `<button class="btn btn-secondary" type="button" title="Only you see this" onclick="openGymFeatures()">Gym features</button>` : ""}${handoutsOn() ? `<button class="btn btn-secondary" type="button" onclick="openDescriptions()">Handout descriptions</button>` : ""}<button class="btn btn-secondary" type="button" onclick="openLibraryImport()">Import</button><button class="btn btn-secondary" type="button" onclick="openQuestionnaireEditor()">New questionnaire</button><button class="btn btn-secondary" type="button" onclick="openChainEditor()">New chain</button>`)}
     <section class="ui-card">
       <div class="ui-card-body ui-inline">
         <div class="ui-search"><input class="input" placeholder="Search exercises and chains" aria-label="Search exercises" data-focus="lift-q" value="${esc(state.liftQ)}" oninput="state.liftQ=this.value;render()"></div>
@@ -11746,9 +11751,522 @@ function chainScopeHtml(m) {
     <button class="full" type="button" onclick="state.modal=null;render()">Cancel</button>
   </div></div>`;
 }
+// ---- Printed handouts ------------------------------------------------------------------
+// A patient's program on paper: the days, then how to do each exercise, with a picture and a
+// code to scan for the video. The gym's own descriptions are what print. An AI draft waits
+// for a coach to read and save it. The app owner turns the whole thing on per gym.
+function handoutsOn() {
+  return !!(state.gymContext && state.gymContext.handouts_enabled) && state.role !== "athlete";
+}
+function describable(e) {
+  const category = canonicalCategory((e && e.category) || "Strength");
+  return !!e && !e.hidden && category !== "Notes" && category !== "Questionnaire";
+}
+// The gym's descriptions, by exercise id. Read once, then kept in step with each save.
+async function loadDescriptions(force) {
+  if (state.descriptions && !force) return state.descriptions;
+  const got = await api("GET", "/api/handouts/descriptions");
+  const rows = {};
+  (got.rows || []).forEach((row) => { rows[row.exercise_id] = row; });
+  state.descriptions = { rows, aiReady: !!got.ai_ready, used: got.drafts_used || 0, cap: got.drafts_cap || 0 };
+  return state.descriptions;
+}
+function descriptionFor(exerciseId) {
+  return (state.descriptions && state.descriptions.rows[exerciseId]) || { exercise_id: exerciseId, text: "", draft: "", image_url: "" };
+}
+function keepDescription(row) {
+  if (!state.descriptions || !row) return;
+  state.descriptions.rows[row.exercise_id] = { exercise_id: row.exercise_id, text: row.text || "", draft: row.draft || "", image_url: row.image_url || "" };
+  if (row.drafts_cap != null) {
+    state.descriptions.used = row.drafts_used || 0;
+    state.descriptions.cap = row.drafts_cap || 0;
+  }
+}
+function descriptionStatus(exerciseId) {
+  const row = descriptionFor(exerciseId);
+  if (row.draft) return "draft";
+  return row.text ? "done" : "none";
+}
+const DESCRIPTION_STATUS = { done: ["Approved", "green"], draft: ["Draft to review", "amber"], none: ["No description", ""] };
+async function openDescriptions(exerciseId) {
+  if (!handoutsOn()) return;
+  state.modal = { type: "descriptions", loading: true, q: "", show: "all", open: null, text: "", image: "", busy: "", bulk: null };
+  render();
+  try {
+    await loadDescriptions(true);
+  } catch (err) {
+    state.modal = null;
+    toast(err.message || "Could not load the descriptions");
+    render();
+    return;
+  }
+  if (!state.modal || state.modal.type !== "descriptions") return;
+  state.modal.loading = false;
+  if (exerciseId) openDescriptionRow(exerciseId);
+  else render();
+}
+function openDescriptionRow(exerciseId) {
+  const m = state.modal;
+  if (!m || m.type !== "descriptions" || m.bulk) return;
+  if (m.open === exerciseId) { m.open = null; render(); return; }
+  const row = descriptionFor(exerciseId);
+  m.open = exerciseId;
+  // With nothing approved yet, the draft is what the coach starts from.
+  m.text = row.text || row.draft || "";
+  m.fromDraft = !row.text && !!row.draft;
+  m.image = row.image_url || "";
+  state.pendingFocus = "desc-text";
+  render();
+}
+function useDescriptionDraft() {
+  const m = state.modal;
+  if (!m || m.type !== "descriptions" || !m.open) return;
+  m.text = descriptionFor(m.open).draft || m.text;
+  m.fromDraft = true;
+  state.pendingFocus = "desc-text";
+  render();
+}
+async function saveDescriptionRow() {
+  const m = state.modal;
+  if (!m || m.type !== "descriptions" || !m.open || m.busy) return;
+  const id = m.open;
+  m.busy = "save";
+  render();
+  try {
+    keepDescription(await api("PUT", "/api/handouts/descriptions/" + id, { text: m.text || "", image_url: (m.image || "").trim() }));
+    m.open = null;
+    toast((m.text || "").trim() ? "Description approved. It will print on handouts." : "Description removed");
+  } catch (err) {
+    toast(err.message || "Could not save that description");
+  }
+  m.busy = "";
+  render();
+}
+async function discardDescriptionDraft() {
+  const m = state.modal;
+  if (!m || m.type !== "descriptions" || !m.open || m.busy) return;
+  const id = m.open;
+  try {
+    keepDescription(await api("PUT", "/api/handouts/descriptions/" + id, { discard_draft: true }));
+    const row = descriptionFor(id);
+    m.text = row.text || "";
+    m.fromDraft = false;
+    toast("Draft thrown away");
+  } catch (err) {
+    toast(err.message || "Could not throw that draft away");
+  }
+  render();
+}
+async function draftDescriptionRow() {
+  const m = state.modal;
+  if (!m || m.type !== "descriptions" || !m.open || m.busy) return;
+  const id = m.open;
+  m.busy = "draft";
+  render();
+  try {
+    const row = await api("POST", "/api/handouts/descriptions/" + id + "/draft");
+    keepDescription(row);
+    if (state.modal === m && m.open === id) {
+      // Never over what the coach has typed or approved: the draft sits beside it until they take it.
+      if (!(m.text || "").trim()) { m.text = row.draft || ""; m.fromDraft = true; }
+    }
+  } catch (err) {
+    toast(err.message || "Could not draft that description");
+  }
+  m.busy = "";
+  render();
+}
+function descriptionsMissing() {
+  return (state.serverExercises || []).filter((e) => describable(e) && descriptionStatus(e.id) === "none");
+}
+function askDraftAllDescriptions() {
+  const m = state.modal;
+  const d = state.descriptions;
+  if (!m || m.type !== "descriptions" || !d || m.bulk) return;
+  const missing = descriptionsMissing();
+  const left = Math.max(0, d.cap - d.used);
+  if (!missing.length) { toast("Every exercise has a description or a draft"); return; }
+  if (!left) { toast(`This gym has used today's ${d.cap} AI drafts. More are available tomorrow.`); return; }
+  const count = Math.min(missing.length, left);
+  state.modal = {
+    type: "confirm", parent: m,
+    title: `Draft ${count} description${count === 1 ? "" : "s"} with AI?`,
+    body: `Each exercise's name, category and your cues are sent to the AI service. Nothing about your athletes is. Drafts do not print until you read and approve them.${missing.length > left ? ` ${missing.length} exercises have none, and this gym has ${left} of today's ${d.cap} drafts left, so the rest wait until tomorrow.` : ""}`,
+    confirmLabel: "Draft them",
+    onConfirm: () => { state.modal = m; draftAllDescriptions(missing.slice(0, count)); }
+  };
+  render();
+}
+async function draftAllDescriptions(list) {
+  const m = state.modal;
+  if (!m || m.type !== "descriptions") return;
+  m.open = null;
+  m.bulk = { done: 0, total: list.length, drafted: 0, unsure: 0, stop: false, error: "" };
+  render();
+  for (const e of list) {
+    if (m.bulk.stop || state.modal !== m) break;
+    try {
+      keepDescription(await api("POST", "/api/handouts/descriptions/" + e.id + "/draft"));
+      m.bulk.drafted += 1;
+    } catch (err) {
+      // One the AI could not place is skipped. Anything else (the cap, the service being down) ends the run.
+      if (err && err.status === 422) m.bulk.unsure += 1;
+      else { m.bulk.error = (err && err.message) || "The AI service stopped answering."; m.bulk.stop = true; }
+    }
+    m.bulk.done += 1;
+    if (state.modal === m) render();
+  }
+  const b = m.bulk;
+  m.bulk = null;
+  m.show = b.drafted ? "draft" : m.show;
+  toast(`${b.drafted} drafted${b.unsure ? `, ${b.unsure} the AI could not place` : ""}.${b.error ? " Stopped: " + b.error : ""}`);
+  if (state.modal === m) render();
+}
+// A new exercise gets a draft straight away, quietly: saving it never waits on this or fails with it.
+function autoDraftDescription(exercise) {
+  if (!handoutsOn() || !(state.gymContext && state.gymContext.ai_drafts_ready) || !describable(exercise)) return;
+  api("POST", "/api/handouts/descriptions/" + exercise.id + "/draft")
+    .then((row) => { keepDescription(row); })
+    .catch(() => { /* the coach can ask again from the descriptions list */ });
+}
+function descriptionsHtml(m) {
+  const close = `<button class="full" type="button" onclick="state.modal=null;render()">Done</button>`;
+  if (m.loading || !state.descriptions) {
+    return `<div class="modal-back"><div class="modal ns-modal ho-modal"><h3>Handout descriptions</h3><div class="modal-body"><p class="hx-empty">Loading…</p></div></div></div>`;
+  }
+  const d = state.descriptions;
+  const all = (state.serverExercises || []).filter(describable);
+  const counts = { all: all.length, none: 0, draft: 0, done: 0 };
+  all.forEach((e) => { counts[descriptionStatus(e.id)] += 1; });
+  const shown = all.filter((e) => (m.show === "all" || descriptionStatus(e.id) === m.show) && textMatches(e.name, m.q || ""));
+  const pill = (key, label) => `<button type="button" class="pill ${m.show === key ? "on" : ""}" aria-pressed="${m.show === key}" onclick="state.modal.show='${key}';state.modal.open=null;render()">${label} ${counts[key]}</button>`;
+  const left = Math.max(0, d.cap - d.used);
+  const rows = shown.slice(0, 200).map((e) => {
+    const status = descriptionStatus(e.id);
+    const row = descriptionFor(e.id);
+    const open = m.open === e.id;
+    const [word, tone] = DESCRIPTION_STATUS[status];
+    const thumb = row.image_url || videoThumb(e.video_url);
+    const editor = open ? `<div class="ho-edit">
+        ${row.draft && row.text ? `<div class="ho-draft"><b>AI draft</b><p>${esc(row.draft)}</p><div class="ns-row"><button type="button" class="auth-link" onclick="useDescriptionDraft()">Use this draft</button><button type="button" class="auth-link" onclick="discardDescriptionDraft()">Throw it away</button></div></div>` : ""}
+        ${m.fromDraft ? `<div class="ns-banner">This is an AI draft. Read it against how you teach the exercise, change what is wrong, then approve it.${row.draft && !row.text ? ` <button type="button" class="auth-link" onclick="discardDescriptionDraft()">Throw it away</button>` : ""}</div>` : ""}
+        <label class="edit-field span"><span>How to do it (prints on handouts)</span><textarea rows="7" maxlength="1200" data-focus="desc-text" oninput="state.modal.text=this.value">${esc(m.text || "")}</textarea></label>
+        <label class="edit-field span"><span>Picture link (optional)</span><input class="field" type="url" placeholder="https://…" value="${esc(m.image || "")}" oninput="state.modal.image=this.value"></label>
+        <p class="ns-hint">${videoThumb(e.video_url) ? "Left empty, the handout uses the video's preview picture." : "This exercise has no video, so without a link it prints with no picture."}</p>
+        <div class="ns-row">
+          <button type="button" class="btn btn-primary btn-sm" ${m.busy ? "disabled" : ""} onclick="saveDescriptionRow()">${m.busy === "save" ? "Saving…" : (m.fromDraft ? "Approve and save" : "Save")}</button>
+          ${d.aiReady ? `<button type="button" class="btn btn-secondary btn-sm" ${m.busy || !left ? "disabled" : ""} onclick="draftDescriptionRow()">${m.busy === "draft" ? "Drafting…" : (row.draft || row.text ? "Draft again with AI" : "Draft with AI")}</button>` : ""}
+        </div>
+      </div>` : "";
+    return `<div class="ho-row${open ? " open" : ""}">
+      <button type="button" class="ho-main" aria-expanded="${open}" onclick="openDescriptionRow(${e.id})">
+        <span class="ho-pic${thumb ? "" : " none"}">${thumb ? `<img src="${esc(thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ""}</span>
+        <span class="ho-name"><b>${esc(e.name)}</b><small>${esc(row.text ? row.text.split("\n")[0] : (row.draft ? row.draft.split("\n")[0] : categoryLabel(e.category)))}</small></span>
+        <span class="ui-badge ${tone}">${word}</span>
+      </button>${editor}
+    </div>`;
+  }).join("");
+  const bulk = m.bulk
+    ? `<div class="ns-banner">Drafting ${Math.min(m.bulk.done + 1, m.bulk.total)} of ${m.bulk.total}… <button type="button" class="auth-link" onclick="state.modal.bulk.stop=true">Stop</button></div>`
+    : "";
+  const aiLine = d.aiReady
+    ? `${left} of today's ${d.cap} AI drafts left for this gym.`
+    : "AI drafts are not set up on the server, so descriptions are written by hand.";
+  return `<div class="modal-back"><div class="modal ns-modal ho-modal" role="dialog" aria-label="Handout descriptions" onclick="event.stopPropagation()">
+    <h3>Handout descriptions</h3>
+    <div class="modal-body">
+      <p class="ns-hint">How to do each exercise, in your gym's words. Only a description you have approved prints on a handout. ${aiLine}</p>
+      <div class="ho-tools">
+        <input class="field" type="search" placeholder="Search exercises" aria-label="Search exercises" data-focus="desc-q" value="${esc(m.q || "")}" oninput="state.modal.q=this.value;render()">
+        ${d.aiReady && !m.bulk ? `<button type="button" class="btn btn-secondary btn-sm" ${counts.none && left ? "" : "disabled"} onclick="askDraftAllDescriptions()">Draft all missing with AI</button>` : ""}
+      </div>
+      <div class="ho-filter" role="group" aria-label="Which exercises to show">${pill("all", "All")}${pill("none", "None yet")}${pill("draft", "To review")}${pill("done", "Approved")}</div>
+      ${bulk}
+      <div class="ho-list">${rows || `<p class="hx-empty">${all.length ? "Nothing here." : "No exercises in your library yet."}</p>`}${shown.length > 200 ? `<p class="ns-hint">Showing 200 of ${shown.length}. Search to narrow it down.</p>` : ""}</div>
+    </div>
+    ${close}
+  </div></div>`;
+}
+
+// ---- The app owner's switch ----
+async function openGymFeatures() {
+  state.modal = { type: "gym-features", loading: true, gyms: [] };
+  render();
+  try {
+    const gyms = await api("GET", "/api/admin/gym-features");
+    if (state.modal && state.modal.type === "gym-features") { state.modal.gyms = gyms; state.modal.loading = false; }
+  } catch (err) {
+    state.modal = null;
+    toast(err.message || "Could not load the gyms");
+  }
+  render();
+}
+async function setGymHandouts(gymId, on) {
+  const m = state.modal;
+  if (!m || m.type !== "gym-features") return;
+  try {
+    const saved = await api("PUT", "/api/admin/gym-features/" + gymId, { handouts_enabled: !!on });
+    m.gyms = m.gyms.map((g) => (g.id === saved.id ? saved : g));
+    if (state.gymContext && state.gymContext.gym_id === saved.id) state.gymContext.handouts_enabled = saved.handouts_enabled;
+    toast(`Handouts ${saved.handouts_enabled ? "on" : "off"} for ${saved.name}`);
+  } catch (err) {
+    toast(err.message || "Could not change that");
+  }
+  render();
+}
+function gymFeaturesHtml(m) {
+  const rows = (m.gyms || []).map((g) => `<label class="ns-check ho-gym"><input type="checkbox" ${g.handouts_enabled ? "checked" : ""} onchange="setGymHandouts(${g.id}, this.checked)"><span><b>${esc(g.name)}</b>${g.drafts_used ? ` · ${g.drafts_used} AI draft${g.drafts_used === 1 ? "" : "s"} today` : ""}</span></label>`).join("");
+  return `<div class="modal-back"><div class="modal ns-modal" role="dialog" aria-label="Gym features" onclick="event.stopPropagation()">
+    <h3>Printed handouts, by gym</h3>
+    <div class="modal-body">
+      <p class="ns-hint">Only you see this. A gym with handouts on can write and AI-draft exercise descriptions and print patient handouts.</p>
+      ${m.loading ? `<p class="hx-empty">Loading…</p>` : (rows || `<p class="hx-empty">No gyms yet.</p>`)}
+    </div>
+    <button class="full" type="button" onclick="state.modal=null;render()">Done</button>
+  </div></div>`;
+}
+
+// ---- The handout itself ----
+function loadScriptOnce(src) {
+  loadScriptOnce.done = loadScriptOnce.done || {};
+  if (!loadScriptOnce.done[src]) {
+    loadScriptOnce.done[src] = new Promise((resolve, reject) => {
+      const tag = document.createElement("script");
+      tag.src = src;
+      tag.onload = resolve;
+      tag.onerror = () => { delete loadScriptOnce.done[src]; reject(new Error("Could not load " + src)); };
+      document.head.appendChild(tag);
+    });
+  }
+  return loadScriptOnce.done[src];
+}
+// A code to scan with a phone camera, as a picture that prints sharply at any size.
+function qrSvg(text) {
+  if (typeof qrcode !== "function" || !text) return "";
+  try {
+    const code = qrcode(0, "M");
+    code.addData(text);
+    code.make();
+    return code.createSvgTag({ cellSize: 3, margin: 0, scalable: true });
+  } catch (err) { return ""; }
+}
+function openHandout() {
+  if (!handoutsOn()) return;
+  const target = athlete();
+  if (!target || target.id === "none") { toast("Pick a calendar first"); return; }
+  const start = state.focusDay && state.focusDay >= APP_TODAY ? state.focusDay : APP_TODAY;
+  state.modal = { type: "handout", targetId: target.id, who: target.name || "", start, end: addDays(start, 6), how: true, busy: false, checked: false };
+  render();
+  loadDescriptions(true).then(() => { if (state.modal && state.modal.type === "handout") { state.modal.checked = true; render(); } }).catch(() => {});
+  ensureCalendarRange(target.id, start, addDays(start, 6)).then(() => render());
+}
+function setHandoutDates(start, end) {
+  const m = state.modal;
+  if (!m || m.type !== "handout") return;
+  const iso = /^\d{4}-\d{2}-\d{2}$/;
+  if (iso.test(start || "")) m.start = start;
+  if (iso.test(end || "")) m.end = end;
+  if (m.end < m.start) m.end = m.start;
+  if (m.end > addDays(m.start, 92)) m.end = addDays(m.start, 92);
+  render();
+  ensureCalendarRange(m.targetId, m.start, m.end).then(() => render());
+}
+// The days in range that have something to do, and each exercise on them once, in the order met.
+function handoutContent(targetId, start, end) {
+  const days = [];
+  const seen = {};
+  const exercises = [];
+  const calendar = state.calendars[targetId] || {};
+  for (let date = start; date <= end; date = addDays(date, 1)) {
+    const day = calendar[date];
+    const items = ((day && day.items) || []).filter((it) => it.type !== "break" && it.type !== "questionnaire");
+    if (!items.length) continue;
+    days.push({ date, title: day.title || "", items });
+    items.forEach((it) => {
+      if (it.type === "note" || it.type === "rest" || it.type === "video") return;
+      const record = exerciseRecord(it.name);
+      const key = record ? "id:" + record.id : "name:" + String(it.name || "").toLowerCase();
+      if (!it.name || seen[key]) return;
+      seen[key] = true;
+      const row = record ? descriptionFor(record.id) : { text: "", image_url: "" };
+      const video = safeVideoUrl(it.videoUrl || (record && record.video_url) || "");
+      exercises.push({
+        name: it.name, text: row.text || "", video,
+        image: row.image_url || videoThumb(video),
+        cues: (record && record.default_notes) || ""
+      });
+    });
+  }
+  return { days, exercises };
+}
+const HANDOUT_CSS = `
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 11pt/1.4 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; color: #111; background: #eceef1; }
+  .bar { position: sticky; top: 0; display: flex; gap: 12px; align-items: center; padding: 10px 16px; background: #111; color: #fff; font-size: 14px; }
+  .bar button { font: inherit; font-weight: 600; padding: 8px 16px; border-radius: 8px; border: 0; background: #c8102e; color: #fff; cursor: pointer; }
+  .bar span { color: #c9ccd1; }
+  .sheet { max-width: 7.6in; margin: 16px auto; padding: 0.45in 0.5in; background: #fff; box-shadow: 0 1px 6px rgba(0,0,0,.15); }
+  header { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; border-bottom: 2px solid #111; padding-bottom: 8px; margin-bottom: 14px; }
+  header h1 { margin: 0; font-size: 19pt; line-height: 1.15; }
+  header .from { text-align: right; font-size: 9.5pt; color: #444; }
+  h2 { font-size: 12.5pt; margin: 18px 0 6px; }
+  .day { break-inside: avoid; margin-bottom: 12px; }
+  .day-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; background: #f0f1f3; padding: 5px 8px; border-radius: 4px; font-weight: 700; }
+  .day-head .done { font-weight: 400; font-size: 9.5pt; white-space: nowrap; }
+  .box { display: inline-block; width: 11pt; height: 11pt; border: 1.2pt solid #111; border-radius: 2pt; vertical-align: -2pt; margin-left: 4pt; }
+  table { width: 100%; border-collapse: collapse; }
+  td { padding: 4.5pt 8px; border-bottom: 0.6pt solid #d5d8dd; vertical-align: top; }
+  td.l { width: 22pt; font-weight: 700; color: #555; }
+  td.n { width: 42%; font-weight: 600; }
+  td.t { width: 16pt; }
+  tr.note td { color: #333; font-style: italic; white-space: pre-wrap; }
+  tr.chain td { font-weight: 700; background: #fafafa; }
+  .sub { display: block; font-weight: 400; font-size: 9.5pt; color: #444; white-space: pre-wrap; }
+  .how { display: flex; gap: 12px; padding: 10px 0; border-bottom: 0.6pt solid #d5d8dd; break-inside: avoid; }
+  .how .pic { flex: 0 0 1.55in; }
+  .how .pic img { width: 100%; border-radius: 4px; display: block; }
+  .how .body { flex: 1; min-width: 0; }
+  .how h3 { margin: 0 0 3px; font-size: 11.5pt; }
+  .how p { margin: 0 0 4px; white-space: pre-wrap; }
+  .how .cue { font-size: 9.5pt; color: #333; }
+  .how .none { color: #777; font-style: italic; }
+  .how .scan { flex: 0 0 0.9in; text-align: center; font-size: 7.5pt; color: #444; }
+  .how .scan svg { width: 0.85in; height: 0.85in; display: block; margin: 0 auto 2px; }
+  footer { margin-top: 16px; font-size: 8.5pt; color: #666; }
+  @page { margin: 0.5in; }
+  @media print {
+    body { background: #fff; }
+    .bar { display: none; }
+    .sheet { max-width: none; margin: 0; padding: 0; box-shadow: none; }
+    .day-head, tr.chain td { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  }
+  @media (max-width: 600px) { .sheet { padding: 16px; margin: 0; } .how { flex-wrap: wrap; } .how .pic { flex-basis: 40%; } }
+`;
+function handoutDayLabel(date) {
+  return new Date(date + "T12:00:00").toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" });
+}
+function handoutDayHtml(day) {
+  let rows = "";
+  let chain = "";
+  day.items.forEach((it) => {
+    if (it.chainInstance && it.chainInstance !== chain) {
+      chain = it.chainInstance;
+      rows += `<tr class="chain"><td class="l">${esc(it.letter || "")}</td><td colspan="3">${esc(it.chainName || "Circuit")}</td></tr>`;
+    }
+    if (!it.chainInstance) chain = "";
+    if (it.type === "note") {
+      rows += `<tr class="note"><td class="l"></td><td colspan="3">${esc(String(it.note || "").trim() || it.name || "")}</td></tr>`;
+      return;
+    }
+    if (it.type === "rest") {
+      rows += `<tr class="note"><td class="l"></td><td colspan="3">Rest ${esc(scriptLine(it))}</td></tr>`;
+      return;
+    }
+    if (it.type === "video") return;
+    const textOnly = isTextOnlyItem(it);
+    const dose = textOnly ? "" : scriptLine(Object.assign({}, it, { note: "" }));
+    const extra = textOnly ? String(it.note || "").trim() : [it.type === "circuit" ? String(it.detail || "").split("\n").slice(1).join("\n") : "", String(it.note || "").trim()].filter(Boolean).join("\n");
+    rows += `<tr><td class="l">${esc(it.chainInstance ? "" : (it.letter || ""))}</td><td class="n">${esc(it.name || "")}${extra ? `<span class="sub">${esc(extra)}</span>` : ""}</td><td>${esc(dose)}</td><td class="t"><span class="box"></span></td></tr>`;
+  });
+  return `<section class="day">
+    <div class="day-head"><span>${esc(handoutDayLabel(day.date))}${day.title ? " · " + esc(day.title) : ""}</span></div>
+    <table>${rows}</table>
+  </section>`;
+}
+function handoutHowHtml(ex) {
+  const code = ex.video ? qrSvg(ex.video) : "";
+  return `<div class="how">
+    ${ex.image ? `<div class="pic"><img src="${esc(ex.image)}" alt="" referrerpolicy="no-referrer" onerror="this.parentNode.remove()"></div>` : ""}
+    <div class="body"><h3>${esc(ex.name)}</h3>
+      ${ex.text ? `<p>${esc(ex.text)}</p>` : ""}
+      ${ex.cues ? `<p class="cue"><b>From your coach:</b> ${esc(ex.cues)}</p>` : ""}
+      ${!ex.text && !ex.cues ? `<p class="none">Ask your coach to show you this one.</p>` : ""}
+    </div>
+    ${code ? `<div class="scan">${code}Scan to watch</div>` : ""}
+  </div>`;
+}
+function handoutDocument(m, content) {
+  const user = (state.auth && state.auth.user) || {};
+  const gym = (state.gymContext && state.gymContext.gym_name) || "";
+  const range = m.start === m.end ? fmtLong(m.start) : `${fmtLong(m.start)} to ${fmtLong(m.end)}`;
+  const how = m.how && content.exercises.length
+    ? `<h2>How to do each exercise</h2>${content.exercises.map(handoutHowHtml).join("")}`
+    : "";
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc((m.who || "Program") + " handout")}</title><style>${HANDOUT_CSS}</style></head><body>
+<div class="bar"><button type="button" onclick="window.print()">Print or save as PDF</button><span>In the print window, choose "Save as PDF" to make a file.</span></div>
+<div class="sheet">
+  <header><div><h1>${esc(m.who || "Your program")}</h1><div>${esc(range)}</div></div>
+    <div class="from">${esc(gym)}${gym && user.name ? "<br>" : ""}${esc(user.name || "")}</div></header>
+  ${content.days.map(handoutDayHtml).join("")}
+  ${how}
+  <footer>Tick each box as you go. Stop and tell your coach or physio if anything causes pain that worries you.</footer>
+</div></body></html>`;
+}
+async function makeHandout() {
+  const m = state.modal;
+  if (!m || m.type !== "handout" || m.busy) return;
+  // The window is opened now, on the click, or the browser treats it as a pop-up and blocks it.
+  const page = window.open("", "_blank");
+  if (!page) { toast("Your browser blocked the new window. Allow pop-ups for this site and try again."); return; }
+  m.busy = true;
+  render();
+  try {
+    page.document.write("<p style=\"font:16px system-ui;padding:24px\">Making the handout…</p>");
+    await Promise.all([
+      loadDescriptions(),
+      ensureCalendarRange(m.targetId, m.start, m.end),
+      loadScriptOnce("/static/js/vendor/qrcode.js").catch(() => { /* prints without scan codes */ })
+    ]);
+    const content = handoutContent(m.targetId, m.start, m.end);
+    if (!content.days.length) {
+      page.close();
+      toast("No workouts in those dates");
+    } else {
+      page.document.open();
+      page.document.write(handoutDocument(m, content));
+      page.document.close();
+      state.modal = null;
+    }
+  } catch (err) {
+    try { page.close(); } catch (e) { /* already gone */ }
+    toast(err.message || "Could not make the handout");
+  }
+  m.busy = false;
+  render();
+}
+function handoutHtml(m) {
+  const content = handoutContent(m.targetId, m.start, m.end);
+  const missing = content.exercises.filter((ex) => !ex.text);
+  const summary = content.days.length
+    ? `${content.days.length} day${content.days.length === 1 ? "" : "s"} with a workout, ${content.exercises.length} different exercise${content.exercises.length === 1 ? "" : "s"}.`
+    : "No workouts in those dates.";
+  const gap = m.how && m.checked && missing.length
+    ? `<div class="ns-banner">${missing.length} of ${content.exercises.length} ${missing.length === 1 ? "has" : "have"} no approved description and will print with your cues only: ${esc(missing.slice(0, 6).map((ex) => ex.name).join(", "))}${missing.length > 6 ? ", and more" : ""}. <button type="button" class="auth-link" onclick="openDescriptions()">Write or approve them</button></div>`
+    : "";
+  return `<div class="modal-back"><div class="modal ns-modal" role="dialog" aria-label="Print a handout" onclick="event.stopPropagation()">
+    <h3>Print a handout</h3>
+    <div class="modal-body">
+      <p class="ns-hint">A page to print or save as a PDF: each day's exercises with a box to tick, then how to do each one.</p>
+      <label class="edit-field span"><span>Name on the handout</span><input class="field" maxlength="80" value="${esc(m.who || "")}" oninput="state.modal.who=this.value"></label>
+      <div class="ns-row">
+        <label class="edit-field"><span>First day</span><input class="field" type="date" value="${esc(m.start)}" onchange="setHandoutDates(this.value, null)"></label>
+        <label class="edit-field"><span>Last day</span><input class="field" type="date" value="${esc(m.end)}" onchange="setHandoutDates(null, this.value)"></label>
+      </div>
+      <label class="ns-check"><input type="checkbox" ${m.how ? "checked" : ""} onchange="state.modal.how=this.checked;render()"><span>Include how to do each exercise, with pictures and video codes</span></label>
+      <p class="ns-hint">${summary}</p>
+      ${gap}
+    </div>
+    <button class="full primary" type="button" ${m.busy || !content.days.length ? "disabled" : ""} onclick="makeHandout()">${m.busy ? "Making it…" : "Open handout"}</button>
+    <button class="full" type="button" onclick="state.modal=null;render()">Cancel</button>
+  </div></div>`;
+}
 function modalHtml() {
   const m = state.modal;
   if (!m) return "";
+  if (m.type === "descriptions") return descriptionsHtml(m);
+  if (m.type === "gym-features") return gymFeaturesHtml(m);
+  if (m.type === "handout") return handoutHtml(m);
   if (m.type === "edit") return editModalHtml(m);
   if (m.type === "install") return installHelpHtml(m);
   if (m.type === "chain") return chainEditorHtml(m);
