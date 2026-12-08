@@ -16,6 +16,7 @@ import json
 import logging
 from datetime import datetime, timezone
 from typing import List, Optional
+from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import HTTPException
@@ -43,6 +44,8 @@ ATHLETE_KINDS = ("reply",)
 FLAG_OPS = ("lte", "gte", "eq", "any")
 QUESTIONNAIRE_MODES = ("all", "flagged", "off")
 LIST_LIMIT = 40
+REMINDER_TIME = "09:00"
+REMINDER_ZONE = "America/Toronto"
 BODY_MAX = 600
 
 
@@ -59,7 +62,33 @@ def default_prefs() -> dict:
         "flags": {},
         # The athlete's side: a coach's reply.
         "reply": {"email": True},
+        # An email to the coach's athletes on each day that has a workout, at this time of day
+        # in the coach's time zone. Off until the coach turns it on.
+        "reminder": dict(on=False, time=REMINDER_TIME, tz=REMINDER_ZONE, **scope),
+        # The athlete's side: whether they want those reminders.
+        "reminders": {"email": True},
     }
+
+
+def _clock(value) -> str:
+    """A time of day as HH:MM, or the default when it is not one."""
+    hours, sep, minutes = str(value or "").strip().partition(":")
+    try:
+        h, m = int(hours), int(minutes[:2] or 0)
+    except ValueError:
+        return REMINDER_TIME
+    if not sep or not (0 <= h <= 23 and 0 <= m <= 59):
+        return REMINDER_TIME
+    return f"{h:02d}:{m:02d}"
+
+
+def _zone_name(value) -> str:
+    name = str(value or "").strip()[:64]
+    try:
+        ZoneInfo(name)
+    except Exception:
+        return REMINDER_ZONE
+    return name
 
 
 def _int_list(value) -> List[int]:
@@ -125,6 +154,17 @@ def normalize_prefs(raw) -> dict:
     reply = raw.get("reply") if isinstance(raw.get("reply"), dict) else {}
     if "email" in reply:
         prefs["reply"]["email"] = bool(reply["email"])
+    reminder = raw.get("reminder") if isinstance(raw.get("reminder"), dict) else {}
+    mine = prefs["reminder"]
+    mine["on"] = bool(reminder.get("on"))
+    mine["time"] = _clock(reminder.get("time") or REMINDER_TIME)
+    mine["tz"] = _zone_name(reminder.get("tz") or REMINDER_ZONE)
+    mine["scope"] = "some" if reminder.get("scope") == "some" else "all"
+    mine["athlete_ids"] = _int_list(reminder.get("athlete_ids"))
+    mine["group_ids"] = _int_list(reminder.get("group_ids"))
+    reminders = raw.get("reminders") if isinstance(raw.get("reminders"), dict) else {}
+    if "email" in reminders:
+        prefs["reminders"]["email"] = bool(reminders["email"])
     return prefs
 
 
@@ -194,6 +234,8 @@ def settings_payload(db: Session, user: User) -> dict:
         "prefs": get_prefs(db, user),
         "email_ready": email_ready(),
         "email": "" if crud.is_placeholder_email(user.email) else (user.email or ""),
+        # Reminders go out only when a scheduler is set up to trigger them.
+        "reminders_ready": bool(email_ready() and settings.CRON_SECRET and settings.APP_URL),
     }
 
 

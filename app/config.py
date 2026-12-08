@@ -11,7 +11,10 @@ class Settings:
     SUPABASE_URL: str = os.getenv("SUPABASE_URL", "https://kqznlgtnexcsgpgifaou.supabase.co").strip().rstrip("/")
     SUPABASE_ANON_KEY: str = os.getenv("SUPABASE_ANON_KEY", os.getenv("SUPABASE_KEY", "")).strip()
     SUPABASE_SERVICE_ROLE_KEY: str = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
-    JWT_SECRET: str = os.getenv("JWT_SECRET", "wourkout-secret-salt-key-2026").strip()
+    # Signs every session token and stop-reminders link. The fallback is public
+    # (it is in the repository), so production must set JWT_SECRET; an empty
+    # value from the deploy workflow counts as unset.
+    JWT_SECRET: str = os.getenv("JWT_SECRET", "").strip() or "wourkout-secret-salt-key-2026"
     ACCESS_TOKEN_EXPIRE_HOURS: int = 168  # 7 days
     # Athletes mostly use the site from a phone, so their sign-in lasts much longer and is
     # renewed each time they open the app. Coaches and admins keep the shorter session.
@@ -30,5 +33,11 @@ class Settings:
     NOTIFY_FROM_EMAIL: str = os.getenv("NOTIFY_FROM_EMAIL", "").strip()
     # Where the app lives, for the link at the foot of each email.
     APP_URL: str = os.getenv("APP_URL", "").strip().rstrip("/")
+
+    # A patient's sign-in link stops working this long after it is sent.
+    PATIENT_LINK_HOURS: int = int(os.getenv("PATIENT_LINK_HOURS", 72))
+    # Workout reminders are sent when a scheduler calls POST /api/cron/reminders with this value
+    # in the X-Cron-Key header. Leave it unset and the route answers 404: no reminders are sent.
+    CRON_SECRET: str = os.getenv("CRON_SECRET", "").strip()
 
 settings = Settings()

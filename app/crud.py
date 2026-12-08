@@ -49,13 +49,20 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     except Exception:
         return False
 
-def create_access_token(user_id: int, role: str = "athlete", expires_hours: Optional[int] = None) -> str:
+def create_access_token(user_id: int, role: str = "athlete", expires_hours: Optional[int] = None,
+                        expires_at: Optional[datetime] = None, claims: Optional[dict] = None) -> str:
+    """expires_at (UTC) sets the exact end, in place of a number of hours from now. claims are
+    extra facts carried in the token, such as the emailed link a session came from."""
     hours = expires_hours or settings.ACCESS_TOKEN_EXPIRE_HOURS
+    # A naive datetime's .timestamp() is read as local time, the same way for the end written
+    # here and the "now" it is compared with in decode_access_token.
+    end = expires_at or (datetime.utcnow() + timedelta(hours=hours))
     payload = {
         "sub": str(user_id),
         "role": role,
-        "exp": (datetime.utcnow() + timedelta(hours=hours)).timestamp()
+        "exp": end.timestamp()
     }
+    payload.update(claims or {})
     payload_b64 = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
     signature = hmac.new(settings.JWT_SECRET.encode(), payload_b64.encode(), hashlib.sha256).hexdigest()
     return f"{payload_b64}.{signature}"
@@ -4579,6 +4586,7 @@ def person_payloads(db: Session, people: List[User]) -> List[dict]:
         "latest_note": notes.get(user.id, ""),
         "calendar_id": user.calendar_id,
         "calendar_name": calendar_names.get(user.calendar_id),
+        "link_sign_in": bool(getattr(user, "link_sign_in", False)),
     } for user in people]
 
 

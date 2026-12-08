@@ -159,6 +159,46 @@ The welcome email goes through Resend when the notification email settings below
 
 For notification emails, add `RESEND_API_KEY` (a GitHub Actions secret) and `NOTIFY_FROM_EMAIL` and `APP_URL` (GitHub Actions variables). `NOTIFY_FROM_EMAIL` is the From line on a domain verified with Resend, such as `wourkout <notifications@yourdomain.com>`; `APP_URL` is the site's address.
 
+For workout reminders, add `CRON_SECRET` (a GitHub Actions secret, any long random string) and have a scheduler call the app every 15 minutes with it. Without `CRON_SECRET` the route answers 404 and no reminders go out; everything else works.
+
+The free way is from the Supabase database itself, with the `pg_cron` and `pg_net` extensions (Database → Extensions). Run this once in the SQL editor, with the site's address and the secret filled in:
+
+```sql
+select vault.create_secret('<CRON_SECRET>', 'wourkout_cron_key');
+
+select cron.schedule(
+  'wourkout-reminders-15min',
+  '*/15 * * * *',
+  $cron$
+  select net.http_post(
+    url := 'https://<the site's address>/api/cron/reminders',
+    headers := jsonb_build_object(
+      'Content-Type', 'application/json',
+      'X-Cron-Key', (select decrypted_secret from vault.decrypted_secrets where name = 'wourkout_cron_key')
+    ),
+    body := '{}'::jsonb,
+    timeout_milliseconds := 60000
+  );
+  $cron$
+);
+```
+
+`select status_code, content, created from net._http_response order by created desc limit 5;` shows what the app answered; `200` with a count is a working schedule, `403` is a wrong key. To stop it: `select cron.unschedule('wourkout-reminders-15min');`.
+
+A Cloud Scheduler job does the same thing, at about $0.10 a month once the billing account's three free jobs are taken:
+
+```bash
+gcloud scheduler jobs create http wourkout-reminders \
+  --project workout-nish --location us-east1 \
+  --schedule "*/15 * * * *" --http-method POST \
+  --uri "https://<the site's address>/api/cron/reminders" \
+  --headers "X-Cron-Key=<CRON_SECRET>"
+```
+
+Set `JWT_SECRET` (a GitHub Actions secret, any long random string) as well. It signs sign-in tokens; without it the app uses a fallback that is written in this repository. Setting or changing it signs everyone out once.
+
+Each coach turns reminders on and picks the time of day under Notification settings (9:00 unless they change it). A call that finds nobody due sends nothing, and nobody is reminded twice in a day. Patient sign-in links last `PATIENT_LINK_HOURS` (72 unless set).
+
 ---
 
 ## 🛠️ Local Development

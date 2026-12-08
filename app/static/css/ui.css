@@ -890,3 +890,10 @@ button.month-cell:hover { border-color: #555; }
 .q-flag-field > .q-flag { margin-top: 2px; }
 .q-notify-hint { margin: 2px 0 8px; }
 .ex-history-btn { margin-bottom: 0; }
+
+/* Workout reminders and patient links */
+.ns-time { font: inherit; font-size: 14px; padding: 6px 8px; border: 1px solid var(--ui-border, #d0d5dd); border-radius: 8px; background: var(--ui-surface, #fff); color: inherit; }
+.ns-hint.ns-inline { flex-basis: auto; }
+.ns-hint.ns-inline .auth-link { text-decoration: underline; margin-left: 6px; }
+.auth-link-note { margin: 0; text-align: center; line-height: 1.5; color: var(--ui-text, #1c1c1c); }
+#app.light .modal .full.btn-danger-text, .modal .full.btn-danger-text { background: transparent; border-color: transparent; color: var(--ui-red, #c8102e); font-size: 13px; }

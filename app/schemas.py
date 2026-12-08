@@ -452,6 +452,8 @@ class UserResponse(UserBase):
     calendar_id: Optional[int] = None
     is_active: bool = True
     password_is_temporary: Optional[bool] = False
+    # Opens their workouts from an emailed link, with no password: a physio's patient, say.
+    link_sign_in: Optional[bool] = False
     created_at: datetime
     groups: List[GroupBrief] = []
     is_admin: bool = False
@@ -491,6 +493,43 @@ class Token(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: UserResponse
+
+class LinkSignIn(BaseModel):
+    token: str
+    redirect_to: Optional[str] = None
+
+class ProgramLinkRequest(BaseModel):
+    redirect_to: Optional[str] = None
+    # A line or two from the coach, put in the email.
+    note: Optional[str] = ""
+
+class ProgramLinkResponse(BaseModel):
+    status: str
+    message: str
+    link: str = ""
+    expires_at: Optional[datetime] = None
+
+class SavedProgramWrite(BaseModel):
+    title: str
+    notes: Optional[str] = ""
+    # Days from the first to the last saved, counting both, so rest days at the end are kept.
+    day_count: Optional[int] = 0
+    days: List[dict] = []
+
+class SavedProgramUpdate(BaseModel):
+    title: Optional[str] = None
+    notes: Optional[str] = None
+
+class SavedProgramResponse(BaseModel):
+    id: int
+    title: str
+    notes: str = ""
+    day_count: int = 1
+    workout_count: int = 0
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+    # Only when one program is opened.
+    days: Optional[List[dict]] = None
 
 class PasswordResetRequest(BaseModel):
     email: str
@@ -611,6 +650,7 @@ class GymPerson(BaseModel):
     distance_unit: str = "m"
     calendar_id: Optional[int] = None
     calendar_name: Optional[str] = None
+    link_sign_in: bool = False
 
 class CalendarCreate(BaseModel):
     name: str
@@ -696,6 +736,9 @@ class GymMemberCreate(BaseModel):
     new_calendar: bool = False
     # Where the invite email's link should land (this site). Supabase checks it against its allow list.
     redirect_to: Optional[str] = None
+    # Athletes only: send a link that opens their workouts with no password, in place of the
+    # welcome email with a temporary password. For a patient who will not make an account.
+    link_only: bool = False
 
 class GymMemberCreated(BaseModel):
     user: UserResponse

@@ -1,4 +1,6 @@
 import hashlib
+import hmac
+import html
 import os
 import logging
 import re
@@ -47,7 +49,10 @@ from app.schemas import (
 from app import crud
 from app import journal
 from app import notify
+from app import links
+from app import programs
 from app import teambuildr
+from app.schemas import LinkSignIn, ProgramLinkRequest, ProgramLinkResponse, SavedProgramWrite, SavedProgramUpdate, SavedProgramResponse
 from app.schemas import ExerciseNoteWrite, SessionMessageWrite, NotificationsRead, NotificationSettingsWrite, QuestionFlagWrite, QuestionnaireNotifyWrite
 
 logger = logging.getLogger(__name__)
@@ -88,6 +93,10 @@ def ensure_schema_migrations():
             ("distance_unit", "VARCHAR(16) DEFAULT 'm'"),
             ("calendar_id", "INTEGER"),
             ("password_is_temporary", "BOOLEAN DEFAULT FALSE"),
+            # A patient who opens their workouts from an emailed link, and the last day a
+            # workout reminder went to them.
+            ("link_sign_in", "BOOLEAN DEFAULT FALSE"),
+            ("reminded_on", "VARCHAR(10) DEFAULT ''"),
         )
         for name, ddl in additions:
             if name not in cols:
@@ -97,6 +106,8 @@ def ensure_schema_migrations():
             "UPDATE users SET is_coach = COALESCE(is_coach, FALSE)",
             "UPDATE users SET is_athlete = COALESCE(is_athlete, FALSE)",
             "UPDATE users SET password_is_temporary = COALESCE(password_is_temporary, FALSE)",
+            "UPDATE users SET link_sign_in = COALESCE(link_sign_in, FALSE)",
+            "UPDATE users SET reminded_on = COALESCE(reminded_on, '')",
             "UPDATE users SET is_admin = TRUE WHERE LOWER(COALESCE(role, '')) = 'admin' AND is_admin = FALSE",
             "UPDATE users SET is_coach = TRUE WHERE LOWER(COALESCE(role, '')) = 'coach' AND is_coach = FALSE",
             "UPDATE users SET is_athlete = TRUE WHERE LOWER(COALESCE(role, '')) IN ('athlete', 'student') AND is_athlete = FALSE",
@@ -310,6 +321,14 @@ PUBLIC_ROUTES = {
     ("POST", "/api/auth/sync-supabase"),
     ("POST", "/api/auth/reset-password-request"),
     ("POST", "/api/auth/reset-password"),
+    # A patient's emailed link is their sign-in, and asking for a new one needs no session.
+    ("POST", "/api/auth/link"),
+    ("POST", "/api/auth/link/renew"),
+    # Reached from a reminder email, signed out. Each checks the key in its own address.
+    ("GET", "/reminders/stop"),
+    ("POST", "/reminders/stop"),
+    # The scheduler has no user. It carries CRON_SECRET in a header instead.
+    ("POST", "/api/cron/reminders"),
 }
 
 async def require_sign_in(
@@ -342,10 +361,10 @@ async def get_current_user(
     # Resolved once per request: the sign-in gate and the route share it.
     if hasattr(request.state, "auth_user"):
         return request.state.auth_user
-    request.state.auth_user = await _resolve_user(cred, db)
+    request.state.auth_user = await _resolve_user(cred, db, request)
     return request.state.auth_user
 
-async def _resolve_user(cred: Optional[HTTPAuthorizationCredentials], db: Session) -> Optional[crud.User]:
+async def _resolve_user(cred: Optional[HTTPAuthorizationCredentials], db: Session, request: Optional[Request] = None) -> Optional[crud.User]:
     if not cred or not cred.credentials:
         return None
     token = cred.credentials
@@ -355,6 +374,14 @@ async def _resolve_user(cred: Optional[HTTPAuthorizationCredentials], db: Sessio
     if payload:
         user_id = int(payload.get("sub", 0))
         user = crud.get_user(db, user_id)
+        if "link" in payload:
+            # A session opened from an emailed link lasts only while that link does.
+            link = links.session_link(db, payload, user)
+            if not link:
+                return None
+            if request is not None:
+                request.state.link_session = link
+            return user
         if user and user.is_active:
             return user
 
@@ -401,6 +428,10 @@ def require_role(allowed_roles: List[str]):
 def _staff(user: crud.User) -> bool:
     roles = set(user.roles or [])
     return "coach" in roles or "admin" in roles
+
+def _link_session(request: Request):
+    """The emailed link this request's session came from, or None for an ordinary sign-in."""
+    return getattr(request.state, "link_session", None)
 
 # Enable CORS for multi-device access over Tailnet
 app.add_middleware(
@@ -729,6 +760,27 @@ def save_program_template(
         raise HTTPException(status_code=400, detail="No workouts found in source program to save as template")
     return created
 
+# Saved programs: a run of days kept to put on a calendar again.
+@app.get("/api/saved-programs", response_model=List[SavedProgramResponse])
+def list_saved_programs(db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return programs.list_programs(db, current_user)
+
+@app.post("/api/saved-programs", response_model=SavedProgramResponse, status_code=status.HTTP_201_CREATED)
+def create_saved_program(body: SavedProgramWrite, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return programs.create_program(db, current_user, body.title, body.notes or "", body.day_count or 0, body.days)
+
+@app.get("/api/saved-programs/{program_id}", response_model=SavedProgramResponse)
+def get_saved_program(program_id: int, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return programs.get_program(db, current_user, program_id)
+
+@app.put("/api/saved-programs/{program_id}", response_model=SavedProgramResponse)
+def update_saved_program(program_id: int, body: SavedProgramUpdate, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return programs.update_program(db, current_user, program_id, body.title, body.notes)
+
+@app.delete("/api/saved-programs/{program_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_saved_program(program_id: int, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    programs.delete_program(db, current_user, program_id)
+
 # Workout Session & Logging Endpoints
 @app.get("/api/sessions/active/{workout_id}", response_model=WorkoutSessionDetailResponse)
 def get_active_session(
@@ -1042,9 +1094,23 @@ def update_my_profile(body: ProfileUpdate, db: Session = Depends(get_db), curren
     return current_user
 
 @app.post("/api/auth/refresh", response_model=Token)
-def refresh_session(current_user: crud.User = Depends(require_auth)):
+def refresh_session(request: Request, current_user: crud.User = Depends(require_auth)):
     """A fresh token for a signed-in user, so a session lasts from the last visit, not the first."""
+    link = _link_session(request)
+    if link:
+        # A session from an emailed link is never stretched past the link's own end.
+        return {"access_token": links.session_token(current_user, link), "token_type": "bearer", "user": current_user}
     return {"access_token": crud.create_session_token(current_user), "token_type": "bearer", "user": current_user}
+
+@app.post("/api/auth/link", response_model=Token)
+def sign_in_with_link(body: LinkSignIn, db: Session = Depends(get_db)):
+    """Open a patient's workouts from the link in their email. No password."""
+    return links.redeem(db, body.token)
+
+@app.post("/api/auth/link/renew")
+def renew_link(body: LinkSignIn, db: Session = Depends(get_db)):
+    """Email a new link to whoever a link (working or run out) belongs to."""
+    return links.renew(db, body.token, body.redirect_to)
 
 @app.post("/api/auth/view", response_model=UserResponse)
 def switch_view(req: ViewSwitch, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
@@ -1094,6 +1160,9 @@ async def reset_password(req: PasswordResetConfirm, db: Session = Depends(get_db
         raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
     # Check if token is local access token or supabase
     payload = crud.decode_access_token(req.token)
+    if payload and "link" in payload:
+        # An emailed link opens workouts. It never sets a password.
+        raise HTTPException(status_code=400, detail="Invalid or expired reset token.")
     if payload:
         user_id = int(payload.get("sub", 0))
         user = crud.get_user(db, user_id)
@@ -1114,8 +1183,10 @@ async def reset_password(req: PasswordResetConfirm, db: Session = Depends(get_db
     raise HTTPException(status_code=400, detail="Invalid or expired reset token.")
 
 @app.post("/api/auth/change-password")
-def change_password(req: PasswordChange, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+def change_password(req: PasswordChange, request: Request, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
     """A signed-in person swaps their password, such as the temporary one from their welcome email."""
+    if _link_session(request):
+        raise HTTPException(status_code=403, detail="Sign in with your email and password to change your password.")
     if not req.new_password or len(req.new_password) < 6:
         raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
     # Someone who has only ever signed in with Google has no password to give.
@@ -1557,6 +1628,11 @@ def add_athlete(body: GymMemberCreate, db: Session = Depends(get_db), current_us
         db, current_user, body.name, body.email, body.team_id,
         calendar_id=body.calendar_id, new_calendar=body.new_calendar,
     )
+    if body.link_only and links.athlete_only(user):
+        # A patient: no password to hand over, only a link that opens their workouts.
+        sent = links.send_program_link(db, current_user, user, body.redirect_to)
+        db.refresh(user)
+        return {"user": user, "temporary_password": None, "invite_status": sent["status"], "invite_message": sent["message"]}
     # Only a brand-new account needs onboarding; someone already in the system can sign in already.
     invite = _send_welcome(user, password, body.redirect_to, current_user) if password else None
     return {
@@ -1565,6 +1641,30 @@ def add_athlete(body: GymMemberCreate, db: Session = Depends(get_db), current_us
         "invite_status": invite and invite["status"],
         "invite_message": invite and invite["message"],
     }
+
+def _own_athlete_in_gym(db: Session, current_user: crud.User, user_id: int) -> crud.User:
+    access.require_gym(current_user)
+    athlete = crud.get_user(db, user_id)
+    if not athlete or athlete.gym_id != current_user.gym_id:
+        raise HTTPException(status_code=404, detail="Athlete not found in this gym.")
+    if not access.is_admin(current_user):
+        access.assert_own_athlete(db, current_user, athlete)
+    return athlete
+
+@app.post("/api/gym/athletes/{user_id}/program-link", response_model=ProgramLinkResponse)
+def send_program_link(user_id: int, body: ProgramLinkRequest, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    """Email an athlete a link that opens their workouts with no password, good for 72 hours."""
+    athlete = _own_athlete_in_gym(db, current_user, user_id)
+    return links.send_program_link(db, current_user, athlete, body.redirect_to, body.note or "")
+
+@app.delete("/api/gym/athletes/{user_id}/program-link")
+def turn_off_program_links(user_id: int, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    """Every link this athlete holds stops working now, and reminders stop carrying new ones."""
+    athlete = _own_athlete_in_gym(db, current_user, user_id)
+    count = links.revoke_all(db, athlete)
+    athlete.link_sign_in = False
+    db.commit()
+    return {"message": "Links turned off.", "revoked": count}
 
 @app.post("/api/gym/athletes/{user_id}/invite", response_model=LoginInviteResponse)
 def invite_athlete(user_id: int, body: LoginInviteRequest, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
@@ -1763,6 +1863,52 @@ def coach_assign(body: CoachAssignRequest, db: Session = Depends(get_db), curren
         body.exercise_name or "Back Squat", body.sets or 3, body.reps or "5",
         body.weight or "60", body.notes or "",
     )
+
+
+# -------------------------------------------------------------
+# Workout reminders
+# -------------------------------------------------------------
+@app.post("/api/cron/reminders")
+def send_workout_reminders(request: Request, db: Session = Depends(get_db)):
+    """Called by a scheduler every few minutes. Sends today's reminder to whoever is due one."""
+    secret = settings.CRON_SECRET
+    if not secret:
+        raise HTTPException(status_code=404, detail="Not found")
+    if not hmac.compare_digest(request.headers.get("x-cron-key", ""), secret):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    return links.run_reminders(db)
+
+def _stop_page(title: str, body: str) -> HTMLResponse:
+    return HTMLResponse(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        "<meta name=\"robots\" content=\"noindex\"><title>wourkout reminders</title>"
+        "<style>body{font:16px/1.5 system-ui,sans-serif;max-width:28rem;margin:12vh auto;padding:0 1.25rem;color:#1c1c1c}"
+        "button{font:inherit;padding:.6rem 1.1rem;border-radius:8px;border:0;background:#c8102e;color:#fff;cursor:pointer}"
+        "p{color:#444}</style></head><body>"
+        f"<h1 style=\"font-size:1.35rem\">{html.escape(title)}</h1>{body}</body></html>"
+    )
+
+# A plain page, so it works from an email with nobody signed in. Opening it changes nothing:
+# mail scanners follow links, so stopping takes the button.
+@app.get("/reminders/stop", include_in_schema=False)
+def stop_reminders_page(u: int = Query(0), k: str = Query(""), db: Session = Depends(get_db)):
+    user = links.stop_user(db, u, k)
+    if not user:
+        return _stop_page("This link does not work", "<p>Open the newest reminder email and try its link.</p>")
+    return _stop_page(
+        "Stop workout reminders?",
+        f"<p>Reminder emails to {html.escape(user.email or '')} will stop. Your workouts stay where they are.</p>"
+        f"<form method=\"post\" action=\"/reminders/stop?u={user.id}&amp;k={html.escape(k)}\"><button type=\"submit\">Stop reminders</button></form>",
+    )
+
+@app.post("/reminders/stop", include_in_schema=False)
+def stop_reminders(u: int = Query(0), k: str = Query(""), db: Session = Depends(get_db)):
+    user = links.stop_user(db, u, k)
+    if not user:
+        return _stop_page("This link does not work", "<p>Open the newest reminder email and try its link.</p>")
+    links.stop_reminders(db, user)
+    return _stop_page("Reminders are off", "<p>You will not get workout reminder emails. Your coach or physio can still send you a link to your program.</p>")
 
 
 # Mount static directory for frontend assets
