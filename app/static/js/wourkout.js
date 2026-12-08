@@ -2512,6 +2512,34 @@ function buildPanelHtml() {
     ${inner}
   </aside>`;
 }
+// The library panel has the same two views as the exercise search, remembered on its own: a
+// narrow panel and a wide picker are not always wanted the same way.
+const PANEL_VIEW_KEY = "wourkout_panel_view";
+const PANEL_VISUAL_TILES = 60;
+function panelIsVisual() {
+  if (state.panelView == null) {
+    let saved = "";
+    try { saved = localStorage.getItem(PANEL_VIEW_KEY) || ""; } catch (err) { saved = ""; }
+    state.panelView = saved === "visual" ? "visual" : "text";
+  }
+  return state.panelView === "visual";
+}
+function setPanelView(view) {
+  state.panelView = view === "visual" ? "visual" : "text";
+  try { localStorage.setItem(PANEL_VIEW_KEY, state.panelView); } catch (err) { /* private mode */ }
+  render();
+}
+function libraryPanelTile(e, date) {
+  const thumb = videoThumb(e.video_url);
+  const picture = thumb
+    ? `<img src="${esc(thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentNode.classList.add('none');this.remove()">`
+    : "";
+  const label = `Add ${e.name} to ${fmtDay(date)}`;
+  return `<button type="button" class="tile" title="${esc(label)}" aria-label="${esc(label)}" onclick="addLibraryExercise(${e.id})">
+      <span class="tile-pic${thumb ? "" : " none"}">${picture}<span class="tile-blank" aria-hidden="true">${esc(String(e.name || "?").trim().charAt(0).toUpperCase())}</span></span>
+      <span class="tile-name">${esc(e.name)}</span>
+    </button>`;
+}
 function libraryPanelHtml() {
   const q = (state.panelQ || "").trim();
   const cat = state.panelCat || "All";
@@ -2539,12 +2567,21 @@ function libraryPanelHtml() {
       <div class="bp-main"><b><span class="chain-mark">Chain</span> ${esc(c.name)}</b><small>${esc(c.kind || "")} · ${(c.members || []).length} exercises</small></div>
       <button type="button" class="bp-add" title="Add to ${esc(fmtDay(date))}" aria-label="Add ${esc(c.name)} to ${esc(fmtDay(date))}" onclick="addChainToDay('${date}', ${c.id})">＋</button>
     </div>`).join("");
+  const visual = panelIsVisual();
+  const viewPill = (view, label) => `<button type="button" class="pill ${visual === (view === "visual") ? "on" : ""}" aria-pressed="${visual === (view === "visual")}" onclick="setPanelView('${view}')">${label}</button>`;
+  const empty = `<div class="bp-empty">${state.serverExercises.length ? "No matches." : "Loading library…"}</div>`;
+  const tiles = rows.length
+    ? `<div class="search-tiles bp-tiles">${rows.slice(0, PANEL_VISUAL_TILES).map((e) => libraryPanelTile(e, date)).join("")}</div>${rows.length > PANEL_VISUAL_TILES ? `<div class="bp-note bp-more">Showing ${PANEL_VISUAL_TILES} of ${rows.length}. Search to narrow it down.</div>` : ""}`
+    : "";
   return `<div class="bp-tools">
-      <input type="search" placeholder="Search exercises" aria-label="Search exercise library" data-focus="panel-q" value="${esc(state.panelQ || "")}" oninput="state.panelQ=this.value;render()">
+      <div class="search-top">
+        <input type="search" placeholder="Search exercises" aria-label="Search exercise library" data-focus="panel-q" value="${esc(state.panelQ || "")}" oninput="state.panelQ=this.value;render()">
+        <span class="search-view" role="group" aria-label="How the library is shown">${viewPill("text", "Text")}${viewPill("visual", "Visual")}</span>
+      </div>
       <select aria-label="Library category" onchange="state.panelCat=this.value;render()">${["All"].concat(EXERCISE_CATEGORIES).map((c) => `<option ${c === cat ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>
-      <div class="bp-note">＋ adds to <b>${esc(fmtDay(date))}</b>. Click a day to change it.</div>
+      <div class="bp-note">${visual ? "A picture" : "＋"} adds to <b>${esc(fmtDay(date))}</b>. Click a day to change it.</div>
     </div>
-    <div class="bp-scroll">${chainRows}${exRows || `<div class="bp-empty">${state.serverExercises.length ? "No matches." : "Loading library…"}</div>`}</div>`;
+    <div class="bp-scroll">${visual ? chainRows + (tiles || (chainRows ? "" : empty)) : chainRows + (exRows || empty)}</div>`;
 }
 function addLibraryExercise(id) {
   const rec = (state.serverExercises || []).find((e) => e.id === id);
@@ -12785,7 +12822,17 @@ function showLinkGate(token, expired, message) {
   state.auth.success = "";
   state.auth.link = { token, expired: !!expired, message: message || "", sending: false, sent: false };
 }
-async function signInWithLink(token) {
+// Where a link lands: the day it names (a reminder's), else today's workout, else the next one
+// coming up. Empty when nothing is scheduled, which leaves the schedule showing.
+function linkLandingDate(wanted) {
+  const has = (date) => { const day = savedDay(date); return !!(day && (day.items || []).length); };
+  if (/^\d{4}-\d{2}-\d{2}$/.test(wanted || "") && has(wanted)) return wanted;
+  if (has(APP_TODAY)) return APP_TODAY;
+  const end = (state.myRange && state.myRange.end) || addDays(APP_TODAY, 28);
+  for (let date = addDays(APP_TODAY, 1); date <= end; date = addDays(date, 1)) if (has(date)) return date;
+  return "";
+}
+async function signInWithLink(token, day) {
   let res = null;
   let payload = null;
   try {
@@ -12801,6 +12848,11 @@ async function signInWithLink(token) {
   }
   try { localStorage.setItem(LINK_KEY, token); } catch (err) { /* private mode */ }
   await enterApp(payload);
+  // Straight to the workout, ready to log. The schedule is one tap back for any other day.
+  if (state.role === "athlete" && state.view === "mine") {
+    const date = linkLandingDate(day);
+    if (date) await openAthleteDay(date);
+  }
   return true;
 }
 async function requestNewLink() {
@@ -12906,11 +12958,13 @@ async function initAuth() {
   const linkToken = new URLSearchParams(window.location.search || "").get("link");
   if (linkToken) {
     const rest = new URLSearchParams(window.location.search);
+    const linkDay = rest.get("day") || "";
     rest.delete("link");
+    rest.delete("day");
     const query = rest.toString();
     history.replaceState(null, "", window.location.pathname + (query ? "?" + query : ""));
     state.auth.token = null;
-    await signInWithLink(linkToken);
+    await signInWithLink(linkToken, linkDay);
     render();
     return;
   }

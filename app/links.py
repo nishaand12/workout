@@ -71,8 +71,12 @@ def base_url(redirect_to: Optional[str] = None) -> str:
     return f"{parts.scheme}://{parts.netloc}" if parts.netloc else ""
 
 
-def link_url(base: str, token: str) -> str:
-    return f"{base}/?link={token}" if base else ""
+def link_url(base: str, token: str, day: str = "") -> str:
+    """The address that signs its owner in. With a day (YYYY-MM-DD) it opens on that day's workout;
+    without one the app opens today's workout, or the next one coming up."""
+    if not base:
+        return ""
+    return f"{base}/?link={token}" + (f"&day={day}" if day else "")
 
 
 def _can_have_link(user: Optional[User]) -> bool:
@@ -336,7 +340,7 @@ def _reminder_text(db: Session, athlete: User, coach: User, row: dict, base: str
     lines.append("")
     if athlete.link_sign_in and athlete_only(athlete):
         token = issue(db, athlete, purpose="reminder")
-        lines += ["Open it here, no password needed:", "", link_url(base, token), "", f"The link works for {_hours_text()}."]
+        lines += ["Open it here, no password needed:", "", link_url(base, token, row.get("scheduled_date") or ""), "", f"The link works for {_hours_text()}."]
     else:
         lines += [f"Open wourkout: {base}"]
     lines += ["", f"To stop these reminders: {stop_url(base, athlete)}"]

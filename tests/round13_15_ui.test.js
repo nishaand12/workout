@@ -65,7 +65,8 @@ globalThis.__lib = {
   exerciseFields, fromCatalog, BUILD_PANELS, leftRail, toggleBuildPanel, buildPanelHtml, programsPanelHtml,
   programDaysFrom, startProgramDraft, saveProgramDraft, startProgramApply, applySavedProgram, savedPrograms,
   askDeleteSavedProgram, modalHtml, openProgramLink, sendProgramLink, renderLoginGate, handleLogout, showLinkGate,
-  requestNewLink, notificationSettingsHtml, setReminderOn, addDays, pasteDays
+  requestNewLink, notificationSettingsHtml, setReminderOn, addDays, pasteDays, linkLandingDate, today: APP_TODAY,
+  libraryPanelHtml, setPanelView
 };
 globalThis.__setApi = (fn) => { api = fn; };
 globalThis.__setCatalog = (rows) => { CATALOG.length = 0; rows.forEach((row) => CATALOG.push(row)); };
@@ -315,6 +316,65 @@ let saved = null;
   lib.handleLogout();
   assert.equal(store.wourkout_link, undefined);
   assert.equal(state.auth.mode, "login");
+}
+
+// ---- The library panel on the build screen has the same Text / Visual switch ----
+{
+  const keep = { role: state.role, focus: state.focusDay, q: state.panelQ, cat: state.panelCat };
+  state.role = "coach";
+  state.focusDay = "2026-12-09";
+  state.panelQ = "";
+  state.panelCat = "All";
+  let html = lib.libraryPanelHtml();
+  assert.ok(html.includes(">Text</button>") && html.includes(">Visual</button>"));
+  assert.ok(html.includes("bp-row") && !html.includes("bp-tiles"), "names until Visual is picked");
+  lib.setPanelView("visual");
+  assert.equal(store.wourkout_panel_view, "visual", "remembered on this device");
+  html = lib.libraryPanelHtml();
+  assert.ok(html.includes("bp-tiles") && html.includes("https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg"));
+  assert.ok(html.includes('onclick="addLibraryExercise(1)"'), "a picture adds the exercise to the day in focus");
+  assert.ok(/tile-pic none[^]*?Pull Up/.test(html), "no video: a letter tile");
+  state.panelQ = "pull";
+  html = lib.libraryPanelHtml();
+  assert.ok(html.includes("Pull Up") && !html.includes("Goblet Squat"), "typing still filters");
+  state.panelQ = "zzz";
+  assert.ok(lib.libraryPanelHtml().includes("No matches."));
+  lib.setPanelView("text");
+  state.panelQ = "";
+  assert.ok(!lib.libraryPanelHtml().includes("bp-tiles"));
+  assert.notEqual(store.wourkout_search_view, "visual", "the search picker keeps its own choice");
+  Object.assign(state, { role: keep.role, focusDay: keep.focus, panelQ: keep.q, panelCat: keep.cat });
+}
+
+// ---- A link opens on a workout: the day it names, else today's, else the next one ----
+{
+  const today = lib.today;
+  const lift = { id: "x1", type: "lift", name: "Squat" };
+  const days = (dates) => {
+    state.calendars.me = {};
+    dates.forEach((date) => { state.calendars.me[date] = { savedFor: "me", savedWorkoutId: 5, title: "Knee day", items: [lift] }; });
+  };
+  const before = { acting: state.actingAthlete, range: state.myRange, workouts: state.athleteWorkouts };
+  state.actingAthlete = "me";
+  state.athleteWorkouts = {};
+  state.myRange = { start: lib.addDays(today, -35), end: lib.addDays(today, 55) };
+
+  days([lib.addDays(today, -2), today, lib.addDays(today, 3)]);
+  assert.equal(lib.linkLandingDate(""), today, "a program link opens today's workout");
+  assert.equal(lib.linkLandingDate(lib.addDays(today, -2)), lib.addDays(today, -2), "a reminder opens the day it was sent for");
+  assert.equal(lib.linkLandingDate(lib.addDays(today, -1)), today, "a named day with no workout falls back to today");
+  assert.equal(lib.linkLandingDate("not-a-date"), today);
+
+  days([lib.addDays(today, -2), lib.addDays(today, 3), lib.addDays(today, 9)]);
+  assert.equal(lib.linkLandingDate(""), lib.addDays(today, 3), "no workout today: the next one, not a past one");
+
+  days([lib.addDays(today, -2)]);
+  assert.equal(lib.linkLandingDate(""), "", "nothing coming up leaves the schedule showing");
+
+  delete state.calendars.me;
+  state.actingAthlete = before.acting;
+  state.myRange = before.range;
+  state.athleteWorkouts = before.workouts;
 }
 
 // ---- Reminder choices ----
