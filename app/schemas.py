@@ -531,6 +531,42 @@ class SavedProgramResponse(BaseModel):
     # Only when one program is opened.
     days: Optional[List[dict]] = None
 
+class HandoutDescription(BaseModel):
+    exercise_id: int
+    # What prints: a coach saved it.
+    text: str = ""
+    # An AI draft waiting for a coach. It never prints.
+    draft: str = ""
+    image_url: str = ""
+    approved_at: Optional[datetime] = None
+    drafted_at: Optional[datetime] = None
+
+class HandoutDescriptions(BaseModel):
+    ai_ready: bool = False
+    drafts_used: int = 0
+    drafts_cap: int = 0
+    rows: List[HandoutDescription] = []
+
+class HandoutDraft(HandoutDescription):
+    ai_ready: bool = False
+    drafts_used: int = 0
+    drafts_cap: int = 0
+
+class HandoutDescriptionWrite(BaseModel):
+    # Left out, a field is not changed. An empty text removes the description.
+    text: Optional[str] = None
+    image_url: Optional[str] = None
+    discard_draft: bool = False
+
+class GymFeatures(BaseModel):
+    id: int
+    name: str
+    handouts_enabled: bool = False
+    drafts_used: int = 0
+
+class GymFeaturesWrite(BaseModel):
+    handouts_enabled: bool
+
 class PasswordResetRequest(BaseModel):
     email: str
 
@@ -726,6 +762,11 @@ class GymContext(BaseModel):
     hidden_exercise_ids: List[int] = []
     hidden_chain_ids: List[int] = []
     calendars: List[CalendarResponse] = []
+    # Printed handouts and exercise descriptions: on for this gym, AI drafts available, and
+    # whether this person is the app owner who turns the feature on per gym.
+    handouts_enabled: bool = False
+    ai_drafts_ready: bool = False
+    can_manage_features: bool = False
 
 class GymMemberCreate(BaseModel):
     name: str

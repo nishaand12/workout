@@ -51,7 +51,9 @@ from app import journal
 from app import notify
 from app import links
 from app import programs
+from app import handouts
 from app import teambuildr
+from app.schemas import HandoutDescription, HandoutDescriptions, HandoutDescriptionWrite, HandoutDraft, GymFeatures, GymFeaturesWrite
 from app.schemas import LinkSignIn, ProgramLinkRequest, ProgramLinkResponse, SavedProgramWrite, SavedProgramUpdate, SavedProgramResponse
 from app.schemas import ExerciseNoteWrite, SessionMessageWrite, NotificationsRead, NotificationSettingsWrite, QuestionFlagWrite, QuestionnaireNotifyWrite
 
@@ -113,6 +115,21 @@ def ensure_schema_migrations():
             "UPDATE users SET is_athlete = TRUE WHERE LOWER(COALESCE(role, '')) IN ('athlete', 'student') AND is_athlete = FALSE",
             "UPDATE users SET load_unit = 'kg' WHERE load_unit IS NULL OR load_unit = ''",
             "UPDATE users SET distance_unit = 'm' WHERE distance_unit IS NULL OR distance_unit = ''",
+        ))
+
+    if "gyms" in tables:
+        gym_cols = {c["name"] for c in inspector.get_columns("gyms")}
+        for name, ddl in (
+            ("handouts_enabled", "BOOLEAN DEFAULT FALSE"),
+            ("ai_drafts_on", "VARCHAR(10) DEFAULT ''"),
+            ("ai_drafts_count", "INTEGER DEFAULT 0"),
+        ):
+            if name not in gym_cols:
+                statements.append(f"ALTER TABLE gyms ADD COLUMN {name} {ddl}")
+        statements.extend((
+            "UPDATE gyms SET handouts_enabled = COALESCE(handouts_enabled, FALSE)",
+            "UPDATE gyms SET ai_drafts_on = COALESCE(ai_drafts_on, '')",
+            "UPDATE gyms SET ai_drafts_count = COALESCE(ai_drafts_count, 0)",
         ))
 
     if "groups" in tables:
@@ -1518,7 +1535,32 @@ def mark_present(req: MarkPresentRequest, db: Session = Depends(get_db)):
 # -------------------------------------------------------------
 @app.get("/api/gym/context", response_model=GymContext)
 def get_gym_context(db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
-    return crud.gym_context(db, current_user)
+    return {**crud.gym_context(db, current_user), **handouts.context_flags(db, current_user)}
+
+# -------------------------------------------------------------
+# Printed handouts: each gym's exercise descriptions, and AI drafts of them
+# -------------------------------------------------------------
+@app.get("/api/handouts/descriptions", response_model=HandoutDescriptions)
+def handout_descriptions(db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return handouts.list_descriptions(db, current_user)
+
+@app.put("/api/handouts/descriptions/{exercise_id}", response_model=HandoutDescription)
+def save_handout_description(exercise_id: int, body: HandoutDescriptionWrite, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    """A coach saves the text that prints. Saving is the approval."""
+    return handouts.save_description(db, current_user, exercise_id, body.text, body.image_url, body.discard_draft)
+
+@app.post("/api/handouts/descriptions/{exercise_id}/draft", response_model=HandoutDraft)
+def draft_handout_description(exercise_id: int, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    """An AI draft, kept beside the gym's text until a coach reads and saves it."""
+    return handouts.draft_description(db, current_user, exercise_id)
+
+@app.get("/api/admin/gym-features", response_model=List[GymFeatures])
+def gym_features(db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return handouts.list_gym_features(db, current_user)
+
+@app.put("/api/admin/gym-features/{gym_id}", response_model=GymFeatures)
+def set_gym_features(gym_id: int, body: GymFeaturesWrite, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return handouts.set_gym_handouts(db, current_user, gym_id, body.handouts_enabled)
 
 @app.get("/api/gym/items", response_model=List[GymSavedItem])
 def list_gym_items(

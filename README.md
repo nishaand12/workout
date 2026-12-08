@@ -195,6 +195,10 @@ gcloud scheduler jobs create http wourkout-reminders \
   --headers "X-Cron-Key=<CRON_SECRET>"
 ```
 
+For printed handouts, set `SUPER_ADMIN_EMAILS` (a GitHub Actions variable) to the app owner's sign-in email. Handouts are off for every gym until the app owner turns them on: Exercise library → Gym features. A gym with handouts on gets a Handout button on the build screen (a page to print or save as a PDF: each day's exercises, then how to do each one with a picture and a code to scan for the video) and Handout descriptions in the exercise library.
+
+Descriptions belong to the gym, not to the shared exercise list, and only one a coach has saved prints. To let coaches draft them with AI, add `OPENAI_API_KEY` (a GitHub Actions secret). A draft is kept beside the gym's text until a coach reads and saves it. Only the exercise's name, category and the coach's cues are sent; nothing about an athlete is. Each gym may ask for `AI_DRAFTS_PER_DAY` drafts a day (100 unless set), counted when asked for, so a fault cannot run up the bill. `OPENAI_MODEL` picks the model (`gpt-6-luna` unless set) and `OPENAI_BASE_URL` points at any service that speaks the same chat completions API. Without the key, coaches write descriptions by hand and everything else works.
+
 Set `JWT_SECRET` (a GitHub Actions secret, any long random string) as well. It signs sign-in tokens; without it the app uses a fallback that is written in this repository. Setting or changing it signs everyone out once.
 
 Each coach turns reminders on and picks the time of day under Notification settings (9:00 unless they change it). A call that finds nobody due sends nothing, and nobody is reminded twice in a day. Patient sign-in links last `PATIENT_LINK_HOURS` (72 unless set).

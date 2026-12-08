@@ -18,6 +18,11 @@ class Gym(Base):
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(255), nullable=False, index=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+    # Printed handouts and exercise descriptions, turned on per gym by the app owner.
+    handouts_enabled = Column(Boolean, default=False, nullable=False)
+    # How many AI drafts this gym has asked for on ai_drafts_on (a UTC date), against the daily cap.
+    ai_drafts_on = Column(String(10), default="", nullable=False)
+    ai_drafts_count = Column(Integer, default=0, nullable=False)
 
     users = relationship("User", back_populates="gym")
     teams = relationship("Group", back_populates="gym")
@@ -572,6 +577,26 @@ class CoachExerciseDefault(_ExerciseDefaultColumns, Base):
 
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     exercise_id = Column(Integer, ForeignKey("exercises.id", ondelete="CASCADE"), primary_key=True)
+
+
+class ExerciseDescription(Base):
+    """How to do one exercise, as one gym words it for its printed handouts. The exercise list is
+    shared by every gym, so this is not on the exercise: each gym approves its own text.
+
+    `text` is what prints, and a coach put it there. `draft` is an AI draft waiting for a coach to
+    read it; it never prints."""
+    __tablename__ = "exercise_descriptions"
+
+    gym_id = Column(Integer, ForeignKey("gyms.id", ondelete="CASCADE"), primary_key=True)
+    exercise_id = Column(Integer, ForeignKey("exercises.id", ondelete="CASCADE"), primary_key=True)
+    text = Column(Text, default="", nullable=False)
+    draft = Column(Text, default="", nullable=False)
+    # A picture for the handout. Empty uses the exercise video's preview picture.
+    image_url = Column(String(500), default="", nullable=False)
+    approved_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    approved_at = Column(DateTime, nullable=True)
+    drafted_at = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class SavedProgram(Base):
