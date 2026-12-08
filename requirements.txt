@@ -5,5 +5,7 @@ pydantic>=2.6.0
 aiofiles>=23.2.0
 psycopg2-binary>=2.9.9
 psycopg[binary]>=3.1.18
-pypdf>=4.0.0
+# pypdf 7.3 puts spaces inside kerned headings ("MARTI NA" for "MARTINA"), which breaks the
+# TeamBuildr import. Raise the ceiling only after tests/test_teambuildr.py passes on the new version.
+pypdf>=4.0.0,<7.3
 httpx>=0.27.0
