@@ -25,6 +25,7 @@ When running locally, access the app from any device on your Tailnet (e.g., iPho
   * Organize athletes into training groups (e.g. *Varsity Strength Cohort*, *Speed & Agility Track*, *Personal Training (1-on-1)*).
   * Assign / remove athletes from groups with instant UI updates.
   * Register new athletes and coaches. A new account gets a welcome email as soon as it is made, with the email address and a temporary password to sign in with; the coach is shown the same details once, to pass on in person. **Send invite** in Manage Users sends it again: a new temporary password for someone still on the first one, or a set-password link for someone who has chosen their own. **Profile** (beside Log out) is where anyone signed in changes their name, their weight and distance units, and their password.
+* **Gym logo:** a gym admin uploads a logo on the Admin → Coaches page (PNG, JPEG or WebP; it is shrunk in the browser before it is sent). It takes the place of the wourkout name in the top bar and the menu for every coach and athlete signed in to that gym. Sign-in pages and the home-screen icon stay wourkout.
 * **Calendars:**
   * A calendar is a named programme of dated workouts. When a coach adds an athlete they pick the athlete's calendar: an existing one, a new one named after them, or none yet. A coach can move any athlete onto another calendar from Manage Calendars, Manage Users, the Athletes tab, or Build.
   * An athlete follows at most one calendar at a time and sees it live, so an edit to the calendar reaches everyone on it. Set logs stay per athlete.
@@ -42,6 +43,8 @@ When running locally, access the app from any device on your Tailnet (e.g., iPho
 * **Chains:**
   * Chains belong to one gym, and every coach in it can use them. The coach who made a chain and the gym's admins change it; other coaches change it on one day, or save their own copy under a new name. Chains made before this were given to the gym whose days use them (a copy for each other gym that uses them).
   * Clicking a chain on a day opens every exercise in it, with sets and reps, time, or distance editable in place for that day.
+* **Selecting exercises in Build:** Ctrl+click (Cmd+click on a Mac) adds an exercise to the day's selection or takes it out, without opening it, the same as its tick box. The selection is then copied, cut, deleted, or given a letter together. A selection stays within one day.
+* **Typing and dictating in Build:** the page is not redrawn under a box someone is typing in. An autosave's redraw waits until the box is left, so voice dictation (which writes its text twice when its box is swapped out) and composing keyboards work.
   * A saved chain can set reps, time, or distance per exercise.
 * **Questions and questionnaires:**
   * Write a question once and pick how it is answered: a 1-10 scale, yes/no, or free text.
@@ -73,7 +76,7 @@ When running locally, access the app from any device on your Tailnet (e.g., iPho
 
 ### 2. Athlete / Student Experience
 * **Focused Daily View:** Athletes exclusively see workouts prescribed to them or their training cohort for the selected date.
-* **Interactive Set Logging:** Real-time logging of weight and reps per set with auto-save and completion checkmarks. A set counts as done with a 0 in the weight box (bodyweight), and RPE or other intensity is never a box the athlete has to fill: the coach's number stands unless they change it.
+* **Interactive Set Logging:** Real-time logging of weight and reps per set with auto-save and completion checkmarks. **Complete all sets** under an exercise marks its sets done with the numbers shown, and **Complete all sets in this chain** at the bottom of a chain does that for every exercise in it (questionnaires still need their answers). A set counts as done with a 0 in the weight box (bodyweight), and RPE or other intensity is never a box the athlete has to fill: the coach's number stands unless they change it.
 * **Exercise History:** A History button on every exercise shows each earlier day it was logged, with the weights and reps of every set and the journal note left that day.
 * **Integrated Rest Timer:** Built-in countdown timer with sound chimes and quick-select presets (60s, 90s, 120s, etc.).
 * **Video Demonstrations:** Movement titles overlaid on preview thumbnails linking to exercise explainer videos.
@@ -201,7 +204,7 @@ Descriptions belong to the gym, not to the shared exercise list, and only one a 
 
 Set `JWT_SECRET` (a GitHub Actions secret, any long random string) as well. It signs sign-in tokens; without it the app uses a fallback that is written in this repository. Setting or changing it signs everyone out once.
 
-Each coach turns reminders on and picks the time of day under Notification settings (9:00 unless they change it). A call that finds nobody due sends nothing, and nobody is reminded twice in a day. Patient sign-in links last `PATIENT_LINK_HOURS` (72 unless set).
+Each coach turns reminders on and picks the time of day under Notification settings (9:00 unless they change it). One athlete can have a different time, or none: Manage Users → Edit → Workout reminder email. An athlete's own time is read in their coach's time zone and goes out even when the coach's general reminders are off. A call that finds nobody due sends nothing, and nobody is reminded twice in a day. Patient sign-in links last `PATIENT_LINK_HOURS` (72 unless set).
 
 ---
 

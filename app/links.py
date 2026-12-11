@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app import access, crud, notify
@@ -347,6 +348,50 @@ def _reminder_text(db: Session, athlete: User, coach: User, row: dict, base: str
     return "\n".join(lines)
 
 
+def clean_reminder_time(value) -> str:
+    """An athlete's reminder choice as stored: "" (their coach's time), "off", or "HH:MM"."""
+    text = str(value or "").strip().lower()
+    if text in ("", "off"):
+        return text
+    hours, sep, minutes = text.partition(":")
+    if not sep or not hours.isdigit() or not minutes.isdigit() or len(minutes) != 2:
+        raise HTTPException(status_code=400, detail="Enter the reminder time as a time of day, such as 07:30.")
+    h, m = int(hours), int(minutes)
+    if h > 23 or m > 59:
+        raise HTTPException(status_code=400, detail="Enter the reminder time as a time of day, such as 07:30.")
+    return f"{h:02d}:{m:02d}"
+
+
+def set_reminder_time(db: Session, coach: User, athlete: User, value, tz: Optional[str] = None) -> dict:
+    athlete.reminder_time = clean_reminder_time(value)
+    db.commit()
+    told = notify.recipient_for(db, athlete)
+    prefs = notify.get_prefs(db, told) if told else None
+    # A coach who has never turned reminders on has never said where they are. The first time
+    # they give one of their own athletes a time, it is read on the clock they set it from.
+    if prefs and tz and told.id == coach.id and not prefs["reminder"]["on"] and athlete.reminder_time not in ("", "off"):
+        zone = notify._zone_name(tz)
+        if zone != prefs["reminder"]["tz"]:
+            prefs["reminder"]["tz"] = zone
+            prefs = notify.save_prefs(db, told, prefs)
+    return {
+        "reminder_time": athlete.reminder_time,
+        "tz": prefs["reminder"]["tz"] if prefs else notify.REMINDER_ZONE,
+    }
+
+
+def _due_today(now: datetime, zone_name: str, clock: str) -> Optional[str]:
+    """Today's date where the coach is, when a reminder set for this time of day is due now."""
+    local = now.astimezone(_zone(zone_name))
+    try:
+        waited = local.hour * 60 + local.minute - _minutes(clock)
+    except ValueError:
+        return None
+    if waited < 0 or waited >= REMINDER_WINDOW_MINUTES:
+        return None
+    return local.date().isoformat()
+
+
 def run_reminders(db: Session, now: Optional[datetime] = None) -> dict:
     """Send today's reminder to every athlete who is due one. Safe to call as often as wanted:
     each athlete is marked before their email goes, so nobody gets two in a day."""
@@ -364,15 +409,14 @@ def run_reminders(db: Session, now: Optional[datetime] = None) -> dict:
         choice = notify.get_prefs(db, coach)["reminder"]
         if not choice["on"]:
             continue
-        local = now.astimezone(_zone(choice["tz"]))
-        waited = local.hour * 60 + local.minute - _minutes(choice["time"])
-        if waited < 0 or waited >= REMINDER_WINDOW_MINUTES:
+        today = _due_today(now, choice["tz"], choice["time"])
+        if not today:
             continue
-        today = local.date().isoformat()
         result["coaches"] += 1
+        # Athletes with a time of their own, or switched off, are not sent the coach's.
         athletes = db.query(User).filter(
             User.gym_id == coach.gym_id, User.is_athlete.is_(True), User.is_active.is_(True),
-            User.reminded_on != today,
+            User.reminded_on != today, func.coalesce(User.reminder_time, "") == "",
         ).all()
         for athlete in athletes:
             try:
@@ -381,6 +425,27 @@ def run_reminders(db: Session, now: Optional[datetime] = None) -> dict:
             except Exception as exc:  # one person's failure must not stop the rest
                 db.rollback()
                 logger.warning(f"Workout reminder failed for user {athlete.id}: {exc}")
+    # Athletes whose coach gave them a time of their own. It is read in that coach's time zone
+    # and goes out whether or not the coach's general reminders are on.
+    zones = {}
+    own = db.query(User).filter(
+        User.is_athlete.is_(True), User.is_active.is_(True), User.reminder_time.like("__:__"),
+    ).all()
+    for athlete in own:
+        try:
+            coach = notify.recipient_for(db, athlete)
+            if not coach or not coach.is_active:
+                continue
+            if coach.id not in zones:
+                zones[coach.id] = notify.get_prefs(db, coach)["reminder"]["tz"]
+            today = _due_today(now, zones[coach.id], athlete.reminder_time)
+            if not today or athlete.reminded_on == today:
+                continue
+            if _remind(db, athlete, coach, {"scope": "all"}, today, base):
+                result["sent"] += 1
+        except Exception as exc:
+            db.rollback()
+            logger.warning(f"Workout reminder failed for user {athlete.id}: {exc}")
     return result
 
 

@@ -367,6 +367,8 @@ const state = {
   phases: {},
   // Notifications, and what athletes have written (their own view, the coach's, and Build's rail).
   notif: { unread: 0, items: [], loaded: false, open: false },
+  // The gym's logo, shown in place of the wourkout name once signed in.
+  brand: { gymId: null, logo: "" },
   myNotes: { items: [], at: 0, loaded: false, loading: false },
   coachNotes: { items: [], at: 0, loaded: false, loading: false },
   panelNotes: { key: "", loading: false, items: [] },
@@ -498,7 +500,11 @@ function toast(msg) {
   state.toast = msg;
   clearTimeout(toast._t);
   render();
-  toast._t = setTimeout(() => { state.toast = ""; render(); }, 2200);
+  toast._t = setTimeout(() => {
+    state.toast = "";
+    // With someone typing, the message is taken off the page without redrawing it.
+    if (!renderQuiet()) document.querySelectorAll(".toast").forEach((el) => el.remove());
+  }, 2200);
 }
 function dismissToast() {
   state.toast = "";
@@ -712,10 +718,51 @@ function renderSoon() {
   clearTimeout(renderSoon._t);
   renderSoon._t = setTimeout(render, 0);
 }
+// A redraw swaps every box on the page for a new one. Voice dictation (and any keyboard that
+// composes text before committing it) is still attached to the old box when that happens, and
+// then writes what was said a second time into the new one. So a redraw nobody asked for, such
+// as the one after an autosave, waits until the box being typed in is left.
+function isTextBox(el) {
+  if (!el || !el.tagName) return false;
+  const tag = String(el.tagName).toLowerCase();
+  if (tag === "textarea") return true;
+  if (tag !== "input") return false;
+  const type = String(el.type || "text").toLowerCase();
+  return ["text", "search", "email", "url", "tel", "number", "password"].indexOf(type) >= 0;
+}
+function typingBox() {
+  const el = document.activeElement;
+  if (!isTextBox(el)) return null;
+  const root = document.getElementById("app");
+  return root && root.contains && root.contains(el) ? el : null;
+}
+// For redraws that follow something in the background. True when the page was redrawn now.
+function renderQuiet() {
+  if (typingBox()) {
+    render.waiting = true;
+    return false;
+  }
+  render();
+  return true;
+}
+function renderWaiting() {
+  if (!render.waiting || render.busy) return;
+  renderSoon();
+}
+const composing = { el: null };
 function render() {
   const root = document.getElementById("app");
   if (!root) return;
   const active = document.activeElement;
+  // Text still being composed in the focused box is not in it for good yet: redraw once it is.
+  if (composing.el) {
+    if (composing.el === active && isTextBox(active)) {
+      render.waiting = true;
+      return;
+    }
+    composing.el = null;
+  }
+  render.waiting = false;
   const focusId = active && active.dataset ? active.dataset.focus : null;
   const selStart = active && active.selectionStart;
   const selEnd = active && active.selectionEnd;
@@ -885,6 +932,113 @@ function placeEditorPop(keep) {
   pop.classList.add("is-placed");
 }
 
+// A gym's logo takes the place of the wourkout name in the top bar and the menu, for everyone
+// signed in to that gym. The last one seen is kept on the device so it is there at once next time.
+const BRAND_KEY = "wourkout_brand";
+function readBrandCache(gymId) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(BRAND_KEY) || "null");
+    return saved && saved.gymId === gymId && typeof saved.logo === "string" ? saved.logo : "";
+  } catch (err) {
+    return "";
+  }
+}
+function keepBrand(gymId, logo) {
+  state.brand = { gymId, logo: logo || "" };
+  try { localStorage.setItem(BRAND_KEY, JSON.stringify(state.brand)); } catch (err) { /* shown this visit only */ }
+}
+function loadBrand(user) {
+  const gymId = (user && user.gym_id) || null;
+  if (!gymId) { state.brand = { gymId: null, logo: "" }; return Promise.resolve(); }
+  if (state.brand.gymId === gymId && loadBrand.asked === gymId) return Promise.resolve();
+  if (state.brand.gymId !== gymId) state.brand = { gymId, logo: readBrandCache(gymId) };
+  loadBrand.asked = gymId;
+  return api("GET", "/api/gym/brand").then((res) => {
+    if (state.brand.gymId !== gymId) return;
+    const logo = (res && res.logo) || "";
+    const changed = logo !== state.brand.logo;
+    keepBrand(gymId, logo);
+    if (changed) renderQuiet();
+  }).catch(() => { loadBrand.asked = null; });
+}
+function safeLogo(logo) {
+  return /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(logo || "") ? logo : "";
+}
+function wordmarkHtml() {
+  const logo = safeLogo(state.brand && state.brand.logo);
+  if (!logo) return "w<span>ourkout</span>";
+  const user = state.auth && state.auth.user;
+  return `<img class="brand-logo" src="${logo}" alt="${esc((user && user.gym_name) || "Home")}">`;
+}
+// The image is drawn down to a size that suits the bar before it is sent, so a photo straight
+// off a phone works and nothing large is stored.
+const LOGO_BOX = { width: 480, height: 144 };
+const LOGO_LIMIT = 280000;
+function shrinkLogo(file) {
+  return new Promise((resolve, reject) => {
+    if (!file || !/^image\/(png|jpeg|webp)$/.test(file.type || "")) { reject(new Error("Choose a PNG, JPEG or WebP image.")); return; }
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("That image could not be read."));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error("That image could not be read."));
+      img.onload = () => {
+        const scale = Math.min(1, LOGO_BOX.width / img.width, LOGO_BOX.height / img.height);
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(img.width * scale));
+        canvas.height = Math.max(1, Math.round(img.height * scale));
+        canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+        // PNG keeps a see-through background. WebP is the fallback for a busy image.
+        let out = canvas.toDataURL("image/png");
+        if (out.length > LOGO_LIMIT) out = canvas.toDataURL("image/webp", 0.85);
+        if (out.length > LOGO_LIMIT || !safeLogo(out)) { reject(new Error("That image is too detailed for a logo. Try a simpler one.")); return; }
+        resolve(out);
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+async function saveGymLogo(logo) {
+  const user = state.auth && state.auth.user;
+  try {
+    const res = await api("PUT", "/api/gym/brand", { logo });
+    keepBrand((user && user.gym_id) || state.brand.gymId, (res && res.logo) || "");
+    toast(logo ? "Logo saved" : "Logo removed");
+  } catch (err) {
+    toast(err.message || "Could not save the logo");
+  }
+}
+async function pickGymLogo(input) {
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  try {
+    await saveGymLogo(await shrinkLogo(file));
+  } catch (err) {
+    toast(err.message || "Could not use that image");
+  }
+  if (input) input.value = "";
+}
+function removeGymLogo() {
+  state.modal = {
+    type: "confirm", title: "Remove the logo?", body: "The top bar goes back to the wourkout name for everyone in this gym.",
+    confirmLabel: "Remove logo", onConfirm: () => { state.modal = null; saveGymLogo(""); }
+  };
+  render();
+}
+function gymLogoCard() {
+  const logo = safeLogo(state.brand && state.brand.logo);
+  return `<section class="ui-card">${uiCardHead("Gym logo", null, "Shown in place of the wourkout name at the top, to your coaches and athletes once they are signed in.")}
+    <div class="ui-card-body ui-stack" style="gap:12px">
+      ${logo ? `<div class="brand-preview"><img src="${logo}" alt="Current logo"></div>` : `<p class="ui-hint">No logo yet.</p>`}
+      <p class="ui-hint">PNG, JPEG or WebP. The bar is dark, so a light or white logo on a see-through background reads best.</p>
+      <div class="ui-inline">
+        <label class="btn btn-secondary brand-pick">${logo ? "Replace logo" : "Upload logo"}<input type="file" accept="image/png,image/jpeg,image/webp" aria-label="Choose a logo image" onchange="pickGymLogo(this)"></label>
+        ${logo ? `<button class="btn btn-ghost btn-danger" type="button" onclick="removeGymLogo()">Remove</button>` : ""}
+      </div>
+    </div>
+  </section>`;
+}
 function heldRoles(user) {
   if (user && Array.isArray(user.roles) && user.roles.length) return user.roles;
   const role = !user || !user.role ? "athlete" : (user.role === "student" ? "athlete" : user.role);
@@ -903,6 +1057,7 @@ function land(user) {
   }
   // Every way in passes through here: signing in, coming back with a saved sign-in, switching view.
   startNotifications();
+  loadBrand(user);
   if (state.role === "admin") state.view = "admin";
   else if (state.role === "coach") state.view = "squad";
   else {
@@ -1907,6 +2062,7 @@ function syncFromGymContext() {
       cals: u.calendar_name || "—",
       calendar_id: u.calendar_id || null,
       linkSignIn: !!u.link_sign_in,
+      reminderTime: u.reminder_time || "",
       role: "athlete"
     });
     if (!state.calendars[id]) state.calendars[id] = {};
@@ -2205,7 +2361,7 @@ function drawerHtml(displayName, initial, roleClass, avatarBg, user) {
   return `<div class="nav-backdrop ${state.navOpen ? "open" : ""}" onclick="closeNav()"></div>
     <aside class="nav-drawer ${state.navOpen ? "open" : ""}" onclick="event.stopPropagation()">
       <div class="drawer-head">
-        <div class="wordmark">w<span>ourkout</span></div>
+        <div class="wordmark">${wordmarkHtml()}</div>
         <button type="button" class="iconbtn" aria-label="Close menu" onclick="closeNav()">✕</button>
       </div>
       ${links}
@@ -2237,7 +2393,7 @@ function nav() {
   const home = isAthlete ? "mine" : (state.role === "admin" ? "admin" : "squad");
   return `<header class="topnav">
     <button type="button" class="nav-toggle" aria-label="Open menu" onclick="toggleNav(event)">☰</button>
-    <div class="wordmark" onclick="go('${home}')">w<span>ourkout</span></div>
+    <div class="wordmark" onclick="go('${home}')">${wordmarkHtml()}</div>
     <span class="view-pill ${esc(state.role || "athlete")}">${esc((state.role || "athlete").toUpperCase())} VIEW</span>
     <nav class="nav-links">${links}</nav>
     <div class="spacer"></div>
@@ -3928,7 +4084,7 @@ function noteRow(date, it) {
   const hot = clipHotMatches(date, { level: "exercise", id: it.id }) ? " clip-hot" : "";
   const editing = state.editor && state.editor.day === date && state.editor.id === it.id ? " editing" : "";
   const text = String(it.note || "").trim();
-  return `<div class="ex ex-note ${it.selected ? "selected" : ""}${hot}${editing}" data-id="${esc(it.id)}"${dragAttr} onclick="selectExercise('${date}','${it.id}', event)">
+  return `<div class="ex ex-note ${it.selected ? "selected" : ""}${hot}${editing}" data-id="${esc(it.id)}"${dragAttr} onclick="selectExercise('${date}','${it.id}', event)" oncontextmenu="ctrlPick(event,'${date}','${it.id}')">
     <button class="ex-main" title="${esc(text || it.name)}" onclick="openEditor('${date}','${it.id}', event)">
       <div class="ex-note-text">${text ? esc(text) : `<span class="ex-note-empty">${esc(it.name || "Note")}</span>`}</div>
     </button>
@@ -3947,7 +4103,7 @@ function exRow(date, day, it, opts) {
   const hot = clipHotMatches(date, { level: "exercise", id: it.id }) ? " clip-hot" : "";
   const editing = state.editor && state.editor.day === date && state.editor.id === it.id ? " editing" : "";
   const sub = scriptLine(it);
-  return `<div class="ex ${it.selected ? "selected" : ""}${hot}${editing}" data-id="${esc(it.id)}"${dragAttr} onclick="selectExercise('${date}','${it.id}', event)">
+  return `<div class="ex ${it.selected ? "selected" : ""}${hot}${editing}" data-id="${esc(it.id)}"${dragAttr} onclick="selectExercise('${date}','${it.id}', event)" oncontextmenu="ctrlPick(event,'${date}','${it.id}')">
     ${letter}
     <button class="ex-main" title="${esc(it.name + (sub ? "\n" + sub : ""))}" onclick="openEditor('${date}','${it.id}', event)">
       <div class="ex-name">${esc(it.name)}</div>
@@ -4397,6 +4553,7 @@ function addItem(date, it) {
 
 function openEditor(date, id, ev) {
   if (ev) ev.stopPropagation();
+  if (isMultiPick(ev)) { multiPick(date, id); return; }
   const it = findItem(date, id);
   if (!it) return;
   const switching = state.editor && (state.editor.day !== date || state.editor.id !== id);
@@ -4666,7 +4823,7 @@ function propMenu(date, id) {
   const opts = [
     ["load", loadLabel], ["rest", "Rest"], ["restRep", "Rest/Rep"],
     ["tempo", "Tempo"], ["velocity", "Velocity"], ["power", "Peak Power"], ["pct", "%PR"],
-    ["intensity", "Intensity"]
+    ["intensity", "Intensity (RPE, %1RM, RIR)"]
   ];
   return `<div class="pop prop-menu" onclick="event.stopPropagation()">
     <div class="prop-menu-h"><b>Add Property</b><span>Ctrl+P</span></div>
@@ -5694,7 +5851,8 @@ async function publishDay(date, opts = {}) {
     }
     if (!opts.quiet) noteHist("Saved " + fmtDay(date) + " for " + person.name);
     if (!opts.quiet) toast("Saved for " + person.name);
-    render();
+    // An autosave lands while the coach may still be typing or dictating in the day.
+    renderQuiet();
     return true;
   } catch (err) {
     if (!opts.quiet) toast("Save failed: " + (err.message || "error"));
@@ -6343,8 +6501,32 @@ function clearOtherDaySelections(date) {
     (state.calendars[state.athleteId][day].items || []).forEach((it) => { it.selected = false; });
   });
 }
+// Ctrl+click (Cmd+click on a Mac) adds an exercise to the day's selection, or takes it out,
+// without opening it. The tick box on the row does the same.
+function isMultiPick(ev) {
+  return !!ev && (ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey;
+}
+function multiPick(date, id) {
+  const it = findItem(date, id);
+  if (!it) return;
+  // An exercise open in the editor is saved and closed first; it stays part of the selection.
+  if (state.editor && !closeEditor()) return;
+  state.chainBox = null;
+  state.searchDay = state.swap = null;
+  state.focusDay = date;
+  toggleItem(date, id, !it.selected);
+}
+// On a Mac, Ctrl+click is the secondary click: the browser sends a context menu event and no
+// click. A real right click (no Ctrl held) keeps the browser's menu.
+function ctrlPick(ev, date, id) {
+  if (!ev || !ev.ctrlKey) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  multiPick(date, id);
+}
 function selectExercise(date, id, ev, opts) {
   if (ev) ev.stopPropagation();
+  if (isMultiPick(ev)) { multiPick(date, id); return; }
   clearOtherDaySelections(date);
   state.chainBox = null;
   state.pick = { level: "exercise", date };
@@ -7576,7 +7758,7 @@ function chainEntryHtml(aid, date, group, audience) {
   const open = chainIsOpen(head, audience);
   const instance = esc(head.chainInstance);
   const letter = head.letter ? `<span class="letter" style="background:${LETTER_COLOR[head.letter] || "#999"}">${esc(head.letter)}</span>` : "";
-  const body = open ? group.map((it) => entryItem(aid, date, it)).join("") : "";
+  const body = open ? group.map((it) => entryItem(aid, date, it)).join("") + chainCompleteButton(aid, date, group) : "";
   return `<div class="chain-block${open ? "" : " is-collapsed"}">
     <div class="chain-head">
       <button type="button" class="chain-fold" aria-label="${open ? "Collapse chain" : "Expand chain"}" onclick="toggleChainOpen('${date}','${instance}','${audience}', event)">${open ? "▾" : "▸"}</button>
@@ -7839,10 +8021,53 @@ function toggleExerciseComplete(key, date, itemId, weId) {
   }
   render();
 }
+// The exercises in a chain that one press can complete: set tables and plain tick-off
+// exercises. A questionnaire needs its answers and a circuit its numbers, so those are left.
+function chainCompletable(group) {
+  return (group || []).filter((it) => {
+    if (!it || it.type === "note" || it.type === "break" || it.type === "rest" || it.type === "video") return false;
+    return it.type !== "questionnaire" && it.type !== "circuit";
+  });
+}
+function chainAllDone(aid, date, members) {
+  return members.length > 0 && members.every((it) => {
+    const status = entryItemStatus(aid, date, it);
+    return status && status.done >= status.total;
+  });
+}
+function chainCompleteButton(aid, date, group) {
+  const members = chainCompletable(group);
+  if (!members.length) return "";
+  const done = chainAllDone(aid, date, members);
+  return `<button type="button" class="complete chain-complete${done ? " done" : ""}" title="Marks every set of every exercise in this chain done with the numbers shown" onclick="completeChain('${aid}','${date}','${esc(group[0].chainInstance)}')">${done ? "✓ Chain completed" : "Complete all sets in this chain"}</button>`;
+}
+// The button under a chain: every set of every exercise in it done with the numbers shown or,
+// when they all are already, back to not done. The same as pressing each exercise's own button.
+function completeChain(aid, date, instance) {
+  const pools = [];
+  if (state.role === "athlete") {
+    const saved = savedDay(date);
+    if (saved) pools.push(saved.items || []);
+  }
+  if (state.calendars[aid] && state.calendars[aid][date]) pools.push(state.calendars[aid][date].items || []);
+  const group = (pools.find((items) => items.some((it) => it.chainInstance === instance)) || []).filter((it) => it.chainInstance === instance);
+  const members = chainCompletable(group);
+  if (!members.length) return;
+  const undo = chainAllDone(aid, date, members);
+  members.forEach((it) => {
+    const key = aid + ":" + date + ":" + it.id;
+    const status = entryItemStatus(aid, date, it);
+    const done = status && status.done >= status.total;
+    if (done !== undo) return;
+    if (isTextOnlyItem(it)) toggleExerciseComplete(key, date, it.id, it.weId || 0);
+    else completeAllSets(key, date, it.id, it.weId || 0, true);
+  });
+  if (!undo) toast("Logged " + (group[0].chainName || "chain"));
+}
 function logCheck(key) { state.logs[key] = { done: true, hydrated: true }; }
 // The button under a set table: every set done with the numbers its boxes show, or, when they
 // are all done already, every set back to not done.
-function completeAllSets(key, date, itemId, weId) {
+function completeAllSets(key, date, itemId, weId, quiet) {
   const it = entryItemById(date, itemId);
   if (!it) return;
   const log = state.logs[key] || (state.logs[key] = { cells: {}, hydrated: true });
@@ -7854,7 +8079,7 @@ function completeAllSets(key, date, itemId, weId) {
     if (!allDone && cell && cell.done) continue;
     logCell(key, i, "done", !allDone, date, itemId, weId);
   }
-  if (!allDone) toast("Logged " + (it.name || "exercise"));
+  if (!allDone && !quiet) toast("Logged " + (it.name || "exercise"));
 }
 async function markDone(key, name) {
   const log = state.logs[key] || (state.logs[key] = { cells: {}, hydrated: true });
@@ -8102,7 +8327,7 @@ function usersView() {
       const name = ((r.first || "") + " " + (r.last || "")).trim();
       const active = r.activity && r.activity !== "N/A";
       return `<tr>
-        <td><span class="ui-person">${uiAvatar(name)}<span class="who"><b>${esc(name)}${r.linkSignIn ? ` <span class="ui-badge" title="Opens their workouts from an emailed link, with no password">Link sign-in</span>` : ""}</b><small>${esc(r.email || "")}</small></span></span></td>
+        <td><span class="ui-person">${uiAvatar(name)}<span class="who"><b>${esc(name)}${r.linkSignIn ? ` <span class="ui-badge" title="Opens their workouts from an emailed link, with no password">Link sign-in</span>` : ""}${reminderBadge(r)}</b><small>${esc(r.email || "")}</small></span></span></td>
         <td>${assignedGroups(r.groups).map((g) => `<span class="ui-badge blue">${esc(g)}</span>`).join(" ") || `<span class="muted">—</span>`}</td>
         <td class="hide-sm">${r.role === "athlete" ? `<span class="ui-badge">${esc(r.cals || "—")}</span>` : `<span class="muted">${esc(r.cals || "—")}</span>`}</td>
         <td class="hide-sm">${active ? `<span class="ui-badge green">${esc(r.activity)}</span>` : `<span class="ui-badge amber">No activity</span>`}</td>
@@ -9095,11 +9320,46 @@ function editUser(id) {
     const current = choices.find((c) => c.id === row.calendar_id) || choices[0];
     fields.push({ key: "calendar", label: "Calendar", value: current.label, options: choices.map((c) => c.label) });
   }
+  if (row.role === "athlete" && row.serverId) {
+    const own = /^\d\d:\d\d$/.test(row.reminderTime || "");
+    fields.push({
+      key: "reminder", label: "Workout reminder email",
+      value: own ? REMINDER_CHOICES[1] : row.reminderTime === "off" ? REMINDER_CHOICES[2] : REMINDER_CHOICES[0],
+      options: REMINDER_CHOICES.slice(),
+      hint: "Sent on days that have a workout. Your usual time is under the bell, in Settings."
+    });
+    fields.push({
+      key: "reminder_time", label: "Their own time", type: "time", value: own ? row.reminderTime : "",
+      hint: "Used when the reminder is set to their own time. Reminders are checked every 15 minutes."
+    });
+  }
   openEdit({
     title: "Edit user",
     fields,
     onSave: (values) => saveUserEdit(row, values)
   });
+}
+// An athlete's reminder: their coach's usual time, a time of their own, or none.
+const REMINDER_CHOICES = ["At my usual time", "At their own time", "No reminders"];
+function reminderChoice(values) {
+  if (!values || values.reminder == null) return null;
+  if (values.reminder === REMINDER_CHOICES[2]) return "off";
+  if (values.reminder === REMINDER_CHOICES[1]) {
+    const time = String(values.reminder_time || "").slice(0, 5);
+    return /^\d\d:\d\d$/.test(time) ? time : "unset";
+  }
+  return "";
+}
+function clockLabel(time) {
+  const m = String(time || "").match(/^(\d\d):(\d\d)$/);
+  if (!m) return "";
+  const hour = +m[1];
+  return ((hour % 12) || 12) + ":" + m[2] + (hour < 12 ? " am" : " pm");
+}
+function reminderBadge(row) {
+  if (!row || row.role !== "athlete" || !row.reminderTime) return "";
+  if (row.reminderTime === "off") return ` <span class="ui-badge" title="No workout reminder emails. Change it under Edit.">No reminders</span>`;
+  return ` <span class="ui-badge" title="Their own workout reminder time. Change it under Edit.">Reminder ${esc(clockLabel(row.reminderTime))}</span>`;
 }
 function editGroup(index) {
   openEdit({
@@ -9345,11 +9605,22 @@ async function saveUserEdit(row, values) {
   const distanceUnit = normalizeDistanceUnit(values.distance_unit);
   const chosen = values.calendar ? calendarChoices().find((c) => c.label === values.calendar) : null;
   const calendarChanged = !!(chosen && chosen.id !== row.calendar_id);
+  const reminder = row.role === "athlete" && row.serverId ? reminderChoice(values) : null;
+  if (reminder === "unset") {
+    toast("Pick the time for their reminder");
+    return;
+  }
   if (row.serverId) {
     const payload = { name, email, load_unit: loadUnit, distance_unit: distanceUnit };
     if (calendarChanged) payload.calendar_id = chosen.id;
     try { await api("PUT", "/api/users/" + row.serverId, payload); }
     catch (err) { toast(err.message || "Could not save user"); console.error(err); return; }
+    if (reminder != null && reminder !== (row.reminderTime || "")) {
+      try {
+        const saved = await api("PUT", "/api/gym/athletes/" + row.serverId + "/reminder", { time: reminder, tz: deviceTimeZone() });
+        row.reminderTime = (saved && saved.reminder_time) || "";
+      } catch (err) { toast(err.message || "Could not save the reminder time"); console.error(err); return; }
+    }
   }
   if (calendarChanged) {
     row.calendar_id = chosen.id;
@@ -12381,6 +12652,17 @@ document.addEventListener("click", (ev) => {
   if (state.athleteMenu) { state.athleteMenu = false; changed = true; }
   if (changed) render();
 });
+document.addEventListener("compositionstart", (ev) => { composing.el = isTextBox(ev.target) ? ev.target : null; });
+document.addEventListener("compositionend", () => {
+  composing.el = null;
+  renderWaiting();
+});
+// Leaving a box lets a redraw that was held for it go ahead.
+document.addEventListener("focusout", () => {
+  if (render.busy) return;
+  composing.el = null;
+  renderWaiting();
+});
 document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape" && state.searchDay && state.view === "build" && !state.modal) {
     ev.preventDefault();
@@ -12474,6 +12756,10 @@ window.sendAthleteInvite = sendAthleteInvite;
 window.openProfile = openProfile;
 window.saveProfile = saveProfile;
 window.completeAllSets = completeAllSets;
+window.completeChain = completeChain;
+window.ctrlPick = ctrlPick;
+window.pickGymLogo = pickGymLogo;
+window.removeGymLogo = removeGymLogo;
 window.addChainRest = addChainRest;
 window.removeChainRest = removeChainRest;
 window.addChainBuilderRest = addChainBuilderRest;
@@ -12576,12 +12862,15 @@ function adminView() {
           <tbody>${body || `<tr><td colspan="3">${uiEmpty("No coaches yet", "Add one above, or share the gym code.")}</td></tr>`}</tbody></table></div>
         </section>
       </div>
+      <div class="ui-stack">
       <section class="ui-card">${uiCardHead("Gym code", null, "A new signup who enters this code joins as a coach.")}
         <div class="ui-card-body ui-stack" style="gap:12px">
           ${codes.map((c) => `<code class="join-code">${esc(c.code)}</code>`).join("") || `<p class="ui-hint">No gym code yet.</p>`}
           <button class="btn btn-secondary" type="button" onclick="createJoinCode('gym')">New gym code</button>
         </div>
       </section>
+      ${gymLogoCard()}
+      </div>
     </div>
   </div></section>`;
 }
@@ -14406,7 +14695,7 @@ function notificationSettingsHtml(m) {
           <label class="ns-radio"><input type="radio" name="ns-scope-reminder" ${remSome ? "" : "checked"} onchange="setNotifPref('reminder','scope','all')"> All my athletes</label>
           <label class="ns-radio"><input type="radio" name="ns-scope-reminder" ${remSome ? "checked" : ""} onchange="setNotifPref('reminder','scope','some')"> Only the groups and athletes I pick</label>
         </div>${remPick}
-        <p class="ns-hint">Each person gets at most one a day, and every reminder has a link to stop them.${m.remindersReady ? "" : " Reminders are not being sent yet: the server's reminder schedule is not set up."}</p>` : ""}
+        <p class="ns-hint">Each person gets at most one a day, and every reminder has a link to stop them. To give one athlete a different time, or none, use Edit beside their name in Manage Users.${m.remindersReady ? "" : " Reminders are not being sent yet: the server's reminder schedule is not set up."}</p>` : ""}
     </section>`;
   const emailNote = !m.emailReady
     ? `<div class="ns-banner">Email is not set up on the server yet, so nothing is emailed. Notifications still show in the app.</div>`

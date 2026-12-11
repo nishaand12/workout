@@ -1,4 +1,5 @@
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -4587,11 +4588,45 @@ def person_payloads(db: Session, people: List[User]) -> List[dict]:
         "calendar_id": user.calendar_id,
         "calendar_name": calendar_names.get(user.calendar_id),
         "link_sign_in": bool(getattr(user, "link_sign_in", False)),
+        "reminder_time": getattr(user, "reminder_time", "") or "",
     } for user in people]
 
 
 def person_payload(db: Session, user: User) -> dict:
     return person_payloads(db, [user])[0]
+
+
+# A logo is a small image kept as a data: URL. The page shrinks it before sending, so anything
+# near this size is not one of ours.
+LOGO_MAX_CHARS = 300_000
+LOGO_TYPES = ("data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,")
+
+
+def gym_brand(db: Session, user: User) -> dict:
+    if not user.gym_id:
+        return {"gym_name": "", "logo": ""}
+    row = db.query(Gym.name, Gym.logo).filter(Gym.id == user.gym_id).first()
+    return {"gym_name": (row[0] if row else "") or "", "logo": (row[1] if row else "") or ""}
+
+
+def set_gym_logo(db: Session, user: User, logo: str) -> dict:
+    logo = (logo or "").strip()
+    if logo:
+        kind = next((t for t in LOGO_TYPES if logo.startswith(t)), None)
+        if not kind:
+            raise HTTPException(status_code=400, detail="The logo has to be a PNG, JPEG or WebP image.")
+        if len(logo) > LOGO_MAX_CHARS:
+            raise HTTPException(status_code=400, detail="That image is too large for a logo.")
+        try:
+            base64.b64decode(logo[len(kind):], validate=True)
+        except (binascii.Error, ValueError):
+            raise HTTPException(status_code=400, detail="That image could not be read.")
+    gym = db.query(Gym).filter(Gym.id == user.gym_id).first()
+    if not gym:
+        raise HTTPException(status_code=404, detail="Gym not found.")
+    gym.logo = logo
+    db.commit()
+    return {"gym_name": gym.name or "", "logo": logo}
 
 
 def gym_context(db: Session, user: User) -> dict:

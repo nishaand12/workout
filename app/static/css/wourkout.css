@@ -34,6 +34,7 @@ button { cursor: pointer; }
 }
 .wordmark { font-weight: 700; letter-spacing: -0.04em; margin-right: 10px; font-size: 15px; }
 .wordmark span { color: var(--red); }
+.wordmark .brand-logo { display: block; height: 28px; width: auto; max-width: 170px; object-fit: contain; cursor: pointer; }
 .navbtn {
   background: transparent; border: 0; color: #ddd; font-size: 12px; letter-spacing: .06em;
   padding: 8px 10px; border-radius: 4px; font-weight: 600;
