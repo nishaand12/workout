@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import Column, Integer, String, Float, Boolean, Text, DateTime, ForeignKey, Table
+from sqlalchemy import Column, Integer, String, Float, Boolean, Text, DateTime, ForeignKey, Table, UniqueConstraint
 from sqlalchemy.orm import deferred, relationship
 from app.database import Base
 
@@ -26,6 +26,11 @@ class Gym(Base):
     # The gym's logo, shown in place of the wourkout name in the top bar to everyone signed in to
     # this gym. A small image as a data: URL, set by a gym admin. Read only when asked for.
     logo = deferred(Column(Text, default="", nullable=False))
+    # What goes at the top of this gym's invoices (business name, address, currency, tax and so
+    # on), as JSON. Set by a gym admin on the Payments page.
+    billing = deferred(Column(Text, default="", nullable=False))
+    # The last invoice number handed out. Each gym counts from 1.
+    invoice_seq = Column(Integer, default=0, nullable=False)
 
     users = relationship("User", back_populates="gym")
     teams = relationship("Group", back_populates="gym")
@@ -485,6 +490,58 @@ class GymItem(Base):
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
     kind = Column(String(32), nullable=False, index=True)
     body = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+class InvoicePlan(Base):
+    """An invoice that is made and emailed again on a schedule, for one athlete."""
+    __tablename__ = "invoice_plans"
+
+    id = Column(Integer, primary_key=True, index=True)
+    gym_id = Column(Integer, ForeignKey("gyms.id", ondelete="CASCADE"), nullable=False, index=True)
+    coach_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    # Who the invoice is made out to, when it is not the athlete (a parent, say). "" means the athlete.
+    bill_name = Column(String(255), default="", nullable=False)
+    bill_email = Column(String(255), default="", nullable=False)
+    items = Column(Text, default="[]", nullable=False)  # JSON: [{description, qty, unit_cents}]
+    every = Column(String(10), default="month", nullable=False)  # week, 2weeks, 4weeks, month
+    # The day of the month a monthly plan aims for, so the 31st does not drift to the 28th for good.
+    anchor_day = Column(Integer, default=1, nullable=False)
+    next_on = Column(String(10), nullable=False, index=True)  # YYYY-MM-DD
+    tz = Column(String(64), default="", nullable=False)
+    active = Column(Boolean, default=True, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+class Invoice(Base):
+    """An invoice that was issued. It keeps its own copy of everything printed on it, so later
+    changes to the gym's details, the athlete or the schedule never rewrite it."""
+    __tablename__ = "invoices"
+    __table_args__ = (
+        UniqueConstraint("gym_id", "number", name="uq_invoice_number"),
+        # One invoice a day from a schedule, however often or however overlapped the scheduler runs.
+        UniqueConstraint("plan_id", "issued_on", name="uq_invoice_plan_day"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    gym_id = Column(Integer, ForeignKey("gyms.id", ondelete="CASCADE"), nullable=False, index=True)
+    plan_id = Column(Integer, ForeignKey("invoice_plans.id", ondelete="SET NULL"), nullable=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    coach_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    number = Column(String(40), nullable=False)
+    issued_on = Column(String(10), nullable=False)
+    due_on = Column(String(10), nullable=False)
+    bill_name = Column(String(255), default="", nullable=False)
+    bill_email = Column(String(255), default="", nullable=False)
+    items = Column(Text, default="[]", nullable=False)
+    seller = Column(Text, default="{}", nullable=False)  # JSON: name, address, phone, email, pay_url
+    currency = Column(String(8), default="$", nullable=False)
+    subtotal_cents = Column(Integer, default=0, nullable=False)
+    tax_label = Column(String(40), default="", nullable=False)
+    tax_cents = Column(Integer, default=0, nullable=False)
+    total_cents = Column(Integer, default=0, nullable=False)
+    status = Column(String(10), default="unsent", nullable=False)  # unsent, sent, paid, void
+    sent_at = Column(DateTime, nullable=True)
+    paid_on = Column(String(10), default="", nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 class WeekNote(Base):

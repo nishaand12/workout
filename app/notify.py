@@ -12,6 +12,7 @@ wrote as the athlete shows under the bell in the coach view, and their reply in 
 Emails go through Resend when RESEND_API_KEY and NOTIFY_FROM_EMAIL are set. Without them the
 in-app list still works and no email is sent.
 """
+import base64
 import json
 import logging
 from datetime import datetime, timezone
@@ -335,6 +336,32 @@ def send_email(to: str, subject: str, text: str, footer: bool = True) -> bool:
         logger.warning(f"Notification email failed ({res.status_code}): {res.text[:300]}")
     except Exception as exc:
         logger.warning(f"Notification email failed: {exc}")
+    return False
+
+
+def send_file_email(to: str, subject: str, text: str, filename: str, content: bytes, reply_to: str = "") -> bool:
+    """One plain email with a file attached, through Resend. Never raises."""
+    to = (to or "").strip()
+    if not email_ready() or not to or crud.is_placeholder_email(to):
+        return False
+    message = {
+        "from": settings.NOTIFY_FROM_EMAIL, "to": [to], "subject": subject[:200], "text": text,
+        "attachments": [{"filename": filename, "content": base64.b64encode(content).decode("ascii")}],
+    }
+    if reply_to:
+        message["reply_to"] = reply_to
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            res = client.post(
+                "https://api.resend.com/emails",
+                headers={"Authorization": f"Bearer {settings.RESEND_API_KEY}"},
+                json=message,
+            )
+        if res.status_code in (200, 201, 202):
+            return True
+        logger.warning(f"Email with attachment failed ({res.status_code}): {res.text[:300]}")
+    except Exception as exc:
+        logger.warning(f"Email with attachment failed: {exc}")
     return False
 
 

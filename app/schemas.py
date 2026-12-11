@@ -920,3 +920,45 @@ class ScheduleItem(BaseModel):
     started: bool = False
     # The day's full workout, when asked for with ?workouts=true.
     workout: Optional[WorkoutDetailResponse] = None
+
+
+# Invoices
+class InvoiceLine(BaseModel):
+    description: str = ""
+    qty: Optional[int] = 1
+    # The unit price as typed: "120", "120.50" or "$1,250.00".
+    price: Optional[str] = None
+
+class InvoiceSettingsWrite(BaseModel):
+    name: str = ""
+    address: str = ""
+    phone: str = ""
+    email: str = ""
+    currency: str = ""
+    tax_label: str = ""
+    tax_rate: str = ""
+    prefix: str = ""
+    due_days: Optional[int] = 30
+    pay_url: str = ""
+
+class InvoicePlanWrite(BaseModel):
+    user_id: Optional[int] = None
+    bill_name: Optional[str] = None
+    bill_email: Optional[str] = None
+    items: Optional[List[InvoiceLine]] = None
+    every: Optional[str] = None
+    next_on: Optional[str] = None
+    active: Optional[bool] = None
+    # The device's time zone, so "today" and the morning it is sent are the coach's.
+    tz: Optional[str] = None
+
+class InvoiceSendWrite(BaseModel):
+    user_id: int
+    bill_name: str = ""
+    bill_email: str = ""
+    items: List[InvoiceLine]
+    tz: Optional[str] = None
+
+class InvoiceStatusWrite(BaseModel):
+    status: str
+    tz: Optional[str] = None
