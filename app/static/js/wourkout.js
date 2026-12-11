@@ -408,6 +408,7 @@ const state = {
   packets: [],
   attendance: {},
   invoices: [],
+  billing: { loaded: false, loading: false, error: "", settings: null, canEdit: false, emailReady: true, sendHour: 8, plans: [], invoices: [] },
   reports: [],
   serverExercises: [],
   chains: [],
@@ -1046,6 +1047,8 @@ function heldRoles(user) {
 }
 function land(user) {
   state.auth.user = user;
+  // Invoices are read again for whoever is signed in now, in the view they are in now.
+  Object.assign(state.billing, { loaded: false, error: "", plans: [], invoices: [] });
   state.serverUserId = user.id;
   const roles = heldRoles(user);
   const requested = user.role === "student" ? "athlete" : (user.role || roles[0]);
@@ -11712,6 +11715,386 @@ function openReportDay(id, date) {
   state.view = "build";
   render();
 }
+const BILLING_EVERY = [["week", "Every week"], ["2weeks", "Every 2 weeks"], ["4weeks", "Every 4 weeks"], ["month", "Every month"]];
+function billingMoney(cents, symbol) {
+  const n = Math.abs(Math.round(Number(cents) || 0));
+  const whole = String(Math.floor(n / 100)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return (Number(cents) < 0 ? "-" : "") + (symbol || "$") + whole + "." + String(n % 100).padStart(2, "0");
+}
+function billingDate(iso) {
+  const d = new Date(String(iso || "").slice(0, 10) + "T12:00:00");
+  if (Number.isNaN(d.getTime())) return String(iso || "");
+  return d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+}
+function billingHour(hour) {
+  const h = Number(hour) || 0;
+  return (h % 12 || 12) + (h < 12 ? " am" : " pm");
+}
+function applyBilling(data) {
+  const b = state.billing;
+  b.loaded = true;
+  b.error = "";
+  b.settings = data.settings || {};
+  b.canEdit = !!data.can_edit_settings;
+  b.emailReady = data.email_ready !== false;
+  b.sendHour = data.send_hour == null ? 8 : data.send_hour;
+  b.plans = data.plans || [];
+  b.invoices = data.invoices || [];
+}
+async function loadBilling() {
+  const b = state.billing;
+  if (b.loading) return;
+  b.loading = true;
+  try {
+    applyBilling(await api("GET", "/api/invoices"));
+  } catch (err) {
+    b.loaded = true;
+    b.error = err.message || "Could not load invoices";
+  }
+  b.loading = false;
+  if (state.view === "payments") renderQuiet();
+}
+function billingAthletes() {
+  const rows = ATHLETES.filter((a) => a.serverId);
+  const seen = {};
+  rows.forEach((a) => { seen[a.name] = (seen[a.name] || 0) + 1; });
+  return rows.map((a) => ({ id: a.serverId, label: seen[a.name] > 1 && a.email ? `${a.name} (${a.email})` : a.name }));
+}
+function billingLineText(row, symbol) {
+  const first = (row.items || [])[0];
+  if (!first) return "";
+  const more = (row.items || []).length - 1;
+  return `${first.description}${first.qty > 1 ? " × " + first.qty : ""}${more > 0 ? ` and ${more} more` : ""}`;
+}
+function invoiceStatusBadge(inv) {
+  if (inv.status === "paid") return `<span class="ui-badge green">Paid${inv.paid_on ? " " + esc(billingDate(inv.paid_on)) : ""}</span>`;
+  if (inv.status === "void") return `<span class="ui-badge">Void</span>`;
+  if (inv.status === "unsent") return `<span class="ui-badge red" title="The email did not go out. Use Send again.">Not sent</span>`;
+  if (inv.due_on && inv.due_on < todayIso()) return `<span class="ui-badge amber">Overdue</span>`;
+  return `<span class="ui-badge blue">Sent</span>`;
+}
+function billingDetailsCard() {
+  const b = state.billing;
+  const st = b.settings || {};
+  const lines = [st.name].concat(String(st.address || "").split("\n"), [st.phone, st.email]).filter((line) => line && String(line).trim());
+  const terms = [
+    `Amounts in ${st.currency || "$"}`,
+    Number(st.tax_rate) ? `${st.tax_label || "Tax"} ${st.tax_rate}% added` : "No tax added",
+    Number(st.due_days) ? `Due ${st.due_days} day${Number(st.due_days) === 1 ? "" : "s"} after sending` : "Due the day it is sent",
+    `Numbered ${st.prefix || "INV"}-0001, ${st.prefix || "INV"}-0002…`,
+    st.pay_url ? "Pay online link on" : "No Pay online link"
+  ];
+  const right = b.canEdit ? `<button class="btn btn-secondary btn-sm" type="button" onclick="editBillingDetails()">Edit</button>` : "";
+  return `<section class="ui-card">${uiCardHead("Your invoice details", null, "Printed at the top of every invoice, with the gym logo if there is one.", right)}
+    <div class="ui-card-body billing-details">
+      <div>${lines.map((line, i) => i === 0 ? `<b>${esc(line)}</b>` : `<span>${esc(line)}</span>`).join("")}</div>
+      <ul>${terms.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>
+    </div>
+    ${b.canEdit ? "" : `<div class="ui-card-body"><p class="ui-hint">A gym admin sets these.</p></div>`}
+  </section>`;
+}
+function editBillingDetails() {
+  const st = state.billing.settings || {};
+  openEdit({
+    title: "Your invoice details",
+    hint: "Printed on invoices sent from now on. Invoices already sent keep what they said.",
+    fields: [
+      { key: "name", label: "Business name", value: st.name || "", maxlength: 120 },
+      { key: "address", label: "Address", value: st.address || "", multiline: true, placeholder: "Street\nCity, province, postal code" },
+      { key: "phone", label: "Phone", value: st.phone || "", maxlength: 40 },
+      { key: "email", label: "Business email", value: st.email || "", type: "email", hint: "Replies to an invoice go here." },
+      { key: "currency", label: "Currency symbol", value: st.currency || "$", maxlength: 4, hint: "Such as $ or C$." },
+      { key: "due_days", label: "Days until due", value: st.due_days == null ? 30 : st.due_days, type: "number", min: 0, max: 120 },
+      { key: "tax_label", label: "Tax name", value: st.tax_label || "", maxlength: 20, placeholder: "e.g. HST" },
+      { key: "tax_rate", label: "Tax rate (%)", value: Number(st.tax_rate) ? st.tax_rate : "", placeholder: "Leave blank for no tax" },
+      { key: "prefix", label: "Invoice number starts with", value: st.prefix || "INV", maxlength: 12 },
+      { key: "pay_url", label: "Pay online link", value: st.pay_url || "", type: "url", placeholder: "https://", hint: "Optional. A payment page of yours. Shown on the invoice as Pay online." }
+    ],
+    onSave: async (values) => {
+      try {
+        const due = String(values.due_days || "").trim();
+        state.billing.settings = await api("PUT", "/api/invoices/settings", Object.assign({}, values, { due_days: due === "" ? 30 : Number(due) }));
+        state.modal = null;
+        toast("Invoice details saved");
+        loadBilling();
+      } catch (err) {
+        toast(err.message || "Could not save those details");
+      }
+      render();
+    }
+  });
+}
+function invoiceFormFields(draft, opts) {
+  const people = billingAthletes();
+  const who = people.find((a) => a.id === draft.user_id) || people[0];
+  const fields = [];
+  if (opts.fixedAthlete) fields.push({ key: "athlete", label: "Athlete", value: draft.athlete_name || (who && who.label) || "", disabled: true });
+  else fields.push({ key: "athlete", label: "Athlete", value: who ? who.label : "", options: people.map((a) => a.label) });
+  const line = (draft.items || [])[0] || {};
+  fields.push(
+    { key: "description", label: "What it is for", value: line.description || "", maxlength: 200, placeholder: "e.g. Monthly training" },
+    { key: "price", label: `Price (${(state.billing.settings || {}).currency || "$"})`, value: line.unit_cents ? (line.unit_cents / 100).toFixed(2) : "", placeholder: "e.g. 120" },
+    { key: "qty", label: "Quantity", value: line.qty || 1, type: "number", min: 1, max: 999 }
+  );
+  if (opts.schedule) {
+    const every = BILLING_EVERY.find((e) => e[0] === draft.every) || BILLING_EVERY[3];
+    fields.push(
+      { key: "every", label: "Repeats", value: every[1], options: BILLING_EVERY.map((e) => e[1]) },
+      { key: "next_on", label: opts.fixedAthlete ? "Next invoice" : "First invoice", value: draft.next_on || todayIso(), type: "date", min: todayIso(), hint: `Sent that morning, from ${billingHour(state.billing.sendHour)}.` }
+    );
+  }
+  fields.push(
+    { key: "bill_name", label: "Bill to (name)", value: draft.bill_name || "", placeholder: "Leave blank for the athlete" },
+    { key: "bill_email", label: "Bill to (email)", value: draft.bill_email || "", type: "email", placeholder: "Leave blank for the athlete's email", hint: "Fill these in when someone else pays, such as a parent." }
+  );
+  return fields;
+}
+function invoiceFormBody(values, opts) {
+  const people = billingAthletes();
+  const who = people.find((a) => a.label === values.athlete);
+  if (!opts.fixedAthlete && !who) { toast("Pick an athlete"); return null; }
+  if (!String(values.description || "").trim()) { toast("Say what the invoice is for"); return null; }
+  if (!String(values.price || "").trim()) { toast("Enter a price"); return null; }
+  const body = {
+    items: [{ description: String(values.description).trim(), qty: Math.max(1, parseInt(values.qty, 10) || 1), price: String(values.price).trim() }],
+    bill_name: String(values.bill_name || "").trim(),
+    bill_email: String(values.bill_email || "").trim(),
+    tz: deviceTimeZone()
+  };
+  if (!opts.fixedAthlete) body.user_id = who.id;
+  if (opts.schedule) {
+    if (!values.next_on) { toast("Pick the date of the invoice"); return null; }
+    body.every = (BILLING_EVERY.find((e) => e[1] === values.every) || BILLING_EVERY[3])[0];
+    body.next_on = values.next_on;
+  }
+  return body;
+}
+function billingNeedsAthletes() {
+  if (billingAthletes().length) return false;
+  toast("Add an athlete first, under Manage Users");
+  return true;
+}
+function newInvoicePlan() {
+  if (billingNeedsAthletes()) return;
+  let busy = false;
+  openEdit({
+    title: "New invoice schedule",
+    hint: "An invoice is made and emailed as a PDF on each date, without you doing anything. You can pause or remove it at any time.",
+    saveLabel: "Start schedule",
+    fields: invoiceFormFields({}, { schedule: true }),
+    onSave: async (values) => {
+      const body = invoiceFormBody(values, { schedule: true });
+      if (!body || busy) return;
+      busy = true;
+      try {
+        const plan = await api("POST", "/api/invoices/plans", body);
+        state.billing.plans.push(plan);
+        state.modal = null;
+        toast(`Schedule started. First invoice ${billingDate(plan.next_on)}`);
+        loadBilling();
+      } catch (err) {
+        toast(err.message || "Could not save that schedule");
+      }
+      busy = false;
+      render();
+    }
+  });
+}
+function editInvoicePlan(id) {
+  const plan = state.billing.plans.find((p) => p.id === id);
+  if (!plan) return;
+  let busy = false;
+  openEdit({
+    title: `Invoice schedule for ${plan.athlete_name || "athlete"}`,
+    hint: "Changes apply from the next invoice. Invoices already sent stay as they are.",
+    fields: invoiceFormFields(plan, { schedule: true, fixedAthlete: true }),
+    onSave: async (values) => {
+      const body = invoiceFormBody(values, { schedule: true, fixedAthlete: true });
+      if (!body || busy) return;
+      busy = true;
+      try {
+        Object.assign(plan, await api("PUT", "/api/invoices/plans/" + id, body));
+        state.modal = null;
+        toast("Schedule saved");
+      } catch (err) {
+        toast(err.message || "Could not save that schedule");
+      }
+      busy = false;
+      render();
+    }
+  });
+}
+async function toggleInvoicePlan(id) {
+  const plan = state.billing.plans.find((p) => p.id === id);
+  if (!plan) return;
+  try {
+    Object.assign(plan, await api("PUT", "/api/invoices/plans/" + id, { active: !plan.active }));
+    toast(plan.active ? "Schedule resumed" : "Schedule paused. Nothing is sent until you resume it");
+  } catch (err) {
+    toast(err.message || "Could not change that schedule");
+  }
+  render();
+}
+function removeInvoicePlan(id) {
+  const plan = state.billing.plans.find((p) => p.id === id);
+  if (!plan) return;
+  state.modal = {
+    type: "confirm", title: `Remove the invoice schedule for ${plan.athlete_name || "this athlete"}?`,
+    body: "No more invoices are sent from it. The invoices it already sent stay on the list.",
+    confirmLabel: "Remove schedule",
+    onConfirm: async () => {
+      state.modal = null;
+      try {
+        await api("DELETE", "/api/invoices/plans/" + id);
+        state.billing.plans = state.billing.plans.filter((p) => p.id !== id);
+        toast("Schedule removed");
+      } catch (err) {
+        toast(err.message || "Could not remove that schedule");
+      }
+      render();
+    }
+  };
+  render();
+}
+function sendInvoiceNow() {
+  if (billingNeedsAthletes()) return;
+  let busy = false;
+  openEdit({
+    title: "Send an invoice now",
+    hint: "The invoice is dated today and emailed as a PDF as soon as you press Send invoice.",
+    saveLabel: "Send invoice",
+    fields: invoiceFormFields({}, {}),
+    onSave: async (values) => {
+      const body = invoiceFormBody(values, {});
+      if (!body || busy) return;
+      busy = true;
+      try {
+        const done = await api("POST", "/api/invoices", body);
+        state.billing.invoices.unshift(done.invoice);
+        state.modal = null;
+        toast(done.message || "Invoice saved");
+      } catch (err) {
+        toast(err.message || "Could not send that invoice");
+      }
+      busy = false;
+      render();
+    }
+  });
+}
+// A PDF behind the sign-in: fetched with the session, then shown in a tab opened on the click itself
+// (a tab opened after the wait would be blocked as a pop-up).
+async function openBillingPdf(url, filename) {
+  const tab = window.open("", "_blank");
+  try {
+    const res = await fetch(url, { headers: { Authorization: "Bearer " + ((state.auth && state.auth.token) || "") } });
+    if (!res.ok) throw new Error("Could not open that invoice");
+    const link = URL.createObjectURL(await res.blob());
+    if (tab) {
+      tab.location = link;
+    } else {
+      const a = document.createElement("a");
+      a.href = link;
+      a.download = filename || "invoice.pdf";
+      a.click();
+    }
+  } catch (err) {
+    if (tab) tab.close();
+    toast(err.message || "Could not open that invoice");
+  }
+}
+function openInvoicePdf(id) {
+  const inv = state.billing.invoices.find((i) => i.id === id);
+  openBillingPdf("/api/invoices/" + id + "/pdf", inv ? `Invoice-${inv.number}.pdf` : "invoice.pdf");
+}
+function previewInvoicePlan(id) {
+  openBillingPdf("/api/invoices/plans/" + id + "/preview.pdf", "Invoice-preview.pdf");
+}
+async function markInvoice(id, status) {
+  const inv = state.billing.invoices.find((i) => i.id === id);
+  if (!inv) return;
+  try {
+    Object.assign(inv, await api("PUT", "/api/invoices/" + id, { status, tz: deviceTimeZone() }));
+    toast(status === "paid" ? `Invoice ${inv.number} marked paid` : status === "void" ? `Invoice ${inv.number} is void` : `Invoice ${inv.number} is unpaid again`);
+  } catch (err) {
+    toast(err.message || "Could not change that invoice");
+  }
+  render();
+}
+function voidInvoice(id) {
+  const inv = state.billing.invoices.find((i) => i.id === id);
+  if (!inv) return;
+  state.modal = {
+    type: "confirm", title: `Void invoice ${inv.number}?`,
+    body: "It stays on the list marked Void and cannot be sent or marked paid again. This does not email anyone.",
+    confirmLabel: "Void invoice",
+    onConfirm: () => { state.modal = null; markInvoice(id, "void"); }
+  };
+  render();
+}
+function resendInvoice(id) {
+  const inv = state.billing.invoices.find((i) => i.id === id);
+  if (!inv) return;
+  state.modal = {
+    type: "confirm", title: `Send invoice ${inv.number} again?`,
+    body: inv.bill_email ? `It is emailed to ${inv.bill_email} now.` : "It is emailed to the athlete now, if they have an email address.",
+    confirmLabel: "Send again",
+    onConfirm: async () => {
+      state.modal = null;
+      render();
+      try {
+        const done = await api("POST", "/api/invoices/" + id + "/send");
+        Object.assign(inv, done.invoice);
+        toast(done.message);
+      } catch (err) {
+        toast(err.message || "Could not send that invoice");
+      }
+      render();
+    }
+  };
+  render();
+}
+function billingSection() {
+  const b = state.billing;
+  if (!b.loaded) {
+    if (!b.loading) loadBilling();
+    return `<section class="ui-card"><div class="ui-card-body"><p class="ui-hint">Loading invoices…</p></div></section>`;
+  }
+  if (b.error) {
+    return `<div class="ui-banner warn">${esc(b.error)} <button class="btn btn-ghost btn-sm" type="button" onclick="loadBilling()">Try again</button></div>`;
+  }
+  const symbol = (b.settings || {}).currency || "$";
+  const planRows = b.plans.map((p) => `<tr class="${p.active ? "" : "is-paused"}">
+      <td><span class="ui-person">${uiAvatar(p.athlete_name || "Athlete")}<span class="who"><b>${esc(p.athlete_name || "Athlete")}</b>${p.to_email ? `<small>${esc(p.bill_name ? p.to_name + " · " : "")}${esc(p.to_email)}</small>` : `<small class="billing-warn">No email address to send to</small>`}</span></span></td>
+      <td>${esc(billingLineText(p, symbol))}</td>
+      <td class="num strong">${esc(billingMoney(p.total_cents, symbol))}</td>
+      <td>${esc(p.every_label || "")}</td>
+      <td>${p.active ? esc(billingDate(p.next_on)) : `<span class="ui-badge amber">Paused</span>`}</td>
+      <td class="row-actions"><button class="btn btn-ghost btn-sm" type="button" title="See the invoice that will be sent" onclick="previewInvoicePlan(${p.id})">Preview</button><button class="btn btn-ghost btn-sm" type="button" onclick="editInvoicePlan(${p.id})">Edit</button><button class="btn btn-ghost btn-sm" type="button" onclick="toggleInvoicePlan(${p.id})">${p.active ? "Pause" : "Resume"}</button><button class="btn btn-ghost btn-sm btn-danger" type="button" onclick="removeInvoicePlan(${p.id})">Remove</button></td>
+    </tr>`).join("");
+  const invoiceRows = b.invoices.map((inv) => {
+    const open = inv.status === "sent" || inv.status === "unsent";
+    return `<tr class="${inv.status === "void" ? "is-paused" : ""}">
+      <td class="strong">${esc(inv.number)}</td>
+      <td><b>${esc(inv.bill_name || "Athlete")}</b>${inv.bill_email ? `<br><small class="muted">${esc(inv.bill_email)}</small>` : ""}</td>
+      <td>${esc(billingDate(inv.issued_on))}</td>
+      <td>${esc(billingDate(inv.due_on))}</td>
+      <td class="num strong">${esc(billingMoney(inv.total_cents, inv.currency))}</td>
+      <td>${invoiceStatusBadge(inv)}</td>
+      <td class="row-actions"><button class="btn btn-ghost btn-sm" type="button" onclick="openInvoicePdf(${inv.id})">PDF</button>${open ? `<button class="btn btn-ghost btn-sm" type="button" onclick="markInvoice(${inv.id}, 'paid')">Mark paid</button>` : ""}${inv.status === "paid" ? `<button class="btn btn-ghost btn-sm" type="button" onclick="markInvoice(${inv.id}, 'unpaid')">Mark unpaid</button>` : ""}${inv.status !== "void" ? `<button class="btn btn-ghost btn-sm" type="button" onclick="resendInvoice(${inv.id})">Send again</button><button class="btn btn-ghost btn-sm btn-danger" type="button" onclick="voidInvoice(${inv.id})">Void</button>` : ""}</td>
+    </tr>`;
+  }).join("");
+  return `
+    ${b.emailReady ? "" : `<div class="ui-banner warn">Email is not set up on this site, so invoices are saved here but not sent.</div>`}
+    ${billingDetailsCard()}
+    <section class="ui-card">${uiCardHead("Invoice schedules", b.plans.length, `Each one makes an invoice and emails it as a PDF on its date, from ${billingHour(b.sendHour)} that morning.`, `<button class="btn btn-primary btn-sm" type="button" onclick="newInvoicePlan()">New schedule</button>`)}
+      <div class="ui-table-wrap"><table class="ui-table"><thead><tr><th>Athlete</th><th>For</th><th class="num">Amount</th><th>Repeats</th><th>Next invoice</th><th></th></tr></thead>
+      <tbody>${planRows || `<tr><td colspan="6">${uiEmpty("No schedules yet", "Start one to send an athlete the same invoice every week or month.")}</td></tr>`}</tbody></table></div>
+    </section>
+    <section class="ui-card">${uiCardHead("Invoices sent", b.invoices.length, "Every invoice from a schedule, and any you sent yourself.", `<button class="btn btn-secondary btn-sm" type="button" onclick="sendInvoiceNow()">Send an invoice now</button>`)}
+      <div class="ui-table-wrap"><table class="ui-table"><thead><tr><th>Number</th><th>Billed to</th><th>Sent</th><th>Due</th><th class="num">Amount</th><th>Status</th><th></th></tr></thead>
+      <tbody>${invoiceRows || `<tr><td colspan="7">${uiEmpty("No invoices yet", "They appear here as they are sent.")}</td></tr>`}</tbody></table></div>
+    </section>`;
+}
 function paymentsView() {
   const body = state.invoices.map((inv, i) => `<tr>
       <td><span class="ui-person">${uiAvatar(inv.who || "Athlete")}<span class="who"><b>${esc(inv.who || "Athlete")}</b></span></span></td>
@@ -11720,23 +12103,24 @@ function paymentsView() {
       <td class="row-actions"><button class="btn btn-ghost btn-sm" type="button" onclick="editInvoice(${i})">Edit</button><button class="btn btn-ghost btn-sm btn-danger" type="button" onclick="removeSaved('invoices', ${i})">Remove</button></td>
     </tr>`).join("");
   return uiPage(`
-    ${uiHead("Coach tools", "Payments", "Invoices you have recorded for athletes.", "")}
-    <section class="ui-card"><form class="ui-card-body ui-form-row" onsubmit="addInvoice(); return false;">
+    ${uiHead("Coach tools", "Payments", "Invoices emailed to athletes as a PDF, on a schedule or one at a time.", "")}
+    ${billingSection()}
+    <section class="ui-card">${uiCardHead("Your own payment notes", state.invoices.length, "Amounts you write down for your own records. Nothing here is sent to anyone.")}
+      <form class="ui-card-body ui-form-row" onsubmit="addInvoice(); return false;">
       ${uiField("Athlete", `<select class="select" onchange="state.toolForm.payWho=this.value">${ATHLETES.map((a) => `<option ${state.toolForm.payWho === a.name ? "selected" : ""}>${esc(a.name)}</option>`).join("")}</select>`)}
       ${uiField("Amount", `<input class="input" inputmode="decimal" placeholder="e.g. 120" data-focus="pay-amount" value="${esc(state.toolForm.payAmount || "")}" oninput="state.toolForm.payAmount=this.value">`)}
       ${uiField("Note", `<input class="input" placeholder="e.g. October training" data-focus="pay-note" value="${esc(state.toolForm.payNote || "")}" oninput="state.toolForm.payNote=this.value">`)}
-      <button class="btn btn-primary" type="submit">Add invoice</button>
-    </form></section>
-    <section class="ui-card">${uiCardHead("Invoices", state.invoices.length)}
+      <button class="btn btn-secondary" type="submit">Add note</button>
+    </form>
       <div class="ui-table-wrap"><table class="ui-table"><thead><tr><th>Athlete</th><th class="num">Amount</th><th>Note</th><th></th></tr></thead>
-      <tbody>${body || `<tr><td colspan="4">${uiEmpty("No invoices yet", "Add one above.")}</td></tr>`}</tbody></table></div>
+      <tbody>${body || `<tr><td colspan="4">${uiEmpty("No notes yet", "Add one above.")}</td></tr>`}</tbody></table></div>
     </section>`, "payments");
 }
 function editInvoice(index) {
   const inv = state.invoices[index];
   if (!inv) return;
   openEdit({
-    title: "Edit invoice",
+    title: "Edit payment note",
     fields: [
       { key: "who", label: "Athlete", value: inv.who || "" },
       { key: "amount", label: "Amount", value: inv.amount || "" },
@@ -11752,9 +12136,9 @@ function editInvoice(index) {
         inv.amount = next.amount;
         inv.note = next.note;
         state.modal = null;
-        toast("Invoice saved");
+        toast("Note saved");
       } catch (err) {
-        toast(err.message || "Could not save that invoice");
+        toast(err.message || "Could not save that note");
       }
     }
   });
@@ -11768,9 +12152,9 @@ async function addInvoice() {
     state.invoices.push({ id: row.id, who: body.who, amount: body.amount, note: body.note });
     state.toolForm.payAmount = "";
     state.toolForm.payNote = "";
-    toast("Invoice saved");
+    toast("Note saved");
   } catch (err) {
-    toast(err.message || "Could not save that invoice");
+    toast(err.message || "Could not save that note");
   }
   render();
 }
@@ -11806,6 +12190,7 @@ function openEdit(opts) {
     fields: mapEditFields(opts.fields),
     onSave: opts.onSave,
     liveCategory: !!opts.liveCategory,
+    saveLabel: opts.saveLabel || "",
     parent: opts.parent || null
   };
   if (opts.focus) state.pendingFocus = "edit-" + opts.focus;
@@ -11905,7 +12290,7 @@ function editModalHtml(m) {
     }
     return `<label class="edit-field${span}"><span>${esc(f.label)}${layerTagHtml(f)}</span>${control}${f.hint ? `<div class="hint">${esc(f.hint)}</div>` : ""}</label>`;
   }).join("");
-  return `<div class="modal-back" onclick="if(event.target===this) closeEdit()"><div class="modal edit-modal${grid ? " wide" : ""}" onclick="event.stopPropagation()"><h3>${esc(m.title)}</h3>${layerBarHtml(m)}${hint}<div class="modal-body edit-fields${grid ? " grid" : ""}">${fields}</div><div class="modal-foot"><button class="full" type="button" onclick="closeEdit()">Cancel</button><button class="full save" type="button" onclick="saveEdit()">Save</button></div></div></div>`;
+  return `<div class="modal-back" onclick="if(event.target===this) closeEdit()"><div class="modal edit-modal${grid ? " wide" : ""}" onclick="event.stopPropagation()"><h3>${esc(m.title)}</h3>${layerBarHtml(m)}${hint}<div class="modal-body edit-fields${grid ? " grid" : ""}">${fields}</div><div class="modal-foot"><button class="full" type="button" onclick="closeEdit()">Cancel</button><button class="full save" type="button" onclick="saveEdit()">${esc(m.saveLabel || "Save")}</button></div></div></div>`;
 }
 function chainMemberDraft(member) {
   const exercise = (member && member.exercise) || {};
@@ -12760,6 +13145,10 @@ window.completeChain = completeChain;
 window.ctrlPick = ctrlPick;
 window.pickGymLogo = pickGymLogo;
 window.removeGymLogo = removeGymLogo;
+Object.assign(window, {
+  loadBilling, editBillingDetails, newInvoicePlan, editInvoicePlan, toggleInvoicePlan, removeInvoicePlan, previewInvoicePlan,
+  sendInvoiceNow, openInvoicePdf, markInvoice, voidInvoice, resendInvoice
+});
 window.addChainRest = addChainRest;
 window.removeChainRest = removeChainRest;
 window.addChainBuilderRest = addChainBuilderRest;

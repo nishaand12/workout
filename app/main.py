@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from fastapi import FastAPI, Depends, HTTPException, Query, Request, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from sqlalchemy.orm import Session
@@ -53,6 +53,8 @@ from app import links
 from app import programs
 from app import handouts
 from app import teambuildr
+from app import invoices
+from app.schemas import InvoiceSettingsWrite, InvoicePlanWrite, InvoiceSendWrite, InvoiceStatusWrite
 from app.schemas import HandoutDescription, HandoutDescriptions, HandoutDescriptionWrite, HandoutDraft, GymFeatures, GymFeaturesWrite
 from app.schemas import GymBrand, GymBrandWrite, AthleteReminderUpdate, LinkSignIn, ProgramLinkRequest, ProgramLinkResponse, SavedProgramWrite, SavedProgramUpdate, SavedProgramResponse
 from app.schemas import ExerciseNoteWrite, SessionMessageWrite, NotificationsRead, NotificationSettingsWrite, QuestionFlagWrite, QuestionnaireNotifyWrite
@@ -127,6 +129,8 @@ def ensure_schema_migrations():
             ("ai_drafts_on", "VARCHAR(10) DEFAULT ''"),
             ("ai_drafts_count", "INTEGER DEFAULT 0"),
             ("logo", "TEXT DEFAULT ''"),
+            ("billing", "TEXT DEFAULT ''"),
+            ("invoice_seq", "INTEGER DEFAULT 0"),
         ):
             if name not in gym_cols:
                 statements.append(f"ALTER TABLE gyms ADD COLUMN {name} {ddl}")
@@ -135,6 +139,8 @@ def ensure_schema_migrations():
             "UPDATE gyms SET ai_drafts_on = COALESCE(ai_drafts_on, '')",
             "UPDATE gyms SET ai_drafts_count = COALESCE(ai_drafts_count, 0)",
             "UPDATE gyms SET logo = COALESCE(logo, '')",
+            "UPDATE gyms SET billing = COALESCE(billing, '')",
+            "UPDATE gyms SET invoice_seq = COALESCE(invoice_seq, 0)",
         ))
 
     if "groups" in tables:
@@ -1940,7 +1946,64 @@ def send_workout_reminders(request: Request, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Not found")
     if not hmac.compare_digest(request.headers.get("x-cron-key", ""), secret):
         raise HTTPException(status_code=403, detail="Forbidden")
-    return links.run_reminders(db)
+    result = links.run_reminders(db)
+    # The same call sends the invoices that are on a schedule, so there is one scheduler to run.
+    try:
+        result["invoices"] = invoices.run_due(db)
+    except Exception as exc:
+        db.rollback()
+        logger.warning(f"Scheduled invoices failed: {exc}")
+    return result
+
+# -------------------------------------------------------------
+# Invoices: the gym's billing details, schedules, and what was sent
+# -------------------------------------------------------------
+def _pdf_response(filename: str, content: bytes) -> Response:
+    return Response(content=content, media_type="application/pdf", headers={
+        "Content-Disposition": f'inline; filename="{filename}"', "Cache-Control": "no-store",
+    })
+
+@app.get("/api/invoices")
+def invoices_overview(db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return invoices.overview(db, current_user)
+
+@app.put("/api/invoices/settings")
+def save_invoice_settings(body: InvoiceSettingsWrite, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    """A gym admin sets what is printed at the top of the gym's invoices."""
+    return invoices.save_settings(db, current_user, body.model_dump())
+
+@app.post("/api/invoices/plans", status_code=status.HTTP_201_CREATED)
+def create_invoice_plan(body: InvoicePlanWrite, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return invoices.create_plan(db, current_user, body.model_dump())
+
+@app.put("/api/invoices/plans/{plan_id}")
+def update_invoice_plan(plan_id: int, body: InvoicePlanWrite, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return invoices.update_plan(db, current_user, plan_id, body.model_dump(exclude_unset=True))
+
+@app.delete("/api/invoices/plans/{plan_id}")
+def delete_invoice_plan(plan_id: int, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return invoices.delete_plan(db, current_user, plan_id)
+
+@app.get("/api/invoices/plans/{plan_id}/preview.pdf")
+def preview_invoice_plan(plan_id: int, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return _pdf_response("Invoice-preview.pdf", invoices.preview_plan(db, current_user, plan_id))
+
+@app.post("/api/invoices", status_code=status.HTTP_201_CREATED)
+def send_invoice_now(body: InvoiceSendWrite, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    """A one-off invoice, issued today and emailed straight away."""
+    return invoices.send_now(db, current_user, body.model_dump())
+
+@app.put("/api/invoices/{invoice_id}")
+def set_invoice_status(invoice_id: int, body: InvoiceStatusWrite, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return invoices.set_status(db, current_user, invoice_id, body.status, body.tz or "")
+
+@app.post("/api/invoices/{invoice_id}/send")
+def resend_invoice(invoice_id: int, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return invoices.resend(db, current_user, invoice_id)
+
+@app.get("/api/invoices/{invoice_id}/pdf")
+def invoice_pdf_file(invoice_id: int, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return _pdf_response(*invoices.pdf(db, current_user, invoice_id))
 
 def _stop_page(title: str, body: str) -> HTMLResponse:
     return HTMLResponse(

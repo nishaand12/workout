@@ -929,3 +929,14 @@ button.month-cell:hover { border-color: #555; }
 .ho-draft p { margin: 4px 0 6px; white-space: pre-wrap; }
 .ho-gym { white-space: normal; padding: 4px 0; }
 @media (max-width: 560px) { .ho-tools { flex-wrap: wrap; } .ho-pic { display: none; } }
+
+/* Payments: the gym's invoice details, schedules and sent invoices */
+.billing-details { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px 32px; font-size: 14px; }
+.billing-details > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.billing-details ul { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; color: var(--ui-muted); }
+.billing-warn { color: var(--ui-red); }
+.ui-table tr.is-paused td { opacity: 0.6; }
+.ui-table tr.is-paused td.row-actions { opacity: 1; }
+@media (max-width: 720px) {
+  .billing-details { grid-template-columns: 1fr; }
+}
