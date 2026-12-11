@@ -54,7 +54,7 @@ from app import programs
 from app import handouts
 from app import teambuildr
 from app.schemas import HandoutDescription, HandoutDescriptions, HandoutDescriptionWrite, HandoutDraft, GymFeatures, GymFeaturesWrite
-from app.schemas import LinkSignIn, ProgramLinkRequest, ProgramLinkResponse, SavedProgramWrite, SavedProgramUpdate, SavedProgramResponse
+from app.schemas import GymBrand, GymBrandWrite, AthleteReminderUpdate, LinkSignIn, ProgramLinkRequest, ProgramLinkResponse, SavedProgramWrite, SavedProgramUpdate, SavedProgramResponse
 from app.schemas import ExerciseNoteWrite, SessionMessageWrite, NotificationsRead, NotificationSettingsWrite, QuestionFlagWrite, QuestionnaireNotifyWrite
 
 logger = logging.getLogger(__name__)
@@ -99,6 +99,8 @@ def ensure_schema_migrations():
             # workout reminder went to them.
             ("link_sign_in", "BOOLEAN DEFAULT FALSE"),
             ("reminded_on", "VARCHAR(10) DEFAULT ''"),
+            # An athlete's own reminder time: '' follows their coach's, 'HH:MM', or 'off'.
+            ("reminder_time", "VARCHAR(5) DEFAULT ''"),
         )
         for name, ddl in additions:
             if name not in cols:
@@ -110,6 +112,7 @@ def ensure_schema_migrations():
             "UPDATE users SET password_is_temporary = COALESCE(password_is_temporary, FALSE)",
             "UPDATE users SET link_sign_in = COALESCE(link_sign_in, FALSE)",
             "UPDATE users SET reminded_on = COALESCE(reminded_on, '')",
+            "UPDATE users SET reminder_time = COALESCE(reminder_time, '')",
             "UPDATE users SET is_admin = TRUE WHERE LOWER(COALESCE(role, '')) = 'admin' AND is_admin = FALSE",
             "UPDATE users SET is_coach = TRUE WHERE LOWER(COALESCE(role, '')) = 'coach' AND is_coach = FALSE",
             "UPDATE users SET is_athlete = TRUE WHERE LOWER(COALESCE(role, '')) IN ('athlete', 'student') AND is_athlete = FALSE",
@@ -123,6 +126,7 @@ def ensure_schema_migrations():
             ("handouts_enabled", "BOOLEAN DEFAULT FALSE"),
             ("ai_drafts_on", "VARCHAR(10) DEFAULT ''"),
             ("ai_drafts_count", "INTEGER DEFAULT 0"),
+            ("logo", "TEXT DEFAULT ''"),
         ):
             if name not in gym_cols:
                 statements.append(f"ALTER TABLE gyms ADD COLUMN {name} {ddl}")
@@ -130,6 +134,7 @@ def ensure_schema_migrations():
             "UPDATE gyms SET handouts_enabled = COALESCE(handouts_enabled, FALSE)",
             "UPDATE gyms SET ai_drafts_on = COALESCE(ai_drafts_on, '')",
             "UPDATE gyms SET ai_drafts_count = COALESCE(ai_drafts_count, 0)",
+            "UPDATE gyms SET logo = COALESCE(logo, '')",
         ))
 
     if "groups" in tables:
@@ -1533,6 +1538,17 @@ def mark_present(req: MarkPresentRequest, db: Session = Depends(get_db)):
 # -------------------------------------------------------------
 # Gym, join codes, schedule
 # -------------------------------------------------------------
+@app.get("/api/gym/brand", response_model=GymBrand)
+def gym_brand(db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    """The signed-in person's gym name and logo: coaches and athletes alike."""
+    return crud.gym_brand(db, current_user)
+
+@app.put("/api/gym/brand", response_model=GymBrand)
+def set_gym_brand(body: GymBrandWrite, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    """A gym admin sets the gym's logo, or clears it with an empty one."""
+    access.require_admin(current_user)
+    return crud.set_gym_logo(db, current_user, body.logo)
+
 @app.get("/api/gym/context", response_model=GymContext)
 def get_gym_context(db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
     return {**crud.gym_context(db, current_user), **handouts.context_flags(db, current_user)}
@@ -1707,6 +1723,12 @@ def turn_off_program_links(user_id: int, db: Session = Depends(get_db), current_
     athlete.link_sign_in = False
     db.commit()
     return {"message": "Links turned off.", "revoked": count}
+
+@app.put("/api/gym/athletes/{user_id}/reminder")
+def set_athlete_reminder(user_id: int, body: AthleteReminderUpdate, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    """When this athlete's workout reminder goes out: their coach's time, one of their own, or never."""
+    athlete = _own_athlete_in_gym(db, current_user, user_id)
+    return links.set_reminder_time(db, current_user, athlete, body.time, body.tz)
 
 @app.post("/api/gym/athletes/{user_id}/invite", response_model=LoginInviteResponse)
 def invite_athlete(user_id: int, body: LoginInviteRequest, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):

@@ -1,6 +1,6 @@
 from datetime import datetime
 from sqlalchemy import Column, Integer, String, Float, Boolean, Text, DateTime, ForeignKey, Table
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import deferred, relationship
 from app.database import Base
 
 # Junction table for User <-> Group. An athlete is also pinned to exactly one team via users.team_id.
@@ -23,6 +23,9 @@ class Gym(Base):
     # How many AI drafts this gym has asked for on ai_drafts_on (a UTC date), against the daily cap.
     ai_drafts_on = Column(String(10), default="", nullable=False)
     ai_drafts_count = Column(Integer, default=0, nullable=False)
+    # The gym's logo, shown in place of the wourkout name in the top bar to everyone signed in to
+    # this gym. A small image as a data: URL, set by a gym admin. Read only when asked for.
+    logo = deferred(Column(Text, default="", nullable=False))
 
     users = relationship("User", back_populates="gym")
     teams = relationship("Group", back_populates="gym")
@@ -63,6 +66,10 @@ class User(Base):
     link_sign_in = Column(Boolean, default=False, nullable=False)
     # The last day (YYYY-MM-DD, in their coach's time zone) a workout reminder went to them.
     reminded_on = Column(String(10), default="", nullable=False)
+    # When their workout reminder goes out, set by their coach in Manage Users: "" follows the
+    # coach's reminder settings, "HH:MM" is a time of their own (in the coach's time zone, and
+    # sent whether or not the coach's general reminders are on), "off" is never.
+    reminder_time = Column(String(5), default="", nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     gym = relationship("Gym", back_populates="users")

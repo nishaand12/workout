@@ -503,6 +503,13 @@ class ProgramLinkRequest(BaseModel):
     # A line or two from the coach, put in the email.
     note: Optional[str] = ""
 
+class AthleteReminderUpdate(BaseModel):
+    # "" follows the coach's reminder settings, "HH:MM" is this athlete's own time, "off" is never.
+    time: str = ""
+    # The time zone of the coach setting it. Kept as the coach's reminder time zone when they
+    # have not turned their general reminders on (which is when that zone is otherwise chosen).
+    tz: Optional[str] = None
+
 class ProgramLinkResponse(BaseModel):
     status: str
     message: str
@@ -563,6 +570,14 @@ class GymFeatures(BaseModel):
     name: str
     handouts_enabled: bool = False
     drafts_used: int = 0
+
+class GymBrand(BaseModel):
+    gym_name: str = ""
+    # A data: URL of a small PNG, JPEG or WebP image, or "" for none.
+    logo: str = ""
+
+class GymBrandWrite(BaseModel):
+    logo: str = ""
 
 class GymFeaturesWrite(BaseModel):
     handouts_enabled: bool
@@ -687,6 +702,8 @@ class GymPerson(BaseModel):
     calendar_id: Optional[int] = None
     calendar_name: Optional[str] = None
     link_sign_in: bool = False
+    # Their own workout reminder time: "" follows their coach's, "HH:MM", or "off".
+    reminder_time: str = ""
 
 class CalendarCreate(BaseModel):
     name: str

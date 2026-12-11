@@ -314,6 +314,7 @@
 .ui-page .chain-head button, .ui-page .chain-fold { color: var(--ui-muted); font-size: 12px; }
 .ui-page .chain-title { color: var(--ui-text); font-weight: 600; font-size: 14px; }
 .ui-page .chain-block .entry-ex { border-color: var(--ui-border); }
+.ui-page .chain-block > .chain-complete { width: 100%; }
 .ui-page .note-box { margin: 0; padding: 0; }
 
 /* ---------- Shared page patterns ---------- */
@@ -359,6 +360,10 @@
 .ui-code button { border: 0; border-left: 1px solid var(--ui-border); background: var(--ui-surface); padding: 5px 9px; font: inherit; font-size: 12px; color: var(--ui-muted); cursor: pointer; }
 .ui-code button:hover { background: var(--ui-hover); color: var(--ui-text); }
 .ui-page .join-code { align-self: flex-start; }
+.ui-page .brand-preview { background: #0e0e0e; border-radius: 8px; padding: 14px 16px; display: flex; align-items: center; }
+.ui-page .brand-preview img { display: block; height: 32px; width: auto; max-width: 100%; object-fit: contain; }
+.ui-page .brand-pick { cursor: pointer; }
+.ui-page .brand-pick input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 
 /* Whiteboard: large type for a screen across the room */
 .ui-board { padding: 8px 0; }
@@ -649,6 +654,7 @@
   #app.is-athlete .ui-page .sets td.set-tick { width: 48px; }
   #app.is-athlete .entry-body .complete, #app.is-athlete .entry-body .athlete-player:not(.playing) { height: 46px; }
   #app.is-athlete .entry-body > .complete { width: 100%; }
+  #app.is-athlete .chain-block > .chain-complete { height: 46px; }
   #app.is-athlete .ui-table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
 }
 /* Installed to the home screen: no browser bars, so nothing should rubber-band or get selected by accident. */
