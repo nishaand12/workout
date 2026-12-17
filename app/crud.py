@@ -18,6 +18,7 @@ from sqlalchemy import and_, or_, desc, asc, func
 from app.models import Exercise, ExerciseChain, ExerciseChainMember, Workout, WorkoutExercise, WorkoutSession, SetLog, PersonalRecord, User, Group, WorkoutAssignment, Gym, JoinCode, GymItem, GymHiddenExercise, CoachHiddenExercise, CoachHiddenChain, WeekNote, Calendar, Phase, Question, QuestionnaireItem
 from app import access
 from app import library
+from app import recurring
 from app.schemas import (
     ExerciseCreate, ExerciseUpdate, WorkoutCreate, WorkoutUpdate, PersonalRecordCreate,
     CopyWeekRequest, AddWorkoutToDayRequest, SaveProgramTemplateRequest,
@@ -640,8 +641,13 @@ def prepare_exercise_write(data: dict, existing: Optional[Exercise] = None) -> d
 
 
 # Exercise Queries
-def get_exercises(db: Session, skip: int = 0, limit: int = 1000, category: Optional[str] = None, search: Optional[str] = None):
-    query = db.query(Exercise)
+def get_exercises(db: Session, skip: int = 0, limit: Optional[int] = 1000, category: Optional[str] = None, search: Optional[str] = None, gym_id: Optional[int] = None):
+    """The shared list and this gym's own. Where both have a name, the gym's own is the one shown."""
+    query = db.query(Exercise).filter(library.visible_to(gym_id))
+    if gym_id:
+        own = {name.lower() for (name,) in db.query(Exercise.name).filter(Exercise.gym_id == gym_id).all()}
+        if own:
+            query = query.filter(or_(Exercise.gym_id.isnot(None), func.lower(Exercise.name).notin_(own)))
     if category and category != "All":
         query = query.filter(Exercise.category == category)
     if search:
@@ -652,13 +658,15 @@ def get_exercise(db: Session, exercise_id: int):
     return db.query(Exercise).filter(Exercise.id == exercise_id).first()
 
 def create_exercise(db: Session, exercise_in: ExerciseCreate, user: Optional[User] = None):
-    """A new exercise goes straight into the shared list. What the coach filled in becomes its
-    shared defaults, the starting point for every gym."""
+    """A new exercise goes straight into the shared list while that is open to coaches, else into
+    the coach's gym. What they filled in becomes its starting defaults. A questionnaire is always
+    the gym's own."""
     if user is not None:
         library.require_library_coach(user)
     payload = prepare_exercise_write(exercise_in.model_dump())
     exercise = Exercise(**payload)
     exercise.created_by = user.id if user is not None else None
+    exercise.gym_id = library.gym_for_new(user, exercise.category)
     db.add(exercise)
     db.flush()
     if "question" in (exercise.category or "").lower():
@@ -667,8 +675,8 @@ def create_exercise(db: Session, exercise_in: ExerciseCreate, user: Optional[Use
     db.refresh(exercise)
     return exercise
 
-def _exercise_name_taken(db: Session, name: str, ignore_id: int) -> bool:
-    return db.query(Exercise.id).filter(func.lower(Exercise.name) == name.lower(), Exercise.id != ignore_id).first() is not None
+def _exercise_name_taken(db: Session, name: str, ex: Exercise, gym_id: Optional[int]) -> bool:
+    return library.find_by_name(db, gym_id, name, ignore_id=ex.id) is not None
 
 
 def _write_identity(db: Session, user: User, ex: Exercise, raw: dict) -> None:
@@ -680,13 +688,15 @@ def _write_identity(db: Session, user: User, ex: Exercise, raw: dict) -> None:
             raise HTTPException(status_code=400, detail="Name the exercise")
         if name != ex.name:
             library.require_identity_edit(user, ex)
-            if _exercise_name_taken(db, name, ex.id):
+            if _exercise_name_taken(db, name, ex, user.gym_id):
                 raise HTTPException(status_code=400, detail="Exercise with this name already exists")
             ex.name = name
     if "category" in raw and raw["category"] is not None:
         category = canonical_category(raw["category"])
         if category != canonical_category(ex.category):
             library.require_identity_edit(user, ex)
+            if library.is_questionnaire(category) != library.is_questionnaire(ex.category):
+                raise HTTPException(status_code=400, detail="An exercise cannot become a questionnaire, or the other way round. Make a new one instead.")
             ex.category = category
             if category == "Notes":
                 ex.default_sets = 0
@@ -710,7 +720,7 @@ def update_exercise(db: Session, user: User, exercise_id: int, exercise_in: Exer
     """Save an exercise from the editor. The name and category go to the shared row (its creator
     or the app owner only). Defaults go to the layer `scope` names: the coach's own (the
     default), their gym's (gym admins), or the shared list's (the app owner)."""
-    ex = db.query(Exercise).filter(Exercise.id == exercise_id).first()
+    ex = library.find_visible(db, user, exercise_id)
     if not ex:
         return None
     raw = exercise_in.model_dump(exclude_unset=True)
@@ -757,13 +767,14 @@ def bulk_import_exercises(db: Session, user: User, rows: list, on_existing: str 
             skipped += 1
             continue
         seen.add(key)
-        existing = db.query(Exercise).filter(func.lower(Exercise.name) == key).first()
+        existing = library.find_by_name(db, user.gym_id, name)
         try:
             if existing is None:
                 payload = prepare_exercise_write(ExerciseCreate(name=name, **filled).model_dump())
                 payload["name"] = name[:255]
                 exercise = Exercise(**payload)
                 exercise.created_by = user.id
+                exercise.gym_id = library.gym_for_new(user, exercise.category)
                 db.add(exercise)
                 db.flush()
                 if "question" in (exercise.category or "").lower():
@@ -839,10 +850,10 @@ def _chain_member_ids(members) -> List[int]:
     return ids
 
 
-def _require_chain_exercises(db: Session, exercise_ids: List[int]) -> dict:
+def _require_chain_exercises(db: Session, user: User, exercise_ids: List[int]) -> dict:
     found = {
         row.id: row
-        for row in db.query(Exercise).filter(Exercise.id.in_(exercise_ids)).all()
+        for row in db.query(Exercise).filter(Exercise.id.in_(exercise_ids), library.visible_to(user.gym_id)).all()
     }
     missing = [exercise_id for exercise_id in exercise_ids if exercise_id not in found]
     if missing:
@@ -982,7 +993,7 @@ def create_chain(db: Session, user: User, chain_in: ChainWrite) -> ExerciseChain
     if _chain_name_taken(db, user.gym_id, name):
         raise HTTPException(status_code=400, detail="A chain with this name already exists")
     exercise_ids = _chain_member_ids(chain_in.members)
-    _require_chain_exercises(db, exercise_ids)
+    _require_chain_exercises(db, user, exercise_ids)
     chain = ExerciseChain(name=name, kind=kind, gym_id=user.gym_id, created_by=user.id)
     db.add(chain)
     db.flush()
@@ -1297,7 +1308,7 @@ def edit_chain(db: Session, user: User, chain_id: int, req: ChainEditRequest) ->
     if _chain_name_taken(db, user.gym_id, name, ignore_id=chain.id):
         raise HTTPException(status_code=400, detail="A chain with this name already exists")
     exercise_ids = _chain_member_ids(req.members)
-    found = _require_chain_exercises(db, exercise_ids)
+    found = _require_chain_exercises(db, user, exercise_ids)
     # Members a day gains take this coach's defaults, as they would placing the chain in Build.
     exercises = {row.id: row for row in library.resolve_for(db, user, list(found.values()))}
     update_template = source == "library" or scope == "everywhere"
@@ -1504,11 +1515,16 @@ def update_workout(db: Session, workout_id: int, workout_in: WorkoutUpdate):
     for field, val in update_data.items():
         setattr(w, field, val)
 
+    trained = recurring.is_training(w)
     if exercises_data is not None:
         _replace_workout_exercises(db, w, exercises_data)
 
     db.commit()
     db.refresh(w)
+    if not trained and recurring.is_training(w):
+        for row in w.assignments:
+            recurring.fill_day(db, row.calendar_id, row.scheduled_date, w, became_workout=True)
+        db.refresh(w)
     w.exercise_count = len(w.exercises)
     sync_group_day_to_members(db, w)
     db.refresh(w)
@@ -1651,6 +1667,16 @@ def _set_details(we, index: int) -> str:
     return json.dumps(extra) if extra else ""
 
 
+def latest_session(db: Session, workout_id: int, user_id: int) -> Optional[WorkoutSession]:
+    """What one athlete has logged on a workout, if they have opened it. Starts nothing."""
+    return db.query(WorkoutSession).options(
+        selectinload(WorkoutSession.set_logs),
+        selectinload(WorkoutSession.workout).options(workout_detail_loads()),
+    ).filter(
+        WorkoutSession.workout_id == workout_id, WorkoutSession.user_id == user_id,
+    ).order_by(WorkoutSession.completed.asc(), desc(WorkoutSession.start_time)).first()
+
+
 def get_or_create_active_session(db: Session, workout_id: int, user_id: Optional[int] = None):
     # Find uncompleted session for this workout and user
     query = db.query(WorkoutSession).filter(
@@ -1752,8 +1778,9 @@ def log_or_update_set(
 def get_session_details(db: Session, session_id: int):
     return db.query(WorkoutSession).filter(WorkoutSession.id == session_id).first()
 
-def get_recent_sessions(db: Session, limit: int = 20):
-    return db.query(WorkoutSession).order_by(desc(WorkoutSession.start_time)).limit(limit).all()
+def get_recent_sessions(db: Session, viewer: User, limit: int = 20):
+    ids = [u.id for u in access.visible_users(db, viewer)]
+    return db.query(WorkoutSession).filter(WorkoutSession.user_id.in_(ids)).order_by(desc(WorkoutSession.start_time)).limit(limit).all()
 
 def complete_session(db: Session, session_id: int, notes: str = ""):
     session = db.query(WorkoutSession).filter(WorkoutSession.id == session_id).first()
@@ -1916,7 +1943,7 @@ def reschedule_workout(db: Session, workout_id: int, new_calendar_date: str) -> 
     w.exercise_count = len(w.exercises)
     return w
 
-def get_calendar_workouts(db: Session, start_date: str, end_date: str, user_id: Optional[int] = None):
+def get_calendar_workouts(db: Session, start_date: str, end_date: str, user_id: Optional[int] = None, gym_id: Optional[int] = None):
     user = db.query(User).filter(User.id == user_id).first() if user_id else None
     has_assignments = db.query(WorkoutAssignment).count() > 0
 
@@ -1962,6 +1989,7 @@ def get_calendar_workouts(db: Session, start_date: str, end_date: str, user_id: 
 
     # Coach or unassigned athlete view
     workouts = db.query(Workout).filter(
+        Workout.gym_id == gym_id,
         Workout.calendar_date >= start_date,
         Workout.calendar_date <= end_date
     ).order_by(Workout.calendar_date.asc(), Workout.id.asc()).all()
@@ -1970,7 +1998,7 @@ def get_calendar_workouts(db: Session, start_date: str, end_date: str, user_id: 
         WorkoutAssignment.scheduled_date >= start_date,
         WorkoutAssignment.scheduled_date <= end_date
     )
-    assignments = assign_query.all()
+    assignments = [a for a in assign_query.all() if a.workout and a.workout.gym_id == gym_id]
     assigned_by_date = {}
     for a in assignments:
         d = a.scheduled_date
@@ -2025,8 +2053,8 @@ def get_calendar_workouts(db: Session, start_date: str, end_date: str, user_id: 
 
     return [{"date": d, "workouts": w_list} for d, w_list in sorted(calendar_map.items())]
 
-def get_programs_and_weeks(db: Session):
-    rows = db.query(Workout.program_name, Workout.week_number).distinct().all()
+def get_programs_and_weeks(db: Session, gym_id: Optional[int]):
+    rows = db.query(Workout.program_name, Workout.week_number).filter(Workout.gym_id == gym_id).distinct().all()
     programs = {}
     for prog, wk in rows:
         prog_name = prog or "General"
@@ -2372,11 +2400,16 @@ def create_assignment(db: Session, assign_in: WorkoutAssignmentCreate):
         workout = get_workout(db, assign.workout_id)
         write_group_day_onto_members(db, group, workout, assign.scheduled_date, assign.assigned_by_coach_id)
         db.refresh(assign)
+    if assign.calendar_id and recurring.fill_day(db, assign.calendar_id, assign.scheduled_date, get_workout(db, assign.workout_id)):
+        db.refresh(assign)
     return _label_assignment(assign)
 
-def assign_program(db: Session, req) -> dict:
+def assign_program(db: Session, req, gym_id: Optional[int] = None) -> dict:
     """Bulk-apply every dated workout in a program to one client or one team."""
-    query = db.query(Workout).filter(Workout.program_name == req.program_name)
+    query = db.query(Workout).filter(
+        Workout.program_name == req.program_name,
+        or_(Workout.gym_id.is_(None), Workout.gym_id == gym_id),
+    )
     if req.week_number:
         query = query.filter(Workout.week_number == req.week_number)
     workouts = query.order_by(Workout.calendar_date.asc(), Workout.id.asc()).all()
@@ -2440,6 +2473,33 @@ def scrub_visible_brand(db: Session):
     if changed:
         db.commit()
 
+def manages_assignment(db: Session, viewer: User, row: WorkoutAssignment) -> bool:
+    """Whether this coach or admin programs whoever the row is for."""
+    if not viewer.gym_id or not _staff_user(viewer):
+        return False
+    if row.calendar_id:
+        return calendar_visible(db, viewer, get_calendar(db, row.calendar_id))
+    if row.user_id:
+        return access.can_see_user(db, viewer, get_user(db, row.user_id))
+    group = get_group(db, row.group_id) if row.group_id else None
+    return bool(group and group.gym_id == viewer.gym_id and (access.is_admin(viewer) or group.coach_id == viewer.id))
+
+
+def require_managed_workout(db: Session, viewer: User, workout_id: int) -> Workout:
+    """The workout, if this coach may change it: a gym admin, whoever wrote it, or a coach who
+    programs someone it is scheduled for."""
+    workout = db.query(Workout).filter(Workout.id == workout_id).first()
+    if not workout:
+        raise HTTPException(status_code=404, detail="Workout not found")
+    allowed = False
+    if viewer.gym_id and _staff_user(viewer) and workout.gym_id in (None, viewer.gym_id):
+        mine = workout.gym_id == viewer.gym_id and (access.is_admin(viewer) or workout.created_by_coach_id == viewer.id)
+        allowed = mine or any(manages_assignment(db, viewer, row) for row in workout.assignments)
+    if not allowed:
+        raise HTTPException(status_code=403, detail="You cannot change that workout.")
+    return workout
+
+
 def delete_assignment(db: Session, assignment_id: int):
     assign = db.query(WorkoutAssignment).filter(WorkoutAssignment.id == assignment_id).first()
     if not assign:
@@ -2463,7 +2523,7 @@ def get_coach_compliance_report(db: Session, date_str: str, viewer: Optional[Use
     for s in students:
         assignment = assignment_for_student_on_date(db, s, date_str)
         workout = assignment.workout if assignment else None
-        if not workout:
+        if not workout or recurring.questions_only(workout):
             continue
 
         total_prescribed = sum([we.prescribed_sets for we in workout.exercises])
@@ -2752,7 +2812,7 @@ def _seed_demo_gym(db: Session):
             WorkoutAssignment.scheduled_date == "2026-10-15"
         ).first()
         if not already:
-            exercise = db.query(Exercise).filter(Exercise.name == "Back Squat").first()
+            exercise = db.query(Exercise).filter(Exercise.name == "Back Squat", Exercise.gym_id.is_(None)).first()
             if not exercise:
                 exercise = Exercise(name="Back Squat", category="Strength")
                 db.add(exercise)
@@ -3465,14 +3525,18 @@ def calendar_payload(
     calendar: Calendar,
     athletes: Optional[List[User]] = None,
     days: Optional[int] = None,
+    repeats: Optional[List[dict]] = None,
 ) -> dict:
-    """A calendar for the app. list_calendars passes athletes and days it already counted."""
+    """A calendar for the app. list_calendars passes what it already read for all of them."""
+    if repeats is None:
+        repeats = recurring.for_calendars(db, [calendar.id]).get(calendar.id, [])
     if athletes is None:
         athletes = calendar_athletes(db, calendar.id)
     if days is None:
         days = db.query(WorkoutAssignment.scheduled_date).filter(
             WorkoutAssignment.calendar_id == calendar.id,
             WorkoutAssignment.scheduled_date != "",
+            WorkoutAssignment.workout_id.notin_(recurring.questions_only_ids()),
         ).distinct().count()
     return {
         "id": calendar.id,
@@ -3483,6 +3547,7 @@ def calendar_payload(
         "athlete_names": [u.name for u in athletes],
         "athlete_count": len(athletes),
         "programmed_days": days,
+        "recurring": repeats,
     }
 
 
@@ -3503,9 +3568,11 @@ def list_calendars(db: Session, viewer: User) -> List[dict]:
         ).filter(
             WorkoutAssignment.calendar_id.in_(ids),
             WorkoutAssignment.scheduled_date != "",
+            WorkoutAssignment.workout_id.notin_(recurring.questions_only_ids()),
         ).group_by(WorkoutAssignment.calendar_id).all())
+    repeats = recurring.for_calendars(db, ids)
     return [
-        calendar_payload(db, c, followers.get(c.id, []), days.get(c.id, 0))
+        calendar_payload(db, c, followers.get(c.id, []), days.get(c.id, 0), repeats.get(c.id, []))
         for c in rows
         if calendar_visible(db, viewer, c, athlete_ids, followers.get(c.id, []))
     ]
@@ -3569,6 +3636,7 @@ def delete_calendar(db: Session, viewer: User, calendar_id: int) -> None:
     db.query(WeekNote).filter(WeekNote.calendar_id == calendar.id).delete(synchronize_session="fetch")
     db.query(Phase).filter(Phase.calendar_id == calendar.id).delete(synchronize_session="fetch")
     db.query(WorkoutAssignment).filter(WorkoutAssignment.calendar_id == calendar.id).delete(synchronize_session="fetch")
+    recurring.forget(db, [calendar.id])
     db.delete(calendar)
     db.commit()
 
@@ -3868,18 +3936,55 @@ def canonical_question_type(value: str) -> str:
     return ""
 
 
-def list_questions(db: Session) -> List[Question]:
-    return db.query(Question).order_by(Question.id.asc()).all()
+SCALE_LOWEST, SCALE_HIGHEST = -1000, 1000
+QUESTION_NOTE_MAX = 500
 
 
-def _question_fields(body) -> dict:
+def list_questions(db: Session, viewer: User) -> List[Question]:
+    """The questions this gym's coaches have written. No other gym's are ever shown."""
+    if not viewer.gym_id:
+        return []
+    return db.query(Question).filter(Question.gym_id == viewer.gym_id).order_by(Question.id.asc()).all()
+
+
+def _question_fields(body, row: Optional[Question] = None) -> dict:
+    """The question as it will be saved. What the request leaves out keeps the row's value."""
+    def given(name, default):
+        value = getattr(body, name, None)
+        if value is not None:
+            return value
+        return getattr(row, name) if row is not None else default
+
     text = " ".join((body.text or "").split())
     kind = canonical_question_type(body.answer_type)
     if not text:
         raise HTTPException(status_code=400, detail="Write the question.")
     if not kind:
-        raise HTTPException(status_code=400, detail="An answer is a 1-10 scale, yes or no, or free text.")
-    return {"text": text[:500], "answer_type": kind}
+        raise HTTPException(status_code=400, detail="An answer is a scale, yes or no, or free text.")
+    fields = {
+        "text": text[:500],
+        "answer_type": kind,
+        "note": str(given("note", "")).strip()[:QUESTION_NOTE_MAX],
+        "scale_min": 1,
+        "scale_max": 10,
+        "scale_low": "",
+        "scale_high": "",
+        # A scale or a yes/no is always answered; a written answer may be optional.
+        "required": bool(given("required", True)) if kind == "text" else True,
+    }
+    if kind == "scale":
+        low, high = int(given("scale_min", 1)), int(given("scale_max", 10))
+        if low < SCALE_LOWEST or high > SCALE_HIGHEST:
+            raise HTTPException(status_code=400, detail=f"A scale stays between {SCALE_LOWEST} and {SCALE_HIGHEST}.")
+        if low >= high:
+            raise HTTPException(status_code=400, detail="The scale's highest number must be above its lowest.")
+        fields.update(
+            scale_min=low,
+            scale_max=high,
+            scale_low=str(given("scale_low", "")).strip()[:60],
+            scale_high=str(given("scale_high", "")).strip()[:60],
+        )
+    return fields
 
 
 def _require_staff(viewer: User, what: str) -> None:
@@ -3889,25 +3994,32 @@ def _require_staff(viewer: User, what: str) -> None:
 
 def create_question(db: Session, viewer: User, body) -> Question:
     _require_staff(viewer, "write questions")
+    access.require_gym(viewer)
     fields = _question_fields(body)
-    same = db.query(Question).filter(
-        func.lower(Question.text) == fields["text"].lower(), Question.answer_type == fields["answer_type"]
-    ).first()
-    if same:
-        return same
-    row = Question(created_by=viewer.id, **fields)
+    # Asking for a question the gym already has, answered the same way, gives that one back.
+    for same in db.query(Question).filter(
+        Question.gym_id == viewer.gym_id, func.lower(Question.text) == fields["text"].lower()
+    ).order_by(Question.id.asc()).all():
+        if all(getattr(same, key) == value for key, value in fields.items() if key != "text"):
+            return same
+    row = Question(gym_id=viewer.gym_id, created_by=viewer.id, **fields)
     db.add(row)
     db.commit()
     db.refresh(row)
     return row
 
 
-def update_question(db: Session, viewer: User, question_id: int, body) -> Question:
-    _require_staff(viewer, "edit questions")
-    row = db.query(Question).filter(Question.id == question_id).first()
+def _gym_question(db: Session, viewer: User, question_id: int) -> Question:
+    row = db.query(Question).filter(Question.id == question_id, Question.gym_id == viewer.gym_id).first() if viewer.gym_id else None
     if not row:
         raise HTTPException(status_code=404, detail="Question not found.")
-    for key, value in _question_fields(body).items():
+    return row
+
+
+def update_question(db: Session, viewer: User, question_id: int, body) -> Question:
+    _require_staff(viewer, "edit questions")
+    row = _gym_question(db, viewer, question_id)
+    for key, value in _question_fields(body, row).items():
         setattr(row, key, value)
     db.commit()
     db.refresh(row)
@@ -3920,9 +4032,7 @@ def question_use(db: Session, question_id: int) -> int:
 
 def delete_question(db: Session, viewer: User, question_id: int) -> None:
     _require_staff(viewer, "delete questions")
-    row = db.query(Question).filter(Question.id == question_id).first()
-    if not row:
-        raise HTTPException(status_code=404, detail="Question not found.")
+    row = _gym_question(db, viewer, question_id)
     used = question_use(db, question_id)
     if used:
         raise HTTPException(
@@ -3933,13 +4043,13 @@ def delete_question(db: Session, viewer: User, question_id: int) -> None:
     db.commit()
 
 
-def _questionnaire_questions(db: Session, question_ids) -> List[int]:
+def _questionnaire_questions(db: Session, viewer: User, question_ids) -> List[int]:
     ids = [int(qid) for qid in (question_ids or [])]
     if not ids:
         raise HTTPException(status_code=400, detail="Add a question to the questionnaire.")
     if len(set(ids)) != len(ids):
         raise HTTPException(status_code=400, detail="A questionnaire asks each question once.")
-    found = {row.id for row in db.query(Question.id).filter(Question.id.in_(ids)).all()}
+    found = {row.id for row in db.query(Question.id).filter(Question.id.in_(ids), Question.gym_id == viewer.gym_id).all()}
     if any(qid not in found for qid in ids):
         raise HTTPException(status_code=400, detail="Questionnaires are built from questions you have created.")
     return ids
@@ -3954,13 +4064,14 @@ def _set_questionnaire_items(db: Session, exercise: Exercise, ids: List[int]) ->
 
 def create_questionnaire(db: Session, viewer: User, body) -> Exercise:
     _require_staff(viewer, "build questionnaires")
+    access.require_gym(viewer)
     name = (body.name or "").strip()
     if not name:
         raise HTTPException(status_code=400, detail="Name the questionnaire.")
-    if db.query(Exercise).filter(Exercise.name.ilike(name)).first():
+    if library.find_by_name(db, viewer.gym_id, name):
         raise HTTPException(status_code=400, detail="Something in the library already has that name.")
-    ids = _questionnaire_questions(db, body.question_ids)
-    exercise = Exercise(name=name, category="Questionnaire", default_sets=1, default_reps="1", completion_only=False, created_by=viewer.id)
+    ids = _questionnaire_questions(db, viewer, body.question_ids)
+    exercise = Exercise(name=name, gym_id=viewer.gym_id, category="Questionnaire", default_sets=1, default_reps="1", completion_only=False, created_by=viewer.id)
     db.add(exercise)
     db.flush()
     _set_questionnaire_items(db, exercise, ids)
@@ -3971,17 +4082,17 @@ def create_questionnaire(db: Session, viewer: User, body) -> Exercise:
 
 def update_questionnaire(db: Session, viewer: User, exercise_id: int, body) -> Exercise:
     _require_staff(viewer, "build questionnaires")
-    exercise = db.query(Exercise).filter(Exercise.id == exercise_id).first()
+    exercise = db.query(Exercise).filter(Exercise.id == exercise_id, Exercise.gym_id == viewer.gym_id).first() if viewer.gym_id else None
     if not exercise or "question" not in (exercise.category or "").lower():
         raise HTTPException(status_code=404, detail="Questionnaire not found.")
     name = (body.name or "").strip()
     if not name:
         raise HTTPException(status_code=400, detail="Name the questionnaire.")
-    if db.query(Exercise).filter(Exercise.name.ilike(name), Exercise.id != exercise.id).first():
+    if library.find_by_name(db, viewer.gym_id, name, ignore_id=exercise.id):
         raise HTTPException(status_code=400, detail="Something in the library already has that name.")
     if name != exercise.name:
         library.require_identity_edit(viewer, exercise)
-    ids = _questionnaire_questions(db, body.question_ids)
+    ids = _questionnaire_questions(db, viewer, body.question_ids)
     exercise.name = name
     _set_questionnaire_items(db, exercise, ids)
     db.commit()
@@ -3996,9 +4107,12 @@ def _seed_questionnaire_items(db: Session, exercise: Exercise) -> None:
     seen = set()
     index = 0
     for text, kind in wanted:
-        question = db.query(Question).filter(Question.text == text, Question.answer_type == kind).first()
+        question = db.query(Question).filter(
+            Question.text == text, Question.answer_type == kind,
+            Question.gym_id == exercise.gym_id if exercise.gym_id else Question.gym_id.is_(None),
+        ).first()
         if not question:
-            question = Question(text=text, answer_type=kind)
+            question = Question(text=text, answer_type=kind, gym_id=exercise.gym_id)
             db.add(question)
             db.flush()
         if question.id in seen:
@@ -4189,7 +4303,7 @@ def _hide_chain_row(db: Session, user: User, chain_id: int) -> None:
 def hide_exercise_for_coach(db: Session, user: User, exercise_id: int) -> dict:
     """Hide an exercise in this coach's library only. Days that already use it keep it."""
     _require_library_coach(user)
-    exercise = db.query(Exercise).filter(Exercise.id == exercise_id).first()
+    exercise = library.find_visible(db, user, exercise_id)
     if not exercise:
         raise HTTPException(status_code=404, detail="Exercise not found.")
     _hide_exercise_row(db, user, exercise_id)
@@ -4368,10 +4482,12 @@ def remove_exercise_from_programming(db: Session, coach: User, exercise_id: int)
     """Take an exercise off every day in this coach's programming, past and future, with the
     sets athletes logged on it. PRs stay, and so does the shared exercise: other coaches keep it."""
     _require_library_coach(coach)
-    exercise = db.query(Exercise).filter(Exercise.id == exercise_id).first()
+    exercise = library.find_visible(db, coach, exercise_id)
     if not exercise:
         raise HTTPException(status_code=404, detail="Exercise not found.")
     result = _remove_from_programming(db, coach, WorkoutExercise.exercise_id == exercise_id)
+    if library.is_questionnaire(exercise.category):
+        recurring.forget(db, [row["id"] for row in list_calendars(db, coach)], exercise_id)
     _hide_exercise_row(db, coach, exercise_id)
     db.commit()
     return result
@@ -4441,7 +4557,7 @@ def get_gym_activity(db: Session, viewer: User) -> dict:
         if s.user_id in tonnage_by_user:
             tonnage_by_user[s.user_id] += s_tonnage
             sets_by_user[s.user_id] += s_sets
-            if s.completed or s_sets > 0:
+            if (s.completed or s_sets > 0) and not recurring.questions_only(w):
                 completed_sessions_by_user[s.user_id] += 1
         session_items.append({
             "id": s.id,
@@ -4491,7 +4607,7 @@ def get_gym_activity(db: Session, viewer: User) -> dict:
         "sessions": session_items,
         "leaderboard": leaderboard,
         "kpis": {
-            "programmed_days": len(assignments),
+            "programmed_days": sum(1 for a in assignments if not recurring.questions_only(a.workout)),
             "total_exercises": total_ex,
             "total_athletes": len(athletes),
             "completed_sessions": sum(completed_sessions_by_user.values()),
@@ -4689,9 +4805,9 @@ def gym_context(db: Session, user: User) -> dict:
 def assign_workout_to_athlete(db: Session, coach: User, athlete_id: int, title: str, scheduled_date: str, exercise_name: str, sets: int, reps: str, weight: str, notes: str):
     athlete = get_user(db, athlete_id)
     access.assert_own_athlete(db, coach, athlete)
-    exercise = db.query(Exercise).filter(Exercise.name == exercise_name).first()
+    exercise = library.find_by_name(db, coach.gym_id, exercise_name)
     if not exercise:
-        exercise = Exercise(name=exercise_name, category="Strength")
+        exercise = Exercise(name=exercise_name, category="Strength", gym_id=library.gym_for_new(coach, "Strength"))
         db.add(exercise)
         db.flush()
     workout = Workout(

@@ -145,6 +145,7 @@ jobs:
             CRON_SECRET=${{ secrets.CRON_SECRET }}
             JWT_SECRET=${{ secrets.JWT_SECRET }}
             SUPER_ADMIN_EMAILS=${{ vars.SUPER_ADMIN_EMAILS }}
+            SHARED_LIBRARY_OPEN=${{ vars.SHARED_LIBRARY_OPEN }}
             OPENAI_API_KEY=${{ secrets.OPENAI_API_KEY }}
             OPENAI_MODEL=${{ vars.OPENAI_MODEL }}
             AI_DRAFTS_PER_DAY=${{ vars.AI_DRAFTS_PER_DAY }}

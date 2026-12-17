@@ -76,11 +76,24 @@ class ExerciseUpdate(BaseModel):
 class QuestionWrite(BaseModel):
     text: str
     answer_type: str = "scale"
+    # Left out of an edit, each of these keeps what the question has.
+    note: Optional[str] = None
+    scale_min: Optional[int] = None
+    scale_max: Optional[int] = None
+    scale_low: Optional[str] = None
+    scale_high: Optional[str] = None
+    required: Optional[bool] = None
 
 class QuestionResponse(BaseModel):
     id: int
     text: str
     answer_type: str = "scale"
+    note: str = ""
+    scale_min: int = 1
+    scale_max: int = 10
+    scale_low: str = ""
+    scale_high: str = ""
+    required: bool = True
     model_config = ConfigDict(from_attributes=True)
 
 class QuestionnaireWrite(BaseModel):
@@ -91,6 +104,8 @@ class ExerciseResponse(ExerciseBase):
     id: int
     created_at: datetime
     created_by: Optional[int] = None
+    # Set when only this gym has it. Empty: it is in the shared list.
+    gym_id: Optional[int] = None
     questions: List[QuestionResponse] = []
     # Where each default this coach sees comes from: "coach" (their own) or "gym". Absent = the shared list.
     sources: Dict[str, str] = {}
@@ -712,6 +727,29 @@ class CalendarUpdate(BaseModel):
     name: Optional[str] = None
     athlete_ids: Optional[List[int]] = None  # replaces who follows the calendar
 
+class RecurringWrite(BaseModel):
+    exercise_id: int
+    frequency: str
+    weekday: Optional[int] = None  # weekly only: 0 is Sunday
+    start_date: str
+    end_date: str
+    placement: str = "start"
+    require_response: bool = True
+    today: Optional[str] = None  # the coach's own date
+
+class RecurringResponse(BaseModel):
+    id: int
+    calendar_id: int
+    exercise_id: int
+    name: str = ""
+    frequency: str
+    weekday: Optional[int] = None
+    start_date: str
+    end_date: str
+    placement: str
+    require_response: bool
+    days: Optional[int] = None  # how many days a change just put it on
+
 class CalendarResponse(BaseModel):
     id: int
     name: str
@@ -721,6 +759,7 @@ class CalendarResponse(BaseModel):
     athlete_names: List[str] = []
     athlete_count: int = 0
     programmed_days: int = 0
+    recurring: List[RecurringResponse] = []
 
 class GymTeam(BaseModel):
     id: int

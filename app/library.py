@@ -1,6 +1,7 @@
 """The exercise library across gyms.
 
-There is one shared list of exercises. Each exercise's defaults come in three layers, and each
+There is one shared list of exercises. A row with a gym_id is that gym's alone: every
+questionnaire, and, once SHARED_LIBRARY_OPEN is turned off, each exercise a coach adds. Each exercise's defaults come in three layers, and each
 value is worked out on its own: the coach's own value, else their gym's (set by a gym admin), else
 the shared list's. So a coach who changes only reps keeps following the gym's rest, and an admin's
 later change to rest still reaches them.
@@ -14,7 +15,7 @@ change it; anyone else can save a copy under a new name.
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from fastapi import HTTPException
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, object_session
 
 from app import access
@@ -73,12 +74,75 @@ def require_library_coach(user: User) -> None:
 
 
 def can_edit_identity(user: Optional[User], exercise: Exercise) -> bool:
-    """The name and category: the coach who added the exercise, or the app owner."""
+    """The name and category: the coach who added the exercise, or the app owner. One that is a
+    gym's own also takes its admins, and any of its coaches when nobody is down as adding it."""
     if not user:
         return False
+    mine = exercise.created_by is not None and exercise.created_by == user.id
+    if exercise.gym_id is not None:
+        if exercise.gym_id != user.gym_id:
+            return False
+        return mine or access.is_admin(user) or (exercise.created_by is None and _staff(user))
     if is_super_admin(user):
         return True
-    return exercise.created_by is not None and exercise.created_by == user.id
+    return mine and settings.SHARED_LIBRARY_OPEN
+
+
+# --------------------------------------------------------------------------- whose library it is in
+
+def is_questionnaire(category: Optional[str]) -> bool:
+    return "question" in (category or "").lower()
+
+
+def visible_to(gym_id: Optional[int]):
+    """The rows a gym's library holds: the shared list and its own."""
+    if not gym_id:
+        return Exercise.gym_id.is_(None)
+    return or_(Exercise.gym_id.is_(None), Exercise.gym_id == gym_id)
+
+
+def gym_for_new(user: Optional[User], category: Optional[str]) -> Optional[int]:
+    """Where a new entry goes: a gym's id, or None for the shared list."""
+    if user is None:
+        return None
+    if is_questionnaire(category):
+        return user.gym_id
+    if settings.SHARED_LIBRARY_OPEN or is_super_admin(user):
+        return None
+    return user.gym_id
+
+
+def find_by_name(db: Session, gym_id: Optional[int], name: str, ignore_id: Optional[int] = None) -> Optional[Exercise]:
+    """The entry this gym knows by a name. Its own comes before a shared one."""
+    query = db.query(Exercise).filter(func.lower(Exercise.name) == (name or "").strip().lower(), visible_to(gym_id))
+    if ignore_id is not None:
+        query = query.filter(Exercise.id != ignore_id)
+    return query.order_by(Exercise.gym_id.is_(None)).first()
+
+
+def find_visible(db: Session, user: User, exercise_id: int) -> Optional[Exercise]:
+    """An entry by id, or None when it is another gym's."""
+    return db.query(Exercise).filter(Exercise.id == exercise_id, visible_to(user.gym_id)).first()
+
+
+def check_placeable(db: Session, user: User, items, workout: Optional[Workout] = None) -> None:
+    """A day takes only what is in the coach's library. What the day already holds may stay. A
+    page opened before questionnaires were split by gym still names the old row, so one of
+    another gym's is swapped for this gym's of the same name."""
+    ids = {item.exercise_id for item in items or []}
+    if not ids:
+        return
+    rows = db.query(Exercise.id, Exercise.name, Exercise.gym_id).filter(Exercise.id.in_(ids)).all()
+    held = {we.exercise_id for we in workout.exercises} if workout is not None else set()
+    for row in rows:
+        if row.gym_id in (None, user.gym_id) or row.id in held:
+            continue
+        own = find_by_name(db, user.gym_id, row.name)
+        if own is None:
+            raise HTTPException(status_code=400, detail="That questionnaire or exercise is not in your library. Reload the page and try again.")
+        for item in items:
+            if item.exercise_id == row.id:
+                item.exercise_id = own.id
 
 
 def require_identity_edit(user: User, exercise: Exercise) -> None:
