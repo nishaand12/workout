@@ -242,12 +242,12 @@ const noteCard = lib.previewSheet(items[1], { done: false });
 assert.ok(!noteCard.includes("Complete"));
 assert.ok(noteCard.includes("Read me"));
 const circuitCard = lib.previewSheet(items[2], { done: false });
-assert.equal((circuitCard.match(/Complete/g) || []).length, 1);
+assert.ok(circuitCard.includes("Not done yet") && !circuitCard.includes("<button"));
 const flyCard = lib.previewSheet(items[3], { done: false });
 assert.ok(flyCard.includes("REST/REP"));
 assert.ok(flyCard.includes("DISTANCE"));
 assert.ok(flyCard.includes("RIR"));
-assert.ok(flyCard.includes("Complete"));
+assert.ok(flyCard.includes("Not done yet") && !flyCard.includes("<button"));
 
 state.role = "athlete";
 state.entryItem = items[3].id;

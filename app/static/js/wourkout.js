@@ -109,16 +109,49 @@ const QUESTIONS = [
 const SPRINT_DETAIL = "Complete 1 round - Light Skip - 20 meters\nSide Shuffle - 20 meters\nLight Skip - 20 meters\nKaraokes - 20 meters\nBackwards Run - 20 meters\nAcceleration - 20-30 meters";
 const MOBILITY_DETAIL = "5 reps - Inchworm\n10 reps - Alt. Calf raises\nKnee Extension Isometric - 4x35s Dynamic Mobility (lower)";
 
-// A question is { id, text, type }. type is scale (1-10), yes_no, or text. Days saved before
+// A question is { id, text, type, note, min, max, low, high, required }. type is scale, yes_no, or
+// text. min to max is a scale's range, low and high what its ends mean. Days saved before
 // questions had answers hold plain strings: those read as prompts with nothing to answer.
-const ANSWER_TYPES = [["scale", "1-10 scale"], ["yes_no", "Yes / No"], ["text", "Free text"]];
-function answerTypeLabel(type) {
+const ANSWER_TYPES = [["scale", "Scale"], ["yes_no", "Yes / No"], ["text", "Free text"]];
+// A scale up to this many numbers is a row of buttons. A longer one is a box to type in.
+const SCALE_BUTTONS_MAX = 21;
+const SCALE_LOWEST = -1000;
+const SCALE_HIGHEST = 1000;
+function scaleRange(q) {
+  const low = parseInt(q && (q.min != null ? q.min : q.scale_min), 10);
+  const high = parseInt(q && (q.max != null ? q.max : q.scale_max), 10);
+  return !isNaN(low) && !isNaN(high) && high > low ? [low, high] : [1, 10];
+}
+function answerLabel(q) {
+  const type = (q && (q.type || q.answer_type)) || "";
+  if (type === "scale") {
+    const [low, high] = scaleRange(q);
+    return (low < 0 ? low + " to " + high : low + "-" + high) + " scale";
+  }
   const row = ANSWER_TYPES.find((entry) => entry[0] === type);
-  return row ? row[1] : "";
+  if (!row) return "";
+  return type === "text" && q.required === false ? row[1] + ", optional" : row[1];
+}
+function questionLine(q, index) {
+  return `<div class="q">${index + 1}. ${esc(q.text)}${q.type ? ` <span class="q-kind">${esc(answerLabel(q))}</span>` : ""}${q.note ? `<div class="q-note">${esc(q.note)}</div>` : ""}</div>`;
+}
+// A question as the server sends it, with every setting filled in: what the editors hold.
+function questionRow(q) {
+  const [low, high] = scaleRange(q);
+  return {
+    id: q.id, text: q.text, answer_type: q.answer_type, note: q.note || "", scale_min: low, scale_max: high,
+    scale_low: q.scale_low || "", scale_high: q.scale_high || "", required: q.required !== false
+  };
 }
 function questionObjects(list) {
   return (list || []).map((q) => {
-    if (q && typeof q === "object") return { id: q.id || null, text: String(q.text || ""), type: q.answer_type || q.type || "" };
+    if (q && typeof q === "object") {
+      const [min, max] = scaleRange(q);
+      return {
+        id: q.id || null, text: String(q.text || ""), type: q.answer_type || q.type || "", note: String(q.note || ""), min, max,
+        low: String(q.low || q.scale_low || ""), high: String(q.high || q.scale_high || ""), required: q.required !== false
+      };
+    }
     return { id: null, text: String(q == null ? "" : q), type: "" };
   }).filter((q) => q.text);
 }
@@ -548,8 +581,8 @@ function entryPerson() {
     || buildAthletes().find((a) => a.id === state.entryAthlete && !a.isGroup)
     || null;
 }
-function entryUnit() {
-  const person = entryPerson();
+function entryUnit(who) {
+  const person = who || entryPerson();
   return normalizeUnit(person && person.load_unit);
 }
 function displayUnit() {
@@ -558,8 +591,8 @@ function displayUnit() {
   if (!person || person.id === "none" || (person.isCalendar && !person.serverId)) return "";
   return normalizeUnit(person.load_unit);
 }
-function entryDistanceUnit() {
-  const person = entryPerson();
+function entryDistanceUnit(who) {
+  const person = who || entryPerson();
   return normalizeDistanceUnit(person && person.distance_unit);
 }
 function displayDistanceUnit() {
@@ -750,6 +783,85 @@ function renderWaiting() {
   if (!render.waiting || render.busy) return;
   renderSoon();
 }
+// Redrawing a page someone is logging on.
+//
+// Swapping the whole page out destroys the box being typed in. On an iPhone that happens just as
+// the keyboard closes: the page is briefly empty, Safari loses its place in it, and the arrows
+// above the keyboard have no next box to go to. So a redraw of the same page changes only what is
+// different and leaves every box, and the scroll, where it was.
+function nodeKey(node) {
+  if (node.nodeType !== 1) return "";
+  return node.id || node.getAttribute("data-key") || node.getAttribute("data-focus") || "";
+}
+function sameNode(a, b) {
+  return a.nodeType === b.nodeType && a.nodeName === b.nodeName && nodeKey(a) === nodeKey(b);
+}
+function patchChildren(from, to) {
+  let a = from.firstChild;
+  let b = to.firstChild;
+  while (b) {
+    const nextB = b.nextSibling;
+    if (a && sameNode(a, b)) {
+      const nextA = a.nextSibling;
+      patchNode(a, b);
+      a = nextA;
+    } else {
+      const key = nodeKey(b);
+      let moved = null;
+      for (let n = a; key && n && !moved; n = n.nextSibling) if (sameNode(n, b)) moved = n;
+      if (moved) {
+        from.insertBefore(moved, a);
+        patchNode(moved, b);
+      } else {
+        from.insertBefore(b, a);
+      }
+    }
+    b = nextB;
+  }
+  while (a) {
+    const nextA = a.nextSibling;
+    from.removeChild(a);
+    a = nextA;
+  }
+}
+function patchNode(a, b) {
+  if (a.nodeType !== 1) {
+    if (a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue;
+    return;
+  }
+  const tag = a.nodeName;
+  const wasDefault = a.defaultValue;
+  Array.from(a.attributes).forEach((at) => { if (!b.hasAttribute(at.name)) a.removeAttribute(at.name); });
+  Array.from(b.attributes).forEach((at) => { if (a.getAttribute(at.name) !== at.value) a.setAttribute(at.name, at.value); });
+  if (tag === "TEXTAREA") {
+    if (wasDefault !== b.defaultValue) a.defaultValue = b.defaultValue;
+  } else {
+    patchChildren(a, b);
+  }
+  if (tag === "INPUT" && (a.type === "checkbox" || a.type === "radio")) {
+    a.checked = b.checked;
+  } else if (tag === "SELECT" || tag === "TEXTAREA" || (tag === "INPUT" && a.type !== "file")) {
+    if (a.value === b.value) return;
+    // What is being typed stays. So does a message not sent yet, which only its own box holds.
+    if (a === document.activeElement && a.dataset.keep != null) return;
+    if (a.dataset.draft != null && wasDefault === b.defaultValue) return;
+    const start = a === document.activeElement ? a.selectionStart : null;
+    a.value = b.value;
+    if (start != null) { try { a.setSelectionRange(start, start); } catch (e) { /* not a text box */ } }
+  }
+}
+function drawPage(root, markup) {
+  const page = [state.role, state.view, state.entryAthlete || ""].join("|");
+  const logging = state.view === "entry" || state.role === "athlete";
+  if (logging && drawPage.page === page && root.firstChild) {
+    const next = document.createElement("div");
+    next.innerHTML = markup;
+    patchChildren(root, next);
+  } else {
+    root.innerHTML = markup;
+  }
+  drawPage.page = page;
+}
 const composing = { el: null };
 function render() {
   const root = document.getElementById("app");
@@ -777,16 +889,19 @@ function render() {
   document.querySelectorAll("body > .search-pop").forEach((el) => el.remove());
   if (!state.auth || !state.auth.isAuthenticated) {
     root.className = "light";
+    drawPage.page = "";
     root.innerHTML = renderLoginGate() + (state.toast ? `<div class="toast">${esc(state.toast)}</div>` : "") + modalHtml();
     return;
   }
   if (state.auth.returnToApp && state.auth.user && !state.auth.user.needs_onboarding) {
     root.className = "light";
+    drawPage.page = "";
     root.innerHTML = appSignInDoneHtml();
     return;
   }
   if (state.auth.user && state.auth.user.needs_onboarding) {
     root.className = "light";
+    drawPage.page = "";
     root.innerHTML = renderCodeGate() + (state.toast ? `<div class="toast">${esc(state.toast)}</div>` : "") + modalHtml();
     return;
   }
@@ -800,7 +915,7 @@ function render() {
   const calTop = () => { const cal = document.querySelector(".build-cal"); return cal ? cal.scrollTop : 0; };
   let placedAt = 0;
   try {
-    root.innerHTML = nav() + '<div class="shell">' + body() + "</div>" + toastHtml + modalHtml();
+    drawPage(root, nav() + '<div class="shell">' + body() + "</div>" + toastHtml + modalHtml());
     // The notes boxes take their heights before anything is measured against the calendar.
     if (state.view === "build") fitNoteBoxes();
     // The calendar's scroll comes back first. The new page starts at the top, and a box placed
@@ -824,7 +939,9 @@ function render() {
       const el = document.querySelector(`[data-focus="${focusKey}"]`);
       if (el) {
         if (!pending && keptValue != null && el.dataset && el.dataset.keep != null && el.value !== keptValue) el.value = keptValue;
-        el.focus();
+        // A box that only has its focus handed back is already where the person left it.
+        if (pending) el.focus();
+        else if (el !== document.activeElement) el.focus({ preventScroll: true });
         if (!pending && selStart != null && el.setSelectionRange) {
           try { el.setSelectionRange(selStart, selEnd == null ? selStart : selEnd); } catch (e) { /* ignore */ }
         }
@@ -1163,6 +1280,7 @@ function itemNotes(it) {
     } else if (it.trackReps === false && !it.trackTime && !it.trackDistance) flags.push("noTrackReps");
   }
   if (it.trackVolume) flags.push("trackVolume");
+  if (it.type === "questionnaire" && it.requireResponse) flags.push("requireResponse");
   if (dosed && it.perSide) flags.push("perSide");
   if (it.type === "rest") flags.push("rest");
   if (it.type === "circuit" && it.completionOnly === false) flags.push("noCompletionOnly");
@@ -1266,6 +1384,7 @@ function workoutToDayItems(workout) {
           ? false
           : ((type === "circuit" || type === "questionnaire") ? flags.indexOf("trackReps") >= 0 : flags.indexOf("noTrackReps") < 0)),
       trackVolume: flags.indexOf("trackVolume") >= 0,
+      requireResponse: type === "questionnaire" && flags.indexOf("requireResponse") >= 0,
       perSide: type === "lift" && flags.indexOf("perSide") >= 0,
       completionOnly,
       textOnly: type === "lift" && completionOnly && (flags.indexOf("textOnly") >= 0 || isTextOnlyCategory(cat)),
@@ -3623,7 +3742,7 @@ function buildView() {
           <div class="crumbs">Calendars / ${esc(currentTarget.name)}</div>
           <div class="athlete-pick">
             <button type="button" class="athlete-name" id="build-athlete" onclick="toggleAthleteMenu(event)">${esc(currentTarget.name)} ▾</button>
-            ${state.athleteMenu ? `<div class="menu athlete-menu" id="build-athlete-menu">${buildAthletes().map((a) => `<button type="button" class="${a.id === state.athleteId ? "on" : ""}" onclick="switchAthlete('${esc(a.id)}')">${a.id === state.athleteId ? "✓ " : ""}${esc(a.name)}${noCalendarAthlete(a) ? ` <span class="muted">· no calendar</span>` : ""}</button>`).join("")}${state.role === "coach" ? `<button type="button" class="athlete-menu-new" onclick="openNewCalendar(event)">+ Create new calendar</button>` : ""}${state.role === "coach" && currentTarget.isCalendar ? `<button type="button" class="athlete-menu-new" onclick="openTeamBuildrImport(event)">⇪ Import TeamBuildr PDF into ${esc(currentTarget.name)}</button>` : ""}</div>` : ""}
+            ${state.athleteMenu ? `<div class="menu athlete-menu" id="build-athlete-menu">${buildAthletes().map((a) => `<button type="button" class="${a.id === state.athleteId ? "on" : ""}" onclick="switchAthlete('${esc(a.id)}')">${a.id === state.athleteId ? "✓ " : ""}${esc(a.name)}${noCalendarAthlete(a) ? ` <span class="muted">· no calendar</span>` : ""}</button>`).join("")}${state.role === "coach" ? `<button type="button" class="athlete-menu-new" onclick="openNewCalendar(event)">+ Create new calendar</button>` : ""}${state.role === "coach" && currentTarget.isCalendar ? `<button type="button" class="athlete-menu-new" onclick="openTeamBuildrImport(event)">⇪ Import TeamBuildr PDF into ${esc(currentTarget.name)}</button><button type="button" class="athlete-menu-new" onclick="openRecurring('${esc(currentTarget.id)}', event)">↻ Recurring questionnaires</button>` : ""}</div>` : ""}
           </div>
         </div>
         <div class="sub-actions">
@@ -3912,7 +4031,7 @@ function dayCol(date) {
   </div>`;
 }
 function dayExerciseHtml(date, day) {
-  const visible = gatedItems(date, day.items);
+  const visible = day.items || [];
   let html = "";
   let index = 0;
   while (index < visible.length) {
@@ -4756,10 +4875,10 @@ function editorPop(date) {
   }
   if (it.type === "questionnaire") {
     return `<div class="editor build-editor" ${frame} onclick="editorClick(event)">${head}
-      ${itemQuestions(it).map((q, i) => `<div class="q">${i + 1}. ${esc(q.text)}${q.type ? ` <span class="q-kind">${esc(answerTypeLabel(q.type))}</span>` : ""}</div>`).join("") || `<div class="hint">No questions in this questionnaire yet.</div>`}
+      ${itemQuestions(it).map(questionLine).join("") || `<div class="hint">No questions in this questionnaire yet.</div>`}
       ${exerciseRecord(it.name) ? `<div class="row editor-actions"><button type="button" class="pill" onclick="openQuestionnaireEditor(${exerciseRecord(it.name).id})">Edit questionnaire</button></div>` : ""}
       <label class="chk" style="color:#ddd"><input type="checkbox" ${it.requireResponse ? "checked" : ""} onchange="itRequire('${date}','${it.id}', this.checked)"> Require Response</label>
-      <div class="hint">All questionnaire items must be fully completed before showing workout.</div>
+      <div class="hint">The athlete sees everything below this questionnaire faded, and cannot log it until this is complete.</div>
     </div>`;
   }
   if (it.type === "circuit") {
@@ -5733,8 +5852,26 @@ function taggedList(label, arr) {
   if (!values.some((x) => x !== "" && x != null)) return "";
   return label + ":" + values.join(",");
 }
-function stampWorkoutExerciseIds(day, sentItems, workout) {
+// The server adds a calendar's recurring questionnaires to a day when it becomes a workout.
+// Put those on the day here too, and return the rows that answer the items that were sent.
+function takeRecurringRows(day, sent, workout) {
   const saved = (workout.exercises || []).slice().sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
+  let extra = saved.length - sent.length;
+  if (extra <= 0) return saved;
+  const matched = [];
+  saved.forEach((row, index) => {
+    const asked = sent[matched.length];
+    if (extra <= 0 || (asked && asked.exercise_id === row.exercise_id)) { matched.push(row); return; }
+    extra -= 1;
+    const [item] = workoutToDayItems({ exercises: [row] });
+    if (!item || (day.items || []).some((it) => it.weId === row.id)) return;
+    if (index === 0 || !matched.length) day.items.splice(index, 0, item);
+    else day.items.push(item);
+  });
+  return matched;
+}
+function stampWorkoutExerciseIds(day, sentItems, workout, rows) {
+  const saved = rows || (workout.exercises || []).slice().sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
   const published = (sentItems || []).filter((it) => it.name && it.type !== "break");
   published.forEach((sent, index) => {
     const we = saved[index];
@@ -5754,6 +5891,9 @@ async function publishDay(date, opts = {}) {
   if (!person || person.id === "none") { if (!opts.quiet) toast("Create a calendar or athlete first"); return false; }
   if (!day) { if (!opts.quiet) toast("Pick a day before saving"); return false; }
   if (!(day.items || []).length && !String(day.title || "").trim()) day.title = "Rest";
+  // A day that was only there for a questionnaire has its name. Once it is a workout, that is not its title.
+  const asks = (day.items || []).filter((it) => it.type === "questionnaire");
+  if (asks.some((it) => it.name === day.title) && (day.items || []).some((it) => ["questionnaire", "note", "break"].indexOf(it.type) < 0)) day.title = "";
   const snapItems = JSON.parse(JSON.stringify(day.items || []));
   const snapTitle = day.title || ("Workout " + fmtDay(date));
   const snapWeek = day.weekLabel || "";
@@ -5835,11 +5975,12 @@ async function publishDay(date, opts = {}) {
       else assignPayload.user_id = targetUserId;
       const assignment = await api("POST", "/api/assignments", assignPayload);
       day.assignmentId = assignment.id;
+      if (calendarRepeats(targetCalendarId).length) workout = await api("GET", "/api/workouts/" + workout.id);
     }
     day.savedWorkoutId = workout.id;
     day.savedFor = person.id;
     day.savedAt = Date.now();
-    stampWorkoutExerciseIds(day, snapItems, workout);
+    stampWorkoutExerciseIds(day, snapItems, workout, takeRecurringRows(day, exercises, workout));
     state.athleteWorkouts[date] = workout;
     const copyWeeksReady = day.recurWeeks && !opts.skipCopies
       && (!calendarNeedsLoad(athleteId, date, addDays(date, 7 * 8)) || await ensureCalendarRange(athleteId, date, addDays(date, 7 * 8)));
@@ -6328,6 +6469,34 @@ function setLogTouched(log) {
   if (log.completed) return true;
   return (parseFloat(log.weight) || 0) !== 0 || (parseFloat(log.reps) || 0) !== 0;
 }
+// What a session says about one item on a day: each set's values and whether it is done.
+function sessionItemLog(it, session) {
+  if (it.type === "note") return { cells: {}, hydrated: true };
+  const logs = (session && session.set_logs) || [];
+  const cells = {};
+  const sets = it.sets || 1;
+  for (let i = 0; i < sets; i++) {
+    const log = logs.find((row) => row.workout_exercise_id === it.weId && row.set_number === i + 1) || {};
+    const details = logDetails(log);
+    const athleteValues = details.athlete || {};
+    const primary = primaryEntryField(it);
+    if (primary !== "r" && athleteValues[primary] == null && athleteValues.r != null) athleteValues[primary] = athleteValues.r;
+    cells[i] = {
+      entered: athleteValues,
+      done: cellDone(it, athleteValues, log.completed)
+    };
+  }
+  const circuitLog = logs.find((row) => row.workout_exercise_id === it.weId && row.set_number === 1) || {};
+  const circuitEntered = (logDetails(circuitLog).athlete) || {};
+  return {
+    cells,
+    hydrated: true,
+    entered: it.type === "circuit" || it.type === "questionnaire" ? circuitEntered : {},
+    done: it.type === "circuit"
+      ? setIsComplete(it, circuitEntered)
+      : (isTextOnlyItem(it) || it.type === "questionnaire" ? !!circuitLog.completed : false)
+  };
+}
 function hydrateEntryLogs(date, aid, day) {
   if (!state.openSession) return;
   const useDay = day || (state.role === "athlete" ? savedDay(date) : null);
@@ -6337,33 +6506,7 @@ function hydrateEntryLogs(date, aid, day) {
     const id = it.id || ("wx" + it.weId);
     const key = who + ":" + date + ":" + id;
     if (state.logs[key] && state.logs[key].hydrated) return;
-    const cells = {};
-    if (it.type === "note") {
-      state.logs[key] = { cells: {}, hydrated: true };
-      return;
-    }
-    const sets = it.sets || 1;
-    for (let i = 0; i < sets; i++) {
-      const log = (state.openSession.set_logs || []).find((row) => row.workout_exercise_id === it.weId && row.set_number === i + 1) || {};
-      const details = logDetails(log);
-      const athleteValues = details.athlete || {};
-      const primary = primaryEntryField(it);
-      if (primary !== "r" && athleteValues[primary] == null && athleteValues.r != null) athleteValues[primary] = athleteValues.r;
-      cells[i] = {
-        entered: athleteValues,
-        done: cellDone(it, athleteValues, log.completed)
-      };
-    }
-    const circuitLog = (state.openSession.set_logs || []).find((row) => row.workout_exercise_id === it.weId && row.set_number === 1) || {};
-    const circuitEntered = (logDetails(circuitLog).athlete) || {};
-    state.logs[key] = {
-      cells,
-      hydrated: true,
-      entered: it.type === "circuit" || it.type === "questionnaire" ? circuitEntered : {},
-      done: it.type === "circuit"
-        ? setIsComplete(it, circuitEntered)
-        : (isTextOnlyItem(it) || it.type === "questionnaire" ? !!circuitLog.completed : false)
-    };
+    state.logs[key] = sessionItemLog(it, state.openSession);
   });
 }
 function athleteOpenPanel() {
@@ -6396,7 +6539,7 @@ function noteForm(workoutId) {
   return `<form class="note-box ui-form" onsubmit="sendAthleteNote(event, ${workoutId}); return false;">
     ${thread ? `<div class="ui-label">Messages with your coach</div>${thread}` : ""}
     <label class="ui-field"><span class="ui-label">${thread ? "Write back" : "Note to your coach"}</span>
-    <textarea class="textarea" id="athlete-note" data-focus="athlete-note" data-keep placeholder="${thread ? "Write a message" : "How did this workout feel?"}"></textarea></label>
+    <textarea class="textarea" id="athlete-note" data-focus="athlete-note" data-keep data-draft placeholder="${thread ? "Write a message" : "How did this workout feel?"}"></textarea></label>
     <div class="ui-inline" style="justify-content:space-between"><p class="ui-hint">Your coach is told when you send this, and can reply here.</p><button class="btn btn-primary" type="submit">Send</button></div>
   </form>`;
 }
@@ -7078,40 +7221,101 @@ document.addEventListener("dragend", () => {
   drag = null;
 });
 
-function itemLogDone(date, it) {
-  if (!it) return false;
-  const log = state.logs[state.athleteId + ":" + date + ":" + it.id];
-  return !!(log && log.done);
-}
-function gatedItems(date, items) {
-  const out = [];
-  let blocked = false;
+// What an athlete cannot log yet: everything after the first questionnaire that has to be
+// answered and is not. It stays on the page, faded. Coaches are never locked out.
+function lockedItems(aid, date, items) {
+  const locked = new Set();
+  let waiting = null;
   (items || []).forEach((it) => {
-    if (blocked) return;
-    out.push(it);
-    if (it.type === "questionnaire" && it.requireResponse && !itemLogDone(date, it)) blocked = true;
+    if (waiting) { locked.add(it.id); return; }
+    if (it.type !== "questionnaire" || !it.requireResponse) return;
+    const log = state.logs[aid + ":" + date + ":" + it.id];
+    if (!(log && log.done)) waiting = it;
   });
-  return out;
+  return { ids: locked, waiting };
 }
 function previewItems(day) {
-  return gatedItems(day && day.date, day && day.items).filter((it) => it.type !== "break");
+  return ((day && day.items) || []).filter((it) => it.type !== "break");
 }
-function previewLog(it, create) {
-  if (!it || !state.preview) return {};
-  const key = state.athleteId + ":" + state.preview.date + ":" + it.id;
-  if (!state.logs[key]) {
-    if (!create) return {};
-    state.logs[key] = {};
-  }
-  return state.logs[key];
+// Who the preview shows: the athlete picked in Build or, on a shared calendar, one of the
+// athletes who follow it.
+function previewAthletes() {
+  const target = targetById(state.athleteId);
+  if (!target) return [];
+  if (!target.isCalendar) return target.serverId && !target.isGroup ? [target] : [];
+  const people = (state.gymContext && state.gymContext.athletes) || [];
+  return people.filter((u) => (target.athleteIds || []).indexOf(u.id) >= 0)
+    .map((u) => ({ serverId: u.id, name: u.name || u.email, load_unit: u.load_unit, distance_unit: u.distance_unit }));
+}
+function previewAthlete() {
+  const people = previewAthletes();
+  return people.find((a) => a.serverId === (state.preview && state.preview.who)) || people[0] || null;
+}
+function pickPreviewAthlete(serverId) {
+  if (!state.preview) return;
+  state.preview.who = Number(serverId);
+  render();
+}
+// Reads what the athlete has logged on the day shown. It only looks: opening a preview never
+// starts a workout, and nothing here can change one.
+function loadPreviewSession(day) {
+  const p = state.preview;
+  const person = previewAthlete();
+  const workoutId = day && day.savedWorkoutId;
+  const key = person && workoutId ? person.serverId + ":" + workoutId : "";
+  if (p.sessionKey === key) return;
+  p.sessionKey = key;
+  p.session = null;
+  p.failed = false;
+  p.loading = !!key;
+  if (!key) return;
+  api("GET", "/api/sessions/active/" + workoutId + "?peek=true&user_id=" + person.serverId).then((session) => {
+    if (state.preview !== p || p.sessionKey !== key) return;
+    p.session = session || null;
+  }, (err) => {
+    console.error(err);
+    if (state.preview === p && p.sessionKey === key) p.failed = true;
+  }).then(() => {
+    if (state.preview !== p || p.sessionKey !== key) return;
+    p.loading = false;
+    renderQuiet();
+  });
+}
+function refreshPreview() {
+  if (!state.preview) return;
+  state.preview.sessionKey = null;
+  render();
+}
+function previewLog(it) {
+  const session = state.preview && state.preview.session;
+  return it && session && it.weId ? sessionItemLog(it, session) : {};
+}
+function previewStatus(items) {
+  const p = state.preview;
+  if (!previewAthlete()) return "No athlete follows this calendar yet.";
+  if (p.loading) return "Loading what they logged…";
+  if (p.failed) return "Could not load what they logged.";
+  const counted = items.map((it) => itemStatus(it, previewLog(it))).filter(Boolean);
+  if (!counted.length) return "";
+  const done = counted.filter((st) => st.done >= st.total).length;
+  const started = counted.some((st) => st.done > 0) || items.some((it) => previewEntered(it, previewLog(it)));
+  if (!started) return "Not started";
+  return done === counted.length ? "Completed" : `${done} of ${counted.length} done`;
+}
+function previewEntered(it, log) {
+  const any = (values) => Object.keys(values || {}).some((key) => String(values[key] == null ? "" : values[key]).trim() !== "");
+  return any(log.entered) || Object.keys(log.cells || {}).some((i) => any(log.cells[i].entered));
+}
+function previewTick(it) {
+  const status = itemStatus(it, previewLog(it));
+  if (!status) return `<span class="preview-tick none" aria-hidden="true"></span>`;
+  const done = status.done >= status.total;
+  return `<span class="preview-tick${done ? "" : " todo"}" role="img" aria-label="${done ? "Done" : "Not done"}">${done ? "✓" : ""}</span>`;
 }
 function youtubeId(url) {
   // Any of the links YouTube hands out: watch (with v anywhere in the query), short, embed, shorts, live.
   const m = String(url || "").match(/(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:watch\?(?:[^#]*&)?v=|embed\/|shorts\/|live\/|v\/))([\w-]{6,})/);
   return m ? m[1] : "";
-}
-function previewHasLoad(it) {
-  return (it.loads || []).slice(0, it.sets || 1).some((x) => x !== "" && x != null);
 }
 function previewMax(name) {
   const want = String(name || "").toLowerCase();
@@ -7168,14 +7372,6 @@ function previewOpenEntry() {
   state.preview = null;
   goTool("entry");
 }
-function previewOptOut() {
-  const it = previewCurrent();
-  if (!it) return;
-  const log = previewLog(it, true);
-  log.optedOut = !log.optedOut;
-  toast(log.optedOut ? "Opted out of " + it.name : "Opt out cleared for " + it.name);
-  render();
-}
 function previewJournal() {
   state.preview = null;
   state.view = "feed";
@@ -7195,6 +7391,7 @@ function previewCurrent() {
 }
 function previewHtml() {
   const day = ensureDay(state.preview.date);
+  loadPreviewSession(day);
   if (state.preview.mode !== "exercise") return previewListHtml(day);
   return previewExerciseHtml(day);
 }
@@ -7204,6 +7401,9 @@ function previewListHtml(day) {
   const head = day.title || (questionnaire ? questionnaire.name : "");
   const count = head && questionnaire && !day.title ? (questionnaire.questions || []).length : items.length;
   const people = buildAthletes().filter((a) => a.id !== "none");
+  const followers = previewAthletes();
+  const shown = previewAthlete();
+  const status = previewStatus(items);
   return `<aside class="preview">
     <div class="preview-scroll">
       <div class="preview-date">
@@ -7212,9 +7412,11 @@ function previewListHtml(day) {
         <button type="button" onclick="shiftPreviewDay(1)" aria-label="Next day">›</button>
       </div>
       <select class="preview-athlete" aria-label="Athlete" onchange="switchAthlete(this.value)">${people.map((a) => `<option value="${esc(a.id)}" ${a.id === state.athleteId ? "selected" : ""}>${esc(a.name)}</option>`).join("")}</select>
-      ${head ? `<div class="preview-sec"><span class="preview-tick">✓</span><div><strong>${esc(head)}</strong><small>${count} ITEMS</small></div></div>` : ""}
+      ${followers.length > 1 ? `<select class="preview-athlete" aria-label="Whose entries to show" onchange="pickPreviewAthlete(this.value)">${followers.map((a) => `<option value="${a.serverId}" ${shown && a.serverId === shown.serverId ? "selected" : ""}>${esc(a.name)}</option>`).join("")}</select>` : ""}
+      ${items.length && status ? `<div class="preview-status"><span>${followers.length === 1 && targetById(state.athleteId).isCalendar ? esc(shown.name) + ": " : ""}${esc(status)}</span><button type="button" onclick="refreshPreview()" aria-label="Check again for what they logged" title="Check again">↻</button></div>` : ""}
+      ${head ? `<div class="preview-sec"><div><strong>${esc(head)}</strong><small>${count} ITEMS</small></div></div>` : ""}
       ${items.map((it, i) => `<button type="button" class="preview-row" onclick="previewPickItem(${i})">
-        <span class="preview-tick">✓</span>
+        ${previewTick(it)}
         <span><b>${esc(it.name)}</b><small>${esc(it.type === "questionnaire" ? ((it.questions || []).length + " ITEMS") : scriptLine(it))}</small></span>
       </button>`).join("") || '<div class="hint">No exercises this day</div>'}
     </div>
@@ -7232,9 +7434,7 @@ function previewExerciseHtml(day) {
     <div class="preview-scroll">
       ${previewMediaBlock(it)}
       ${max !== "" ? `<div class="preview-max">Max: ${esc(max)}</div>` : ""}
-      <div class="preview-progress" aria-hidden="true"><span class="knob">${log.done ? "✓" : "✓"}</span><span class="track"></span></div>
       <div class="preview-actions">
-        <button type="button" class="act optout ${log.optedOut ? "on" : ""}" onclick="previewOptOut()">OPT OUT</button>
         <button type="button" class="act journal" onclick="previewJournal()">JOURNAL</button>
         <button type="button" class="act media" onclick="previewMedia()">MEDIA</button>
       </div>
@@ -7269,54 +7469,49 @@ function previewMediaBlock(it) {
   }
   return `<div class="preview-title">${esc(it.name)}</div>`;
 }
+// One exercise as the athlete has it: their numbers where they entered some, the coach's
+// (dimmer) where they have not. There is nothing to press.
 function previewSheet(it, log) {
-  const done = log.done ? " done" : "";
-  const button = `<button type="button" class="complete${done}" onclick="completePreview()">${log.done ? "✓ Completed" : "✓ Complete"}</button>`;
+  const who = previewAthlete();
+  const status = itemStatus(it, log);
+  const done = !!status && status.done >= status.total;
+  const badge = !status ? "" : `<div class="preview-state${done ? " done" : ""}">${done ? "✓ Done" : (status.done ? `${status.done} of ${status.total} sets done` : "Not done yet")}</div>`;
   if (it.type === "note") {
     return `<div class="preview-copy">${esc(it.note || "")}</div>`;
   }
   if (it.type === "questionnaire") {
-    const qs = itemQuestions(it).map((q, i) => `<div class="q">${i + 1}. ${esc(q.text)}${q.type ? ` <span class="q-kind">${esc(answerTypeLabel(q.type))}</span>` : ""}</div>`).join("") || '<div class="hint">No questions</div>';
-    return qs + button;
+    const qs = itemQuestions(it).map((q, i) => {
+      const answer = (log.entered || {})[questionKey(q, i)];
+      const has = questionAnswered(q, i, log.entered);
+      return questionLine(q, i) + (q.type ? `<div class="preview-answer${has ? "" : " none"}">${has ? esc(answer) : "No answer"}</div>` : "");
+    }).join("") || '<div class="hint">No questions</div>';
+    return qs + badge;
   }
   if (it.type === "circuit" || isTextOnlyItem(it) || it.type === "video" || it.type === "rest") {
     const text = it.detail || it.note || (it.type === "rest" ? ((it.reps && it.reps[0]) || 60) + "s" : "Complete 1 round");
-    return `<div class="preview-copy">${esc(text)}</div>${button}`;
+    const entered = it.type === "circuit" ? (it.props || []).map((prop) => {
+      const value = (log.entered || {})[PROP_FIELD[prop]];
+      if (!PROP_FIELD[prop] || value == null || String(value).trim() === "") return "";
+      return `<div class="preview-answer">${esc(prop === "load" ? unitTitle(entryUnit(who)) : (PROP_LABEL[prop] || prop))}: ${esc(value)}</div>`;
+    }).join("") : "";
+    return `<div class="preview-copy">${esc(text)}</div>${entered}${badge}`;
   }
   const note = it.note ? `<div class="preview-copy">${esc(it.note)}</div>` : "";
   const detail = it.detail ? `<div class="preview-copy">${esc(it.detail)}</div>` : "";
-  const n = Math.max(1, it.sets || (it.reps || []).length || 1);
-  const loaded = previewHasLoad(it);
-  const has = (arr) => (arr || []).some((v) => String(v || "").trim() !== "");
-  const weightHead = displayUnit() === "lbs" ? "LBS" : (displayUnit() === "kg" ? "KG" : "WEIGHT");
-  const cols = [];
-  if (loaded) cols.push(["WEIGHT", (i) => `<span class="preview-box">${esc((it.loads || [])[i] ?? "")}</span>`]);
-  const doseHeads = { reps: "REPS", time: "TIME", distance: "DISTANCE (" + distanceAbbr(displayDistanceUnit()) + ")" };
-  (doseKeys(it).length ? doseKeys(it) : ["reps"]).forEach((key) => {
-    cols.push([doseHeads[key], (i) => {
-      const raw = String(doseArray(it, key)[i] ?? "");
-      const shown = raw === "" ? "" : (key === "reps" ? raw : doseMark(key, raw));
-      return loaded ? `<span class="preview-box">${esc(shown)}</span>` : esc(shown);
-    }]);
-  });
-  if (has(it.restReps)) cols.push(["REST/REP", (i) => esc((it.restReps[i] ?? "") === "" ? "" : it.restReps[i] + "s")]);
-  if ((it.type || "lift") !== "lift" && has(it.distances)) cols.push(["DISTANCE (" + distanceAbbr(displayDistanceUnit()) + ")", (i) => esc(it.distances[i] ?? "")]);
-  if (it.intensityKind || has(it.intensities)) cols.push([intensityLabel(it.intensityKind).toUpperCase(), (i) => esc(it.intensities[i] ?? "")]);
-  const rows = Array.from({ length: n }, (_, i) => `<tr><td>${i + 1}</td>${cols.map((col) => `<td>${col[1](i)}</td>`).join("")}</tr>`).join("");
-  const head = `<tr><th>SET</th>${cols.map((col) => `<th>${esc(col[0])}</th>`).join("")}</tr>`;
-  return `${note}${detail}<table class="preview-sets">${head}${rows}</table>${button}`;
-}
-function completePreview() {
-  const it = previewCurrent();
-  if (!it || !state.preview) return;
-  const log = previewLog(it, true);
-  if (log.done) return;
-  log.done = true;
-  log.sets = it.sets;
-  log.reps = (it.reps || []).slice();
-  log.loads = (it.loads || []).slice();
-  toast("Completed " + it.name);
-  render();
+  const cols = entryColumns(it, who);
+  const rows = Array.from({ length: Math.max(1, it.sets || 1) }, (_, i) => {
+    const cell = (log.cells && log.cells[i]) || {};
+    const entered = cell.entered || {};
+    const values = cols.map(([field]) => {
+      const typed = entered[field] != null && String(entered[field]).trim() !== "";
+      const value = typed ? entered[field] : prescribedEntry(it, field, i);
+      return `<td><span class="preview-box${typed ? " typed" : ""}">${esc(value)}</span></td>`;
+    }).join("");
+    return `<tr><td>${cell.done ? `<span class="set-check" aria-label="Set ${i + 1} done">✓</span>` : i + 1}</td>${values}</tr>`;
+  }).join("");
+  const head = `<tr><th>SET</th>${cols.map(([, label]) => `<th>${esc(String(label).replace(/^[^(]*/, (word) => word.toUpperCase()))}</th>`).join("")}</tr>`;
+  const hint = previewEntered(it, log) ? "" : `<div class="preview-hint">Showing what is prescribed. Nothing entered yet.</div>`;
+  return `${note}${detail}<div class="preview-scroll-x"><table class="preview-sets">${head}${rows}</table></div>${hint}${badge}`;
 }
 function stepPreview(d) {
   if (!state.preview) return;
@@ -7604,27 +7799,28 @@ const PROP_FIELD = {
 function asksForWeight(it) {
   return !!it && (it.type || "lift") === "lift" && !it.completionOnly;
 }
-function entryColumns(it) {
+// In the units of the person Workout Entry is open for, or of `who`.
+function entryColumns(it, who) {
   if (!it || it.type === "circuit" || it.type === "note" || it.type === "questionnaire" || it.type === "break" || it.type === "rest" || it.type === "video") return [];
   const cols = [];
   // One column for each measure the coach tracks: reps, time, distance.
   doseKeys(it).forEach((key) => {
     if (key === "reps") cols.push(["r", repsWord(it)]);
     else if (key === "time") cols.push(["time", "Time (s)"]);
-    else cols.push(["distance", "Distance (" + distanceAbbr(entryDistanceUnit()) + ")"]);
+    else cols.push(["distance", "Distance (" + distanceAbbr(entryDistanceUnit(who)) + ")"]);
   });
   // Weight is offered on every lift. It only becomes required when the coach adds Load.
   // A completion-only lift never asks for a weight.
-  if (asksForWeight(it)) cols.push(["w", unitTitle(entryUnit())]);
+  if (asksForWeight(it)) cols.push(["w", unitTitle(entryUnit(who))]);
   (it.props || []).forEach((key) => {
     const field = PROP_FIELD[key];
     if (!field || cols.some((col) => col[0] === field)) return;
     if (key === "load" && !asksForWeight(it)) return;
     let label = PROP_LABEL[key] || key;
-    if (key === "load") label = unitTitle(entryUnit());
+    if (key === "load") label = unitTitle(entryUnit(who));
     else if (key === "rest") label = "Rest (s)";
     else if (key === "restRep") label = "Rest/Rep (s)";
-    else if (key === "distance") label = "Distance (" + distanceAbbr(entryDistanceUnit()) + ")";
+    else if (key === "distance") label = "Distance (" + distanceAbbr(entryDistanceUnit(who)) + ")";
     else if (key === "intensity") label = intensityLabel(it.intensityKind);
     cols.push([field, label]);
   });
@@ -7737,10 +7933,16 @@ function entryItemById(date, itemId) {
 }
 function entryListHtml(aid, date, items, audience) {
   const list = items || [];
+  const lock = state.role === "athlete" ? lockedItems(aid, date, list) : { ids: new Set(), waiting: null };
+  let told = false;
   let html = "";
   let index = 0;
   while (index < list.length) {
     const it = list[index];
+    if (!told && lock.ids.has(it.id)) {
+      told = true;
+      html += `<div class="entry-lock" role="status">🔒 Finish ${esc(lock.waiting.name)} to unlock the rest of this workout.</div>`;
+    }
     if (it.chainInstance) {
       const instance = it.chainInstance;
       const group = [];
@@ -7748,21 +7950,22 @@ function entryListHtml(aid, date, items, audience) {
         group.push(list[index]);
         index += 1;
       }
-      html += chainEntryHtml(aid, date, group, audience || (state.role === "athlete" ? "athlete" : "coach"));
+      html += chainEntryHtml(aid, date, group, audience || (state.role === "athlete" ? "athlete" : "coach"), lock.ids);
     } else {
-      html += entryItem(aid, date, it);
+      html += entryItem(aid, date, it, lock.ids.has(it.id));
       index += 1;
     }
   }
   return html;
 }
-function chainEntryHtml(aid, date, group, audience) {
+function chainEntryHtml(aid, date, group, audience, lockedIds) {
   const head = group[0];
   const open = chainIsOpen(head, audience);
   const instance = esc(head.chainInstance);
   const letter = head.letter ? `<span class="letter" style="background:${LETTER_COLOR[head.letter] || "#999"}">${esc(head.letter)}</span>` : "";
-  const body = open ? group.map((it) => entryItem(aid, date, it)).join("") + chainCompleteButton(aid, date, group) : "";
-  return `<div class="chain-block${open ? "" : " is-collapsed"}">
+  const shut = (it) => !!(lockedIds && lockedIds.has(it.id));
+  const body = open ? group.map((it) => entryItem(aid, date, it, shut(it))).join("") + (group.some(shut) ? "" : chainCompleteButton(aid, date, group)) : "";
+  return `<div class="chain-block${open ? "" : " is-collapsed"}${group.every(shut) ? " is-locked" : ""}">
     <div class="chain-head">
       <button type="button" class="chain-fold" aria-label="${open ? "Collapse chain" : "Expand chain"}" onclick="toggleChainOpen('${date}','${instance}','${audience}', event)">${open ? "▾" : "▸"}</button>
       ${letter}
@@ -7805,10 +8008,20 @@ function athleteScheduleHtml(date, items) {
 function questionKey(q, index) {
   return q.id ? "q" + q.id : "p" + index;
 }
+function questionAnswered(q, index, entered) {
+  const value = (entered || {})[questionKey(q, index)];
+  return String(value == null ? "" : value).trim() !== "";
+}
+function requiredQuestions(it) {
+  return itemQuestions(it).map((q, i) => ({ q, i })).filter((row) => row.q.type && row.q.required !== false);
+}
 function questionnaireDone(it, entered) {
   const qs = itemQuestions(it);
   if (!qs.some((q) => q.type)) return false;
-  return qs.every((q, i) => !q.type || String((entered || {})[questionKey(q, i)] == null ? "" : (entered || {})[questionKey(q, i)]).trim() !== "");
+  const required = requiredQuestions(it);
+  // With every question optional, any answer finishes it. So does its Complete button.
+  if (!required.length) return qs.some((q, i) => q.type && questionAnswered(q, i, entered));
+  return required.every((row) => questionAnswered(row.q, row.i, entered));
 }
 function questionnaireEntryHtml(aid, date, it) {
   const key = aid + ":" + date + ":" + it.id;
@@ -7823,23 +8036,39 @@ function questionnaireEntryHtml(aid, date, it) {
     const value = entered[qk] == null ? "" : String(entered[qk]);
     const choice = (label) => `<button type="button" class="${value === String(label) ? "on" : ""}" aria-pressed="${value === String(label) ? "true" : "false"}" onclick="${call(qk, "'" + label + "'")}">${label}</button>`;
     let answer = "";
-    if (q.type === "scale") answer = `<div class="q-choices q-scale" role="group" aria-label="${esc(q.text)}: 1 to 10">${[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(choice).join("")}</div>`;
+    if (q.type === "scale") {
+      const [low, high] = scaleRange(q);
+      const ends = q.low || q.high ? `<div class="q-ends"><span>${q.low ? esc(low + " = " + q.low) : ""}</span><span>${q.high ? esc(high + " = " + q.high) : ""}</span></div>` : "";
+      answer = (high - low < SCALE_BUTTONS_MAX
+        ? `<div class="q-choices q-scale" role="group" aria-label="${esc(q.text)}: ${low} to ${high}">${Array.from({ length: high - low + 1 }, (_, n) => choice(low + n)).join("")}</div>`
+        : `<input class="q-number" type="number" step="1" min="${low}" max="${high}" ${low >= 0 ? 'inputmode="numeric"' : ""} aria-label="${esc(q.text)}: ${low} to ${high}" data-focus="ans-${it.id}-${qk}" placeholder="${low} to ${high}" value="${esc(value)}" onchange="${call(qk, "scaleAnswer(this.value," + low + "," + high + ")")}">`) + ends;
+    }
     else if (q.type === "yes_no") answer = `<div class="q-choices" role="group" aria-label="${esc(q.text)}">${choice("Yes")}${choice("No")}</div>`;
     else if (q.type === "text") answer = `<textarea rows="2" aria-label="${esc(q.text)}" data-focus="ans-${it.id}-${qk}" placeholder="Type your answer" onchange="${call(qk, "this.value")}">${esc(value)}</textarea>`;
-    return `<div class="q-item"><div class="q-text">${i + 1}. ${esc(q.text)}</div>${answer}</div>`;
+    const optional = q.type && q.required === false ? ` <span class="q-optional">Optional</span>` : "";
+    return `<div class="q-item"><div class="q-text">${i + 1}. ${esc(q.text)}${optional}</div>${q.note ? `<div class="q-note">${esc(q.note)}</div>` : ""}${answer}</div>`;
   }).join("") || `<div class="hint">No questions.</div>`;
-  const foot = typed
-    ? (done ? `<div class="q-status done">✓ Complete</div>` : `<div class="hint">Answer every question to complete this.</div>`)
+  const foot = typed && requiredQuestions(it).length
+    ? (done ? `<div class="q-status done">✓ Complete</div>` : `<div class="hint">${qs.some((q) => q.type && q.required === false) ? "Answer every question not marked optional to complete this." : "Answer every question to complete this."}</div>`)
     : `<button type="button" class="complete${done ? " done" : ""}" aria-pressed="${done ? "true" : "false"}" onclick="toggleExerciseComplete('${key}','${date}','${it.id}',${it.weId || 0})">${done ? "✓ Completed" : "✓ Complete"}</button>`;
   return `<div class="circuit-entry q-entry">${athletePlayerHtml(it)}${rows}${foot}</div>`;
 }
+// A typed scale answer: a whole number in the range, or null for one that is not.
+function scaleAnswer(value, low, high) {
+  const text = String(value == null ? "" : value).trim();
+  if (!text) return "";
+  const number = Number(text);
+  return Number.isInteger(number) && number >= low && number <= high ? String(number) : null;
+}
 function answerQuestion(key, qk, value, date, itemId, weId) {
+  if (value === null) { toast("Enter a whole number in the range shown"); render(); return; }
   const log = state.logs[key] || (state.logs[key] = { cells: {}, hydrated: true, entered: {} });
   log.hydrated = true;
   log.entered = Object.assign({}, log.entered || {});
   log.entered[qk] = value;
   const it = entryItemById(date, itemId);
-  log.done = !!(it && questionnaireDone(it, log.entered));
+  // One with only optional questions stays complete when an answer is cleared again.
+  log.done = !!(it && (questionnaireDone(it, log.entered) || (log.done && !requiredQuestions(it).length)));
   if (weId && state.openSession && (state.role === "athlete" || state.coachSessionFor)) {
     logAthleteSet(weId, 1, "", null, { athlete: log.entered, completed: log.done });
     return;
@@ -7867,8 +8096,12 @@ function circuitEntryHtml(aid, date, it) {
   </div>`;
 }
 function entryItemStatus(aid, date, it) {
+  if (!it) return null;
+  return itemStatus(it, state.logs[aid + ":" + date + ":" + it.id]);
+}
+function itemStatus(it, saved) {
   if (!it || it.type === "note" || it.type === "break" || it.type === "rest" || it.type === "video") return null;
-  const log = state.logs[aid + ":" + date + ":" + it.id] || {};
+  const log = saved || {};
   if (it.type === "circuit") return { done: setIsComplete(it, log.entered || {}) ? 1 : 0, total: 1 };
   if (it.type === "questionnaire" || isTextOnlyItem(it)) return { done: log.done ? 1 : 0, total: 1 };
   const total = it.sets || 1;
@@ -7894,10 +8127,19 @@ function entryShell(aid, date, it, body) {
   const status = entryItemStatus(aid, date, it);
   const open = state.entryItem === it.id;
   const done = status && status.done >= status.total;
-  return `<div class="entry-ex${open ? " open" : ""}${done ? " done" : ""}">${entryHead(aid, date, it)}${open && body ? `<div class="entry-body">${body}</div>` : ""}</div>`;
+  return `<div class="entry-ex${open ? " open" : ""}${done ? " done" : ""}" data-key="ex-${esc(it.id)}">${entryHead(aid, date, it)}${open && body ? `<div class="entry-body">${body}</div>` : ""}</div>`;
 }
-function entryItem(aid, date, it) {
+// A locked item still reads as it will look: its name and what is prescribed, with no way in.
+function lockedEntryHtml(it) {
+  return `<div class="entry-ex is-locked" aria-disabled="true" data-key="ex-${esc(it.id)}"><div class="entry-item">
+      <span class="letter" style="background:${LETTER_COLOR[it.letter] || "#999"}">${esc(it.chainInstance ? "" : (it.letter || "•"))}</span>
+      <span class="entry-name"><strong>${esc(it.name)}</strong><div class="hint">${esc(scriptLine(it))}</div></span>
+      <span class="ui-badge">Locked</span>
+    </div></div>`;
+}
+function entryItem(aid, date, it, locked) {
   const key = aid + ":" + date + ":" + it.id;
+  if (locked && it.type !== "note" && it.type !== "rest") return lockedEntryHtml(it);
   if (it.type === "note") return `<div class="entry-note">${esc(String(it.note || "").trim() || it.name || "Note")}</div>`;
   if (it.type === "rest") return `<div class="entry-rest">Rest ${esc(String((it.reps && it.reps[0]) || 60).replace(/s$/i, ""))}s</div>`;
   if (it.type === "circuit") return entryShell(aid, date, it, circuitEntryHtml(aid, date, it) + entryExtrasHtml(it));
@@ -7911,15 +8153,17 @@ function entryItem(aid, date, it) {
       </div>${entryExtrasHtml(it)}`);
   }
   const fields = entryColumns(it);
-  const rows = Array.from({ length: it.sets || 1 }, (_, i) => {
+  const setCount = it.sets || 1;
+  const rows = Array.from({ length: setCount }, (_, i) => {
     const cell = (state.logs[key] && state.logs[key].cells && state.logs[key].cells[i]) || {};
     const entered = cell.entered || {};
     const done = cellDone(it, entered, cell.done);
-    const inputs = fields.map(([field, label]) => {
+    const inputs = fields.map(([field, label], at) => {
+      const last = i === setCount - 1 && at === fields.length - 1;
       const value = shownEntry(entered, field, prefillEntry(it, field, i));
       const mode = field === "tempo" ? "text" : "decimal";
       const target = field === "intensity" && isIntensityRange(prescribedEntry(it, field, i)) ? ` placeholder="${esc(prescribedEntry(it, field, i))}"` : "";
-      return `<td><input aria-label="${esc(label)} set ${i + 1}" inputmode="${mode}"${target} value="${esc(value)}" data-focus="entry-${esc(key)}-${i}-${field}" data-keep onchange="logCell('${key}',${i},'${field}',this.value,'${date}','${it.id}',${it.weId || 0})"></td>`;
+      return `<td><input aria-label="${esc(label)} set ${i + 1}" inputmode="${mode}"${target} value="${esc(value)}" data-focus="entry-${esc(key)}-${i}-${field}" data-keep enterkeyhint="${last ? "done" : "next"}" onchange="logCell('${key}',${i},'${field}',this.value,'${date}','${it.id}',${it.weId || 0})"></td>`;
     }).join("");
     // No Done box: a set is done once the athlete enters a value in it.
     return `<tr class="${done ? "set-done" : ""}"><td class="set-n">${done ? `<span class="set-check" aria-label="Set ${i + 1} done">✓</span>` : i + 1}</td>${inputs}</tr>`;
@@ -7928,6 +8172,16 @@ function entryItem(aid, date, it) {
   const status = entryItemStatus(aid, date, it);
   const allDone = status && status.done >= status.total;
   return entryShell(aid, date, it, `${athletePlayerHtml(it)}${table}<button class="complete${allDone ? " done" : ""}" type="button" title="Marks every set done with the numbers shown" onclick="completeAllSets('${key}','${date}','${it.id}',${it.weId || 0})">${allDone ? "✓ Completed" : "Complete all sets"}</button>${entryExtrasHtml(it)}`);
+}
+// Enter (Next on a phone keyboard that has one) goes to the next box of the exercise: across the
+// set, then down to the next one. After the last box it closes the keyboard.
+function nextSetBox(box) {
+  const table = box.closest("table.sets");
+  const boxes = table ? Array.from(table.querySelectorAll("input[data-keep]")) : [];
+  const next = boxes[boxes.indexOf(box) + 1];
+  if (!next) { box.blur(); return; }
+  next.focus();
+  if (next.select) next.select();
 }
 function logCell(key, i, field, value, date, itemId, weId) {
   const log = state.logs[key] || (state.logs[key] = { cells: {}, hydrated: true });
@@ -10091,6 +10345,7 @@ function liftsView() {
     if (!server) return `<tr><td class="strong">${esc(l.name)}</td><td>${esc(l.type)}</td><td></td><td></td><td></td></tr>`;
     const tags = [
       l.hidden ? `<span class="ui-badge amber">Hidden</span>` : "",
+      l.gym_id ? `<span class="ui-badge" title="Other gyms do not see this">Your gym only</span>` : "",
       safeVideoUrl(l.video_url)
         ? `<a class="ui-badge vid-badge" href="${esc(safeVideoUrl(l.video_url))}" target="_blank" rel="noopener" title="Watch the video" onclick="event.stopPropagation()">${VIDEO_ICON} Video</a>`
         : (l.video_url ? `<span class="ui-badge">${VIDEO_ICON} Video</span>` : ""),
@@ -10145,7 +10400,7 @@ function questionLibraryHtml() {
     const used = questionUse(row.id);
     return `<tr>
       <td class="strong">${esc(row.text)}</td>
-      <td><span class="ui-badge">${esc(answerTypeLabel(row.answer_type))}</span></td>
+      <td><span class="ui-badge">${esc(answerLabel(row))}</span></td>
       <td class="muted hide-sm">${used.length ? esc(used.map((ex) => ex.name).join(", ")) : "—"}</td>
       <td class="row-actions"><button class="btn btn-ghost btn-sm" type="button" onclick="openQuestionEditor(${row.id})">Edit</button><button class="btn btn-ghost btn-sm btn-danger" type="button" onclick="askDeleteQuestion(${row.id})">Delete</button></td>
     </tr>`;
@@ -10153,7 +10408,7 @@ function questionLibraryHtml() {
   return `<section class="ui-card question-library">
     <div class="ui-card-head">
       <div><h2 class="ui-card-title">Questions <span class="count">${rows.length}</span></h2>
-      <p class="ui-card-sub">Write a question once, pick how it is answered, then build questionnaires from the questions you have.</p></div>
+      <p class="ui-card-sub">Write a question once, pick how it is answered, then build questionnaires from the questions you have. Coaches in your gym share these. Other gyms never see them.</p></div>
       <div class="ui-inline"><button class="btn btn-secondary btn-sm" type="button" onclick="openQuestionEditor()">New question</button><button class="btn btn-secondary btn-sm" type="button" onclick="openQuestionnaireEditor()">New questionnaire</button></div>
     </div>
     <div class="ui-table-wrap"><table class="ui-table">
@@ -10188,7 +10443,7 @@ function openQuestionnaireEditor(exerciseId) {
     exerciseId: record ? record.id : null,
     name: record ? record.name : "",
     pickQ: "",
-    questions: record ? (record.questions || []).map((q) => ({ id: q.id, text: q.text, answer_type: q.answer_type })) : [],
+    questions: record ? (record.questions || []).map(questionRow) : [],
     // What this questionnaire tells the coach ("" = their general setting), and their red flags.
     notify: "",
     flags: {}
@@ -10216,7 +10471,7 @@ function addQuestionnaireQuestion(questionId) {
   const row = (state.questionBank || []).find((q) => q.id === questionId);
   if (!row) return;
   if (m.questions.some((q) => q.id === row.id)) { toast("That question is already in this questionnaire"); return; }
-  m.questions.push({ id: row.id, text: row.text, answer_type: row.answer_type });
+  m.questions.push(questionRow(row));
   m.pickQ = "";
   state.pendingFocus = "questionnaire-pick";
   render();
@@ -10295,9 +10550,17 @@ function openQuestionEditor(questionId, parent) {
     questionId: row ? row.id : null,
     text: row ? row.text : ((parent && String(parent.pickQ || "").trim()) || ""),
     answer_type: row ? row.answer_type : "scale",
+    note: row ? (row.note || "") : "",
+    scale_min: String(row ? scaleRange(row)[0] : 1),
+    scale_max: String(row ? scaleRange(row)[1] : 10),
+    scale_low: row ? (row.scale_low || "") : "",
+    scale_high: row ? (row.scale_high || "") : "",
+    required: row ? row.required !== false : true,
     parent: parent || null,
     // This coach's red flag on the question, under its id (0 until a new question is saved).
-    flags: {}
+    // Opened from a questionnaire, it starts from the flags set there and not saved yet.
+    flags: parent && parent.flags ? JSON.parse(JSON.stringify(parent.flags)) : {},
+    flagsTouched: !!(parent && parent.prefsReady)
   };
   state.pendingFocus = "question-text";
   fillNotifyChoices(state.modal);
@@ -10307,6 +10570,35 @@ function createQuestionForQuestionnaire() {
   const m = state.modal;
   if (!m || m.type !== "questionnaire") return;
   openQuestionEditor(null, m);
+}
+function editQuestionnaireQuestion(index) {
+  const m = state.modal;
+  if (!m || m.type !== "questionnaire" || !m.questions[index]) return;
+  openQuestionEditor(m.questions[index].id, m);
+}
+// The scale being typed, or null when it is not a range a question can have.
+function typedScale(m) {
+  const low = Number(String(m.scale_min).trim() || NaN);
+  const high = Number(String(m.scale_max).trim() || NaN);
+  if (!Number.isInteger(low) || !Number.isInteger(high)) return null;
+  return low >= SCALE_LOWEST && high <= SCALE_HIGHEST && low < high ? [low, high] : null;
+}
+// A red flag's number stays on the scale when the scale changes.
+function flagOnScale(rule, range) {
+  if (!rule || !range || (rule.op !== "lte" && rule.op !== "gte")) return rule;
+  const value = Math.max(range[0], Math.min(range[1], parseInt(rule.value, 10)));
+  return isNaN(value) ? rule : { op: rule.op, value: String(value) };
+}
+function setQuestionScale(end, value) {
+  const m = state.modal;
+  if (!m || m.type !== "question") return;
+  m[end] = value;
+  const id = m.questionId || 0;
+  if (m.flags && m.flags[id]) {
+    m.flags[id] = flagOnScale(m.flags[id], typedScale(m));
+    m.flagsTouched = true;
+  }
+  render();
 }
 function closeQuestionEditor() {
   const m = state.modal;
@@ -10319,8 +10611,14 @@ async function saveQuestion() {
   if (!m || m.type !== "question") return;
   const text = String(m.text || "").trim();
   if (!text) { toast("Write the question"); return; }
+  const body = { text, answer_type: m.answer_type, note: String(m.note || "").trim() };
+  if (m.answer_type === "scale") {
+    const range = typedScale(m);
+    if (!range) { toast(`A scale needs two whole numbers from ${SCALE_LOWEST} to ${SCALE_HIGHEST}, lowest first`); return; }
+    Object.assign(body, { scale_min: range[0], scale_max: range[1], scale_low: String(m.scale_low || "").trim(), scale_high: String(m.scale_high || "").trim() });
+  }
+  if (m.answer_type === "text") body.required = m.required !== false;
   try {
-    const body = { text, answer_type: m.answer_type };
     const saved = m.questionId
       ? await api("PUT", "/api/questions/" + m.questionId, body)
       : await api("POST", "/api/questions", body);
@@ -10344,12 +10642,12 @@ async function saveQuestion() {
     }
     if (m.parent) {
       const mine = m.parent.questions.find((q) => q.id === saved.id);
-      if (mine) Object.assign(mine, { text: saved.text, answer_type: saved.answer_type });
-      else m.parent.questions.push({ id: saved.id, text: saved.text, answer_type: saved.answer_type });
+      if (mine) Object.assign(mine, questionRow(saved));
+      else m.parent.questions.push(questionRow(saved));
       m.parent.pickQ = "";
       state.modal = m.parent;
       state.pendingFocus = "questionnaire-pick";
-      toast("Question added to the questionnaire");
+      toast(m.questionId ? "Question updated" : "Question added to the questionnaire");
     } else {
       state.modal = null;
       toast(m.questionId ? "Question updated" : "Question saved");
@@ -10394,7 +10692,8 @@ function questionnaireEditorHtml(m) {
   const matches = (state.questionBank || []).filter((row) => !chosen[row.id] && (!q || row.text.toLowerCase().includes(q)));
   const options = matches.slice(0, 6);
   const members = m.questions.map((row, index) => `<div class="chain-member q-member">
-      <span>${index + 1}. ${esc(row.text)} <span class="q-kind">${esc(answerTypeLabel(row.answer_type))}</span></span>
+      <span>${index + 1}. ${esc(row.text)} <span class="q-kind">${esc(answerLabel(row))}</span>${row.note ? `<span class="q-note">${esc(row.note)}</span>` : ""}</span>
+      <button type="button" aria-label="Edit question ${index + 1}" onclick="editQuestionnaireQuestion(${index})">Edit</button>
       <button type="button" aria-label="Move question ${index + 1} up" onclick="moveQuestionnaireQuestion(${index}, -1)">Up</button>
       <button type="button" aria-label="Move question ${index + 1} down" onclick="moveQuestionnaireQuestion(${index}, 1)">Down</button>
       <button type="button" aria-label="Remove question ${index + 1}" onclick="removeQuestionnaireQuestion(${index})">Remove</button>
@@ -10406,7 +10705,7 @@ function questionnaireEditorHtml(m) {
         ${QUESTIONNAIRE_NOTIFY.map(([value, label]) => `<option value="${value}" ${m.notify === value ? "selected" : ""}>${label}</option>`).join("")}
       </select></label>
       <p class="hint q-notify-hint">A red-flagged answer is marked ⚑ in the notification. Set a question's red flag on its row above. These choices are yours alone.</p>` : "";
-  const rows = options.map((row) => `<button type="button" class="opt" onclick="addQuestionnaireQuestion(${row.id})"><span class="opt-name">${esc(row.text)}</span><span class="tag">${esc(answerTypeLabel(row.answer_type))}</span></button>`).join("");
+  const rows = options.map((row) => `<button type="button" class="opt" onclick="addQuestionnaireQuestion(${row.id})"><span class="opt-name">${esc(row.text)}</span><span class="tag">${esc(answerLabel(row))}</span></button>`).join("");
   const more = matches.length > options.length ? `<div class="hint">${matches.length - options.length} more. Keep typing to narrow it down.</div>` : "";
   return `<div class="modal-back" onclick="if(event.target===this){state.modal=null;render()}"><div class="modal edit-modal chain-modal" onclick="event.stopPropagation()">
     <h3>${m.exerciseId ? "Edit questionnaire" : "New questionnaire"}</h3>
@@ -10427,12 +10726,26 @@ function questionnaireEditorHtml(m) {
   </div></div>`;
 }
 function questionEditorHtml(m) {
+  const elsewhere = m.questionId ? questionUse(m.questionId).filter((ex) => !m.parent || ex.id !== m.parent.exerciseId) : [];
+  const about = m.questionId
+    ? (elsewhere.length ? "Also asked in " + elsewhere.map((ex) => ex.name).join(", ") + ". Your change shows there too." : "Your change shows on every day that asks this question.")
+    : (m.parent ? "Saved to your questions, then added to this questionnaire." : "Saved to your questions. Add it to a questionnaire to ask it.");
+  const scale = m.answer_type === "scale" ? `<div class="q-scale-fields">
+      <label class="edit-field"><span>Lowest number</span><input class="field" type="number" step="1" data-focus="scale-min" value="${esc(m.scale_min)}" onchange="setQuestionScale('scale_min', this.value)"></label>
+      <label class="edit-field"><span>Highest number</span><input class="field" type="number" step="1" data-focus="scale-max" value="${esc(m.scale_max)}" onchange="setQuestionScale('scale_max', this.value)"></label>
+      <label class="edit-field"><span>Lowest means (optional)</span><input class="field" maxlength="60" data-focus="scale-low" placeholder="Terrible" value="${esc(m.scale_low)}" oninput="state.modal.scale_low=this.value"></label>
+      <label class="edit-field"><span>Highest means (optional)</span><input class="field" maxlength="60" data-focus="scale-high" placeholder="Great" value="${esc(m.scale_high)}" oninput="state.modal.scale_high=this.value"></label>
+    </div>` : "";
+  const required = m.answer_type === "text" ? `<label class="chk q-required"><input type="checkbox" ${m.required !== false ? "checked" : ""} onchange="state.modal.required=this.checked"> Response required</label>` : "";
+  const range = typedScale(m) || [1, 10];
   return `<div class="modal-back" onclick="if(event.target===this){closeQuestionEditor()}"><div class="modal edit-modal chain-modal" onclick="event.stopPropagation()">
     <h3>${m.questionId ? "Edit question" : "New question"}</h3>
-    <div class="sub">${m.parent ? "Saved to your questions, then added to this questionnaire." : "Saved to your questions. Add it to a questionnaire to ask it."}</div>
+    <div class="sub">${esc(about)}</div>
     <label class="edit-field"><span>Question</span><input class="field" data-focus="question-text" maxlength="500" placeholder="How did you sleep last night?" value="${esc(m.text || "")}" oninput="state.modal.text=this.value" onkeydown="if(event.key==='Enter'){event.preventDefault();saveQuestion()}"></label>
+    <label class="edit-field"><span>Note under the question (optional)</span><input class="field" data-focus="question-note" maxlength="500" placeholder="Count naps too" value="${esc(m.note || "")}" oninput="state.modal.note=this.value"></label>
     <label class="edit-field"><span>Answer</span><select class="field" aria-label="Answer type" onchange="state.modal.answer_type=this.value;render()">${ANSWER_TYPES.map(([value, label]) => `<option value="${value}" ${m.answer_type === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
-    ${m.prefsReady ? `<div class="edit-field q-flag-field"><span>⚑ Red flag</span><div class="q-flag">${notifFlagControl({ id: m.questionId || 0, text: m.text || "this question", answer_type: m.answer_type }, flagFitsAnswer((m.flags || {})[m.questionId || 0], m.answer_type) ? m.flags[m.questionId || 0] : null)}</div>
+    ${scale}${required}
+    ${m.prefsReady ? `<div class="edit-field q-flag-field"><span>⚑ Red flag</span><div class="q-flag">${notifFlagControl({ id: m.questionId || 0, text: m.text || "this question", answer_type: m.answer_type, scale_min: range[0], scale_max: range[1] }, flagFitsAnswer((m.flags || {})[m.questionId || 0], m.answer_type) ? m.flags[m.questionId || 0] : null)}</div>
       <p class="hint">An answer that trips the red flag is marked ⚑ when you are notified, and is what "only red-flagged answers" looks for. This choice is yours alone.</p></div>` : ""}
     <button class="full save" type="button" onclick="saveQuestion()">Save question</button>
     <button class="full" type="button" onclick="closeQuestionEditor()">${m.parent ? "Back" : "Cancel"}</button>
@@ -11047,6 +11360,141 @@ function programmedDayCount(target) {
   return saved;
 }
 // Fresh day counts for the calendars page, at most every half minute.
+function calendarRepeats(calendarId) {
+  const row = ((state.gymContext && state.gymContext.calendars) || []).find((c) => c.id === calendarId);
+  return (row && row.recurring) || [];
+}
+const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+function repeatLine(rule) {
+  const often = rule.frequency === "weekly" ? "Every " + WEEKDAYS[rule.weekday] : rule.frequency === "workouts" ? "Every workout day" : "Every day";
+  return `${often}, ${rule.placement === "end" ? "at the end" : "at the beginning"}, ${fmtShort(rule.start_date)} to ${fmtShort(rule.end_date)}${rule.require_response ? "" : " · response not required"}`;
+}
+function questionnaireChoices() {
+  return (state.serverExercises || []).filter((e) => /question/i.test(e.category || "") && (e.questions || []).length)
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+function openRecurring(id, ev) {
+  if (ev) ev.stopPropagation();
+  const target = buildAthletes().find((a) => a.id === id);
+  if (!target || !target.isCalendar) return;
+  state.athleteMenu = false;
+  state.modal = { type: "recurring", targetId: id, calendarId: target.calendarId, name: target.name, form: null };
+  if (!calendarRepeats(target.calendarId).length) newRecurring();
+  else render();
+}
+function newRecurring() {
+  const first = questionnaireChoices()[0];
+  // No end date is filled in: it is the coach's to choose.
+  state.modal.form = { id: null, exercise_id: first ? first.id : null, frequency: "daily", weekday: new Date().getDay(), start_date: todayIso(), end_date: "", placement: "start", require_response: true };
+  render();
+}
+function editRecurring(id) {
+  const rule = calendarRepeats(state.modal.calendarId).find((r) => r.id === id);
+  if (!rule) return;
+  state.modal.form = Object.assign({}, rule, { weekday: rule.weekday == null ? new Date().getDay() : rule.weekday });
+  render();
+}
+function closeRecurringForm() {
+  if (calendarRepeats(state.modal.calendarId).length) state.modal.form = null;
+  else state.modal = null;
+  render();
+}
+function recurringHtml(m) {
+  const f = m.form;
+  const rules = calendarRepeats(m.calendarId);
+  const shell = (body) => `<div class="modal-back" onclick="if(event.target===this){state.modal=null;render()}"><div class="modal edit-modal" onclick="event.stopPropagation()">
+    <h3>Recurring questionnaires</h3><div class="sub">${esc(m.name)}. Everyone on this calendar gets them.</div>${body}</div></div>`;
+  if (!f) {
+    return shell(`<div class="chain-members">${rules.map((r) => `<div class="chain-member q-member">
+        <span>${esc(r.name)}<span class="q-note">${esc(repeatLine(r))}</span></span>
+        <button type="button" onclick="editRecurring(${r.id})">Edit</button>
+        <button type="button" onclick="askStopRecurring(${r.id})">Stop</button>
+      </div>`).join("")}</div>
+      <button class="full save" type="button" onclick="newRecurring()">Add a recurring questionnaire</button>
+      <button class="full" type="button" onclick="state.modal=null;render()">Close</button>`);
+  }
+  const choices = questionnaireChoices();
+  if (!choices.length) {
+    return shell(`<p class="hint">You have no questionnaires yet. Create one in the Exercise library first.</p>
+      <button class="full" type="button" onclick="state.modal=null;render()">Close</button>`);
+  }
+  const option = (value, label, now) => `<option value="${value}" ${String(now) === String(value) ? "selected" : ""}>${esc(label)}</option>`;
+  return shell(`
+    <label class="edit-field"><span>Questionnaire</span><select class="field" onchange="state.modal.form.exercise_id=Number(this.value)">${choices.map((e) => option(e.id, e.name, f.exercise_id)).join("")}</select></label>
+    <label class="edit-field"><span>Repeats</span><select class="field" onchange="state.modal.form.frequency=this.value;render()">${option("daily", "Every day, rest days included", f.frequency)}${option("workouts", "Every day with a workout", f.frequency)}${option("weekly", "Weekly, on one day", f.frequency)}</select></label>
+    ${f.frequency === "weekly" ? `<label class="edit-field"><span>Day</span><select class="field" onchange="state.modal.form.weekday=Number(this.value)">${WEEKDAYS.map((d, i) => option(i, d, f.weekday)).join("")}</select></label>` : ""}
+    <div class="edit-fields grid">
+      <label class="edit-field"><span>First day</span><input class="field" type="date" value="${esc(f.start_date)}" onchange="state.modal.form.start_date=this.value"></label>
+      <label class="edit-field"><span>Last day</span><input class="field" type="date" min="${todayIso()}" value="${esc(f.end_date)}" onchange="state.modal.form.end_date=this.value"></label>
+    </div>
+    <label class="edit-field"><span>Where in the day</span><select class="field" onchange="state.modal.form.placement=this.value">${option("start", "At the beginning", f.placement)}${option("end", "At the end", f.placement)}</select></label>
+    <label class="chk"><input type="checkbox" ${f.require_response ? "checked" : ""} onchange="state.modal.form.require_response=this.checked"> Require Response</label>
+    <p class="hint">${f.id ? "Days from today on are updated. Answers already given stay." : "A questionnaire on a rest day does not count as a workout, so skipping it is not a missed one."}</p>
+    <button class="full save" type="button" ${m.busy ? "disabled" : ""} onclick="saveRecurring()">${m.busy ? "Saving…" : "Save"}</button>
+    <button class="full" type="button" onclick="closeRecurringForm()">Cancel</button>`);
+}
+// Read a calendar's days again from the server, which has just changed them.
+async function rereadCalendar(targetId) {
+  state.gymContext.calendars = await api("GET", "/api/calendars");
+  const days = state.calendars[targetId] || {};
+  Object.keys(days).forEach((date) => { if (days[date] && days[date].hydrated && !days[date].edited) delete days[date]; });
+  state.calendarRanges[targetId] = [];
+  if (state.athleteId === targetId) await loadCalendarSchedule(targetId);
+  else state.calendarLoaded[targetId] = false;
+}
+// What the coach has typed on this calendar goes in first, so it is not saved over the change.
+async function finishDaySaves(targetId) {
+  const days = state.calendars[targetId] || {};
+  await Promise.all(Object.keys(days).filter((date) => days[date] && days[date].edited && days[date].hydrated)
+    .map((date) => queueDaySave(targetId, date, { explicit: false })));
+}
+async function saveRecurring() {
+  const m = state.modal;
+  const f = m.form;
+  if (m.busy) return;
+  if (!f.end_date) { toast("Choose the last day"); return; }
+  if (f.end_date < f.start_date) { toast("The last day is before the first day"); return; }
+  m.busy = true;
+  render();
+  try {
+    await finishDaySaves(m.targetId);
+    const body = { exercise_id: f.exercise_id, frequency: f.frequency, weekday: f.frequency === "weekly" ? f.weekday : null, start_date: f.start_date, end_date: f.end_date, placement: f.placement, require_response: !!f.require_response, today: todayIso() };
+    const saved = f.id ? await api("PUT", "/api/recurring/" + f.id, body) : await api("POST", "/api/calendars/" + m.calendarId + "/recurring", body);
+    await rereadCalendar(m.targetId);
+    m.form = null;
+    toast(`${saved.name} is on ${saved.days} day${saved.days === 1 ? "" : "s"}`);
+  } catch (err) {
+    toast(err.message || "Could not save that");
+  }
+  m.busy = false;
+  render();
+}
+function askStopRecurring(id) {
+  const m = state.modal;
+  const rule = calendarRepeats(m.calendarId).find((r) => r.id === id);
+  if (!rule) return;
+  state.modal = {
+    type: "confirm",
+    parent: m,
+    title: `Stop repeating "${rule.name}"?`,
+    body: "It comes off the days it was added to, from today on, where nobody has answered it. Answers already given stay, and so does any you placed yourself.",
+    confirmLabel: "Stop repeating",
+    onConfirm: async () => {
+      state.modal = null;
+      render();
+      try {
+        await finishDaySaves(m.targetId);
+        await api("DELETE", "/api/recurring/" + id + "?today=" + todayIso());
+        await rereadCalendar(m.targetId);
+        toast("Stopped");
+      } catch (err) {
+        toast(err.message || "Could not stop that");
+      }
+      render();
+    }
+  };
+  render();
+}
 async function refreshCalendarCounts() {
   const now = Date.now();
   if (refreshCalendarCounts.busy || now - (refreshCalendarCounts.at || 0) < 30000 || !state.gymContext) return;
@@ -11071,7 +11519,7 @@ function calendarsView() {
       <td><span class="ui-person">${uiAvatar(a.name)}<span class="who"><b>${esc(a.name)}</b>${a.email ? `<small>${esc(a.email)}</small>` : ""}</span></span></td>
       <td>${a.athleteNames.length ? a.athleteNames.map((n) => `<span class="ui-badge blue">${esc(n)}</span>`).join(" ") : `<span class="ui-badge amber"><span class="ui-dot"></span>Nobody yet</span>`}</td>
       <td class="num">${programmedDayCount(a)}</td>
-      <td class="row-actions"><button class="btn btn-ghost btn-sm" type="button" onclick="editCalendar('${a.id}')">Edit</button><button class="btn btn-ghost btn-sm btn-danger" type="button" onclick="askDeleteCalendar('${a.id}')">Delete</button><button class="btn btn-secondary btn-sm" type="button" onclick="switchAthlete('${esc(a.id)}');state.view='build';render()">Open calendar</button></td>
+      <td class="row-actions"><button class="btn btn-ghost btn-sm" type="button" onclick="editCalendar('${a.id}')">Edit</button><button class="btn btn-ghost btn-sm" type="button" onclick="openRecurring('${a.id}')">Questionnaires${calendarRepeats(a.calendarId).length ? ` (${calendarRepeats(a.calendarId).length})` : ""}</button><button class="btn btn-ghost btn-sm btn-danger" type="button" onclick="askDeleteCalendar('${a.id}')">Delete</button><button class="btn btn-secondary btn-sm" type="button" onclick="switchAthlete('${esc(a.id)}');state.view='build';render()">Open calendar</button></td>
     </tr>`).join("");
   return uiPage(`
     ${uiHead("Coach tools", "Calendars", "Every calendar you program. An athlete follows one calendar at a time and sees it live.", "")}
@@ -12930,6 +13378,7 @@ function modalHtml() {
   if (m.type === "tb-import") return teamBuildrImportHtml(m);
   if (m.type === "questionnaire") return questionnaireEditorHtml(m);
   if (m.type === "question") return questionEditorHtml(m);
+  if (m.type === "recurring") return recurringHtml(m);
   if (m.type === "chain-scope") return chainScopeHtml(m);
   if (m.type === "ex-history") return exerciseHistoryHtml(m);
   if (m.type === "ex-journal") return exerciseJournalHtml(m);
@@ -13063,6 +13512,11 @@ document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape" && state.editor && state.view === "build" && !state.modal) {
     ev.preventDefault();
     discardEditor();
+    return;
+  }
+  if (ev.key === "Enter" && !ev.isComposing && ev.target.matches && ev.target.matches("table.sets input[data-keep]")) {
+    ev.preventDefault();
+    nextSetBox(ev.target);
     return;
   }
   const tag = (ev.target.tagName || "").toLowerCase();
@@ -14313,6 +14767,7 @@ window.removeAthleteFromGroup = removeAthleteFromGroup;
 window.assignCalendar = assignCalendar;
 window.addCalendar = addCalendar;
 window.editCalendar = editCalendar;
+Object.assign(window, { openRecurring, newRecurring, editRecurring, closeRecurringForm, saveRecurring, askStopRecurring });
 window.askDeleteCalendar = askDeleteCalendar;
 window.deleteCalendar = deleteCalendar;
 window.openAthleteInBuild = openAthleteInBuild;
@@ -14995,13 +15450,20 @@ function notifFlagControl(q, rule) {
   const id = q.id;
   if (q.answer_type === "scale") {
     const op = rule && (rule.op === "lte" || rule.op === "gte") ? rule.op : "";
-    const value = rule && rule.value ? rule.value : (op === "gte" ? "8" : "3");
-    const numbers = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => `<option ${String(n) === String(value) ? "selected" : ""}>${n}</option>`).join("");
-    return `<select aria-label="Red flag for ${esc(q.text)}" onchange="setNotifFlag(${id}, this.value, this.value==='gte'?'8':'3')">
+    // A new flag starts a fifth of the way in from its end: 3 or 8 on a 1-10 scale.
+    const [low, high] = scaleRange(q);
+    const step = Math.round((high - low) / 5);
+    const starts = { lte: String(low + step), gte: String(high - step) };
+    const value = rule && rule.value != null && rule.value !== "" ? rule.value : starts[op || "lte"];
+    const listed = Array.from({ length: Math.min(high - low + 1, SCALE_BUTTONS_MAX) }, (_, n) => String(low + n));
+    const number = high - low < SCALE_BUTTONS_MAX
+      ? `<select aria-label="Number" onchange="setNotifFlag(${id}, '${op}', this.value)">${(listed.indexOf(String(value)) < 0 ? [String(value)] : []).concat(listed).map((n) => `<option ${n === String(value) ? "selected" : ""}>${esc(n)}</option>`).join("")}</select>`
+      : `<input type="number" step="1" min="${low}" max="${high}" aria-label="Number" value="${esc(value)}" onchange="setNotifFlag(${id}, '${op}', this.value)">`;
+    return `<select aria-label="Red flag for ${esc(q.text)}" onchange="setNotifFlag(${id}, this.value, this.value==='gte'?'${starts.gte}':'${starts.lte}')">
         <option value="" ${op ? "" : "selected"}>No red flag</option>
         <option value="lte" ${op === "lte" ? "selected" : ""}>Flag at or below</option>
         <option value="gte" ${op === "gte" ? "selected" : ""}>Flag at or above</option>
-      </select>${op ? `<select aria-label="Number" onchange="setNotifFlag(${id}, '${op}', this.value)">${numbers}</select>` : ""}`;
+      </select>${op ? number : ""}`;
   }
   if (q.answer_type === "yes_no") {
     const value = rule && rule.op === "eq" ? rule.value : "";

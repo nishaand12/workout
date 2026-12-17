@@ -26,6 +26,12 @@ class Settings:
         email.strip().lower() for email in os.getenv("SUPER_ADMIN_EMAILS", "").split(",") if email.strip()
     )
 
+    # While on, an exercise any coach adds goes into the list every gym shares. Turn it off once
+    # the shared list is big enough: from then on what a coach adds stays in their own gym, and
+    # only the app owner adds to, renames or recategorises the shared list. Nothing already in
+    # the list changes, and it can be turned back on.
+    SHARED_LIBRARY_OPEN: bool = os.getenv("SHARED_LIBRARY_OPEN", "").strip().lower() not in ("false", "0", "no", "off")
+
     # Notification emails go through Resend (resend.com). Leave these unset and no email is
     # sent; the in-app notifications still work.
     RESEND_API_KEY: str = os.getenv("RESEND_API_KEY", "").strip()

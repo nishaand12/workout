@@ -116,8 +116,8 @@ def list_descriptions(db: Session, user: User) -> dict:
     return {**_usage(gym), "rows": [_row_payload(row) for row in rows if row.text or row.draft or row.image_url]}
 
 
-def _exercise(db: Session, exercise_id: int) -> Exercise:
-    exercise = db.query(Exercise).filter(Exercise.id == exercise_id).first()
+def _exercise(db: Session, user: User, exercise_id: int) -> Exercise:
+    exercise = library.find_visible(db, user, exercise_id)
     if not exercise:
         raise HTTPException(status_code=404, detail="Exercise not found")
     return exercise
@@ -146,7 +146,7 @@ def save_description(db: Session, user: User, exercise_id: int, text: Optional[s
                      image_url: Optional[str] = None, discard_draft: bool = False) -> dict:
     """A coach saves the text that prints. Saving it is the approval, and clears any draft."""
     gym = require_enabled(db, user)
-    exercise = _exercise(db, exercise_id)
+    exercise = _exercise(db, user, exercise_id)
     row = _row(db, gym, exercise, create=True)
     if text is not None:
         cleaned = text.replace("\r\n", "\n").strip()
@@ -224,7 +224,7 @@ def draft_description(db: Session, user: User, exercise_id: int) -> dict:
     gym = require_enabled(db, user)
     if not ai_ready():
         raise HTTPException(status_code=503, detail="AI drafts are not set up. Write the description yourself.")
-    exercise = _exercise(db, exercise_id)
+    exercise = _exercise(db, user, exercise_id)
     if (exercise.category or "").strip().lower() in NOT_DESCRIBED:
         raise HTTPException(status_code=400, detail="Notes and questionnaires do not have a description.")
     view = library.resolve_one(db, user, exercise)

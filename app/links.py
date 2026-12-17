@@ -27,6 +27,7 @@ from fastapi import HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app import recurring
 from app import access, crud, notify
 from app.config import settings
 from app.models import AccessLink, NotificationSetting, User
@@ -324,6 +325,10 @@ def _minutes(clock: str) -> int:
     return int(hours) * 60 + int(minutes)
 
 
+def _day_kind(workout) -> str:
+    return "questionnaire" if recurring.questions_only(workout) else "workout"
+
+
 def _reminder_text(db: Session, athlete: User, coach: User, row: dict, base: str) -> str:
     workout = row.get("workout")
     names = []
@@ -332,7 +337,7 @@ def _reminder_text(db: Session, athlete: User, coach: User, row: dict, base: str
         if name and name not in names:
             names.append(name)
     title = row.get("title") or "Workout"
-    lines = [f"Hi {_first_name(athlete)},", "", f"You have a workout today from {(coach.name or '').strip() or 'your coach'}: {title}"]
+    lines = [f"Hi {_first_name(athlete)},", "", f"You have a {_day_kind(workout)} today from {(coach.name or '').strip() or 'your coach'}: {title}"]
     if names:
         lines.append("")
         lines += [f"  - {name}" for name in names[:12]]
@@ -466,4 +471,4 @@ def _remind(db: Session, athlete: User, coach: User, choice: dict, today: str, b
     athlete.reminded_on = today
     db.commit()
     text = _reminder_text(db, athlete, coach, day, base)
-    return notify.send_email(athlete.email, f"Today's workout: {day.get('title') or 'Workout'}", text, footer=False)
+    return notify.send_email(athlete.email, f"Today's {_day_kind(day.get('workout'))}: {day.get('title') or 'Workout'}", text, footer=False)

@@ -144,7 +144,8 @@ const noteCard = lib.previewSheet(day.items[3], {});
 assert.ok(noteCard.includes("Read this"));
 assert.ok(!noteCard.includes("Complete"));
 const circuitCard = lib.previewSheet(day.items[4], {});
-assert.equal((circuitCard.match(/Complete/g) || []).length, 1);
+// The preview shows what the athlete did; it has no button that would do it for them.
+assert.ok(circuitCard.includes("Not done yet") && !circuitCard.includes("<button"));
 
 const instance = day.items[0].chainInstance;
 lib.breakChain("2026-10-21", instance);
@@ -174,7 +175,7 @@ assert.equal(restored[0].chainInstance, restored[1].chainInstance);
 assert.equal(restored[0].videoUrl, "https://youtu.be/squat");
 assert.equal(restored[1].videoUrl, "https://youtu.be/circuit");
 assert.equal(restored[1].type, "circuit");
-assert.equal((lib.previewSheet(restored[1], {}).match(/Complete/g) || []).length, 1);
+assert.ok(lib.previewSheet(restored[1], {}).includes("Not done yet"));
 
 function cloneRows(rows) {
   return JSON.parse(JSON.stringify(rows));

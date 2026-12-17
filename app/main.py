@@ -49,6 +49,8 @@ from app.schemas import (
 from app import crud
 from app import journal
 from app import notify
+from app import questionnaires
+from app import recurring
 from app import links
 from app import programs
 from app import handouts
@@ -57,6 +59,7 @@ from app import invoices
 from app.schemas import InvoiceSettingsWrite, InvoicePlanWrite, InvoiceSendWrite, InvoiceStatusWrite
 from app.schemas import HandoutDescription, HandoutDescriptions, HandoutDescriptionWrite, HandoutDraft, GymFeatures, GymFeaturesWrite
 from app.schemas import GymBrand, GymBrandWrite, AthleteReminderUpdate, LinkSignIn, ProgramLinkRequest, ProgramLinkResponse, SavedProgramWrite, SavedProgramUpdate, SavedProgramResponse
+from app.schemas import RecurringWrite, RecurringResponse
 from app.schemas import ExerciseNoteWrite, SessionMessageWrite, NotificationsRead, NotificationSettingsWrite, QuestionFlagWrite, QuestionnaireNotifyWrite
 
 logger = logging.getLogger(__name__)
@@ -216,6 +219,8 @@ def ensure_schema_migrations():
             ("completion_only", "BOOLEAN DEFAULT FALSE"),
             # Who added it: only they, or the app owner, rename it or change its category.
             ("created_by", "INTEGER REFERENCES users(id) ON DELETE SET NULL"),
+            # The one gym that has it. Empty means the shared list.
+            ("gym_id", "INTEGER REFERENCES gyms(id) ON DELETE CASCADE"),
         )
         added_sets = "default_sets" not in ecols
         for name, ddl in exercise_additions:
@@ -228,6 +233,34 @@ def ensure_schema_migrations():
                 "OR LOWER(COALESCE(category, '')) LIKE '%question%'"
             )
 
+        # A name used to be unique across every gym. It is now unique in the shared list and
+        # within each gym. The new indexes go in before the old one comes out.
+        statements.append("CREATE UNIQUE INDEX IF NOT EXISTS uq_exercises_shared_name ON exercises (name) WHERE gym_id IS NULL")
+        statements.append("CREATE UNIQUE INDEX IF NOT EXISTS uq_exercises_gym_name ON exercises (gym_id, name)")
+        statements.append("CREATE INDEX IF NOT EXISTS ix_exercises_gym_id ON exercises (gym_id)")
+        constraints = {c["name"] for c in inspector.get_unique_constraints("exercises") if c["column_names"] == ["name"] and c["name"]}
+        for name in constraints:
+            statements.append(f'ALTER TABLE exercises DROP CONSTRAINT IF EXISTS "{name}"')
+        for index in inspector.get_indexes("exercises"):
+            if index["unique"] and index["column_names"] == ["name"] and index["name"] not in constraints | {"uq_exercises_shared_name"}:
+                statements.append(f'DROP INDEX IF EXISTS "{index["name"]}"')
+                statements.append("CREATE INDEX IF NOT EXISTS ix_exercises_name ON exercises (name)")
+
+    if "questions" in tables:
+        qcols = {c["name"] for c in inspector.get_columns("questions")}
+        for name, ddl in (
+            ("gym_id", "INTEGER REFERENCES gyms(id) ON DELETE CASCADE"),
+            ("note", "TEXT DEFAULT '' NOT NULL"),
+            ("scale_min", "INTEGER DEFAULT 1 NOT NULL"),
+            ("scale_max", "INTEGER DEFAULT 10 NOT NULL"),
+            ("scale_low", "VARCHAR(60) DEFAULT '' NOT NULL"),
+            ("scale_high", "VARCHAR(60) DEFAULT '' NOT NULL"),
+            ("required", "BOOLEAN DEFAULT TRUE NOT NULL"),
+        ):
+            if name not in qcols:
+                statements.append(f"ALTER TABLE questions ADD COLUMN {name} {ddl}")
+        statements.append("CREATE INDEX IF NOT EXISTS ix_questions_gym_id ON questions (gym_id)")
+
     if "workout_exercises" in tables:
         wecols = {c["name"] for c in inspector.get_columns("workout_exercises")}
         chain_columns = (
@@ -236,10 +269,12 @@ def ensure_schema_migrations():
             ("chain_name", "VARCHAR(255) DEFAULT ''"),
             ("chain_kind", "VARCHAR(32) DEFAULT ''"),
             ("chain_order", "INTEGER DEFAULT 0"),
+            ("recurring_id", "INTEGER"),
         )
         for name, ddl in chain_columns:
             if name not in wecols:
                 statements.append(f"ALTER TABLE workout_exercises ADD COLUMN {name} {ddl}")
+        statements.append("CREATE INDEX IF NOT EXISTS ix_workout_exercises_recurring_id ON workout_exercises (recurring_id)")
         fold_columns = (
             ("chain_coach_open", "BOOLEAN DEFAULT FALSE"),
             ("chain_athlete_open", "BOOLEAN DEFAULT FALSE"),
@@ -323,6 +358,7 @@ async def lifespan(app: FastAPI):
             crud.migrate_hidden_to_coaches(db)
             library.assign_chains_to_gyms(db)
             crud.backfill_questionnaire_questions(db)
+            questionnaires.assign_to_gyms(db)
         finally:
             db.close()
     except Exception as exc:
@@ -484,13 +520,12 @@ def list_exercises(
     db: Session = Depends(get_db),
     current_user: crud.User = Depends(require_auth),
 ):
-    return library.resolve_for(db, current_user, crud.get_exercises(db, category=category, search=search))
+    return library.resolve_for(db, current_user, crud.get_exercises(db, category=category, search=search, gym_id=current_user.gym_id))
 
 @app.post("/api/exercises", response_model=ExerciseResponse, status_code=status.HTTP_201_CREATED)
 def create_exercise(exercise_in: ExerciseCreate, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
     library.require_library_coach(current_user)
-    existing = db.query(Exercise).filter(func.lower(Exercise.name) == (exercise_in.name or "").strip().lower()).first()
-    if existing:
+    if library.find_by_name(db, current_user.gym_id, exercise_in.name):
         raise HTTPException(status_code=400, detail="Exercise with this name already exists")
     return library.resolve_one(db, current_user, crud.create_exercise(db, exercise_in, current_user))
 
@@ -509,11 +544,11 @@ async def read_teambuildr_pdf(request: Request, db: Session = Depends(get_db), c
     except teambuildr.TeamBuildrError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     hidden = set(crud.hidden_exercise_ids(db, current_user))
-    library = [
+    known = [
         {"id": row.id, "name": row.name, "category": row.category or ""}
-        for row in db.query(Exercise).all() if row.id not in hidden
+        for row in crud.get_exercises(db, limit=None, gym_id=current_user.gym_id) if row.id not in hidden
     ]
-    parsed["matches"] = teambuildr.match_names(teambuildr.imported_names(parsed), library)
+    parsed["matches"] = teambuildr.match_names(teambuildr.imported_names(parsed), known)
     return parsed
 
 @app.post("/api/exercises/bulk", response_model=ExerciseImportResponse)
@@ -527,8 +562,8 @@ def update_exercise(exercise_id: int, exercise_in: ExerciseUpdate, db: Session =
         raise HTTPException(status_code=404, detail="Exercise not found")
     return updated
 
-def _library_exercise(db: Session, exercise_id: int) -> Exercise:
-    exercise = db.query(Exercise).filter(Exercise.id == exercise_id).first()
+def _library_exercise(db: Session, user: crud.User, exercise_id: int) -> Exercise:
+    exercise = library.find_visible(db, user, exercise_id)
     if not exercise:
         raise HTTPException(status_code=404, detail="Exercise not found")
     return exercise
@@ -536,12 +571,12 @@ def _library_exercise(db: Session, exercise_id: int) -> Exercise:
 @app.get("/api/exercises/{exercise_id}/layers")
 def exercise_layers(exercise_id: int, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
     """The layers of defaults this person may change: their own, their gym's (admins), the shared list's (app owner)."""
-    return library.layers_payload(db, current_user, _library_exercise(db, exercise_id))
+    return library.layers_payload(db, current_user, _library_exercise(db, current_user, exercise_id))
 
 @app.post("/api/exercises/{exercise_id}/apply-gym-defaults")
 def apply_gym_defaults(exercise_id: int, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
     """A gym admin clears every coach's own values for this exercise, so the whole gym follows the gym's defaults."""
-    count = library.apply_gym_to_coaches(db, current_user, _library_exercise(db, exercise_id))
+    count = library.apply_gym_to_coaches(db, current_user, _library_exercise(db, current_user, exercise_id))
     db.commit()
     return {"coaches": count}
 
@@ -580,8 +615,8 @@ def workout_exercise_logged_sets(
 
 # Questions are written once and strung into questionnaires, the way exercises go into chains.
 @app.get("/api/questions", response_model=List[QuestionResponse])
-def list_questions(db: Session = Depends(get_db)):
-    return crud.list_questions(db)
+def list_questions(db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return crud.list_questions(db, current_user)
 
 @app.post("/api/questions", response_model=QuestionResponse, status_code=status.HTTP_201_CREATED)
 def create_question(body: QuestionWrite, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
@@ -703,6 +738,8 @@ def create_workout(
 ):
     if viewer is not None and not _staff(viewer):
         raise HTTPException(status_code=403, detail="Athlete accounts do not have coach tools.")
+    if viewer is not None and viewer.gym_id:
+        library.check_placeable(db, viewer, workout_in.exercises)
     workout = crud.create_workout(db, workout_in)
     if viewer is not None and viewer.gym_id:
         workout.gym_id = viewer.gym_id
@@ -712,14 +749,18 @@ def create_workout(
     return workout
 
 @app.put("/api/workouts/{workout_id}", response_model=WorkoutDetailResponse)
-def update_workout(workout_id: int, workout_in: WorkoutUpdate, db: Session = Depends(get_db)):
+def update_workout(workout_id: int, workout_in: WorkoutUpdate, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    workout = crud.require_managed_workout(db, current_user, workout_id)
+    if workout_in.exercises:
+        library.check_placeable(db, current_user, workout_in.exercises, workout)
     w = crud.update_workout(db, workout_id, workout_in)
     if not w:
         raise HTTPException(status_code=404, detail="Workout not found")
     return w
 
 @app.delete("/api/workouts/{workout_id}")
-def delete_workout(workout_id: int, db: Session = Depends(get_db)):
+def delete_workout(workout_id: int, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    crud.require_managed_workout(db, current_user, workout_id)
     success = crud.delete_workout(db, workout_id)
     if not success:
         raise HTTPException(status_code=404, detail="Workout not found")
@@ -740,7 +781,8 @@ def copy_week(
     return new_workouts
 
 @app.post("/api/workouts/{workout_id}/reschedule", response_model=WorkoutResponse)
-def reschedule_workout(workout_id: int, req: RescheduleWorkoutRequest, db: Session = Depends(get_db)):
+def reschedule_workout(workout_id: int, req: RescheduleWorkoutRequest, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    crud.require_managed_workout(db, current_user, workout_id)
     updated = crud.reschedule_workout(db, workout_id, req.calendar_date)
     if not updated:
         raise HTTPException(status_code=404, detail="Workout not found")
@@ -751,13 +793,18 @@ def get_calendar(
     start_date: str = Query(..., description="Start date in YYYY-MM-DD"),
     end_date: str = Query(..., description="End date in YYYY-MM-DD"),
     user_id: Optional[int] = Query(None, description="Optional user ID"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: crud.User = Depends(require_auth),
 ):
-    return crud.get_calendar_workouts(db, start_date=start_date, end_date=end_date, user_id=user_id)
+    if not _staff(current_user):
+        user_id = user_id or current_user.id
+    if user_id:
+        access.require_seen(db, current_user, crud.get_user(db, user_id), "You cannot view that athlete's schedule.")
+    return crud.get_calendar_workouts(db, start_date=start_date, end_date=end_date, user_id=user_id, gym_id=current_user.gym_id)
 
 @app.get("/api/programs")
-def get_programs(db: Session = Depends(get_db)):
-    return crud.get_programs_and_weeks(db)
+def get_programs(db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return crud.get_programs_and_weeks(db, current_user.gym_id)
 
 @app.post("/api/weeks/add-workout", response_model=WorkoutResponse, status_code=status.HTTP_201_CREATED)
 def add_workout_to_day(
@@ -810,10 +857,11 @@ def delete_saved_program(program_id: int, db: Session = Depends(get_db), current
     programs.delete_program(db, current_user, program_id)
 
 # Workout Session & Logging Endpoints
-@app.get("/api/sessions/active/{workout_id}", response_model=WorkoutSessionDetailResponse)
+@app.get("/api/sessions/active/{workout_id}", response_model=Optional[WorkoutSessionDetailResponse])
 def get_active_session(
     workout_id: int,
     user_id: Optional[int] = Query(None),
+    peek: bool = Query(False, description="Only look: answer null, and start nothing, when there is no session"),
     db: Session = Depends(get_db),
     viewer: Optional[crud.User] = Depends(get_current_user),
 ):
@@ -825,17 +873,20 @@ def get_active_session(
         user_id = viewer.id
     elif viewer is not None and user_id and user_id not in access.athlete_ids_for(db, viewer) and user_id != viewer.id:
         raise HTTPException(status_code=403, detail="That athlete is not on a team you lead.")
+    if viewer is not None and _staff(viewer):
+        workout = crud.get_workout(db, workout_id)
+        if workout and workout.gym_id and workout.gym_id != viewer.gym_id:
+            raise HTTPException(status_code=403, detail="That workout belongs to another gym.")
+    if peek:
+        return crud.latest_session(db, workout_id, user_id) if user_id else None
     session = crud.get_or_create_active_session(db, workout_id, user_id=user_id)
     if not session:
         raise HTTPException(status_code=404, detail="Workout not found")
     return session
 
 @app.get("/api/sessions/{session_id}", response_model=WorkoutSessionDetailResponse)
-def get_session(session_id: int, db: Session = Depends(get_db)):
-    session = crud.get_session_details(db, session_id)
-    if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
-    return session
+def get_session(session_id: int, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return crud.session_for_writer(db, current_user, session_id)
 
 @app.post("/api/sessions/{session_id}/sets", response_model=SetLogResponse)
 def log_set(
@@ -1019,16 +1070,18 @@ def set_session_duration(
 def finish_session(
     session_id: int,
     notes: Optional[str] = Query(""),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: crud.User = Depends(require_auth),
 ):
+    crud.session_for_writer(db, current_user, session_id)
     session = crud.complete_session(db, session_id, notes=notes)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
     return session
 
 @app.get("/api/sessions", response_model=List[WorkoutSessionResponse])
-def list_sessions(db: Session = Depends(get_db)):
-    return crud.get_recent_sessions(db)
+def list_sessions(db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return crud.get_recent_sessions(db, current_user)
 
 # Personal Records Endpoints
 @app.get("/api/records", response_model=List[PersonalRecordResponse])
@@ -1038,6 +1091,8 @@ def list_records(
     db: Session = Depends(get_db),
     viewer: Optional[crud.User] = Depends(get_current_user),
 ):
+    if viewer is not None and user_id:
+        access.require_seen(db, viewer, crud.get_user(db, user_id), "You cannot view that person's records.")
     return crud.get_personal_records(db, user_id=user_id, include_global=include_global, viewer=viewer)
 
 @app.post("/api/records", response_model=PersonalRecordResponse, status_code=status.HTTP_201_CREATED)
@@ -1048,17 +1103,29 @@ def create_record(
 ):
     if viewer is not None and record_in.user_id is None:
         record_in.user_id = viewer.id
+    if viewer is not None:
+        access.require_seen(db, viewer, crud.get_user(db, record_in.user_id), "You cannot add a record for that person.")
     return crud.add_personal_record(db, record_in)
 
+def _require_record(db: Session, viewer: crud.User, record_id: int) -> None:
+    """The person whose record it is, or someone who looks after them, may change it."""
+    record = db.query(crud.PersonalRecord).filter(crud.PersonalRecord.id == record_id).first()
+    if not record:
+        raise HTTPException(status_code=404, detail="Record not found")
+    owner = crud.get_user(db, record.user_id) if record.user_id else None
+    access.require_seen(db, viewer, owner, "You cannot change that record.")
+
 @app.put("/api/records/{record_id}", response_model=PersonalRecordResponse)
-def update_record(record_id: int, record_in: PersonalRecordUpdate, db: Session = Depends(get_db)):
+def update_record(record_id: int, record_in: PersonalRecordUpdate, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    _require_record(db, current_user, record_id)
     record = crud.update_personal_record(db, record_id, record_in)
     if not record:
         raise HTTPException(status_code=404, detail="Record not found")
     return record
 
 @app.delete("/api/records/{record_id}")
-def delete_record(record_id: int, db: Session = Depends(get_db)):
+def delete_record(record_id: int, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    _require_record(db, current_user, record_id)
     success = crud.delete_personal_record(db, record_id)
     if not success:
         raise HTTPException(status_code=404, detail="Record not found")
@@ -1248,15 +1315,20 @@ def get_user(
     return user
 
 @app.post("/api/users", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
-def create_user(user_in: UserCreate, db: Session = Depends(get_db)):
+def create_user(user_in: UserCreate, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    if not _staff(current_user):
+        raise HTTPException(status_code=403, detail="Athlete accounts do not have coach tools.")
+    if user_in.role == "admin":
+        raise HTTPException(status_code=403, detail="Only creating a gym makes an admin.")
     return crud.create_user(db, user_in)
 
 @app.put("/api/users/{user_id}", response_model=UserResponse)
-def update_user(user_id: int, user_in: UserUpdate, db: Session = Depends(get_db)):
-    user = crud.update_user(db, user_id, user_in)
-    if not user:
+def update_user(user_id: int, user_in: UserUpdate, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    target = crud.get_user(db, user_id)
+    if not target:
         raise HTTPException(status_code=404, detail="User not found")
-    return user
+    access.check_user_changes(db, current_user, target, user_in.model_dump(exclude_unset=True))
+    return crud.update_user(db, user_id, user_in)
 
 @app.delete("/api/users/{user_id}")
 def delete_user(
@@ -1291,11 +1363,8 @@ def list_groups(
     return crud.get_groups(db, viewer=viewer)
 
 @app.get("/api/groups/{group_id}", response_model=GroupResponse)
-def get_group(group_id: int, db: Session = Depends(get_db)):
-    group = crud.get_group(db, group_id)
-    if not group:
-        raise HTTPException(status_code=404, detail="Group not found")
-    return group
+def get_group(group_id: int, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return access.require_team(current_user, crud.get_group(db, group_id))
 
 @app.post("/api/groups", response_model=GroupResponse, status_code=status.HTTP_201_CREATED)
 def create_group(
@@ -1344,7 +1413,13 @@ def create_group(
     return group
 
 @app.put("/api/groups/{group_id}", response_model=GroupResponse)
-def update_group(group_id: int, group_in: GroupUpdate, db: Session = Depends(get_db)):
+def update_group(group_id: int, group_in: GroupUpdate, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    team = access.require_team(current_user, crud.get_group(db, group_id))
+    if group_in.coach_id is not None and group_in.coach_id != team.coach_id:
+        access.require_admin(current_user)
+        coach = crud.get_user(db, group_in.coach_id)
+        if not access.same_gym(current_user, coach) or not access.is_coach(coach):
+            raise HTTPException(status_code=400, detail="Choose a coach in your gym.")
     group = crud.update_group(db, group_id, group_in)
     if not group:
         raise HTTPException(status_code=404, detail="Group not found")
@@ -1375,8 +1450,16 @@ def delete_group(
 class BatchGroupMembersRequest(BaseModel):
     user_ids: List[int]
 
+def _same_gym_people(db: Session, viewer: crud.User, user_ids: List[int]) -> None:
+    for user_id in user_ids:
+        person = crud.get_user(db, user_id)
+        if person and not access.same_gym(viewer, person):
+            raise HTTPException(status_code=403, detail="That person is not in your gym.")
+
 @app.post("/api/groups/{group_id}/members/batch")
-def add_batch_members(group_id: int, req: BatchGroupMembersRequest, db: Session = Depends(get_db)):
+def add_batch_members(group_id: int, req: BatchGroupMembersRequest, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    access.require_team(current_user, crud.get_group(db, group_id))
+    _same_gym_people(db, current_user, req.user_ids)
     success = crud.bulk_assign_athletes_to_group(db, group_id, req.user_ids)
     if not success:
         raise HTTPException(status_code=400, detail="Group not found")
@@ -1395,6 +1478,7 @@ def add_group_member(
             pass
         else:
             access.assert_leads_team(db, viewer, team)
+        _same_gym_people(db, viewer, [user_id])
     success = crud.add_user_to_group(db, group_id, user_id)
     if not success:
         raise HTTPException(status_code=400, detail="An athlete belongs to exactly one team.")
@@ -1487,7 +1571,7 @@ def assign_program(
     _guard_assignment_target(db, viewer, req.user_id, req.group_id)
     if viewer is not None:
         req.assigned_by_coach_id = viewer.id
-    result = crud.assign_program(db, req)
+    result = crud.assign_program(db, req, gym_id=viewer.gym_id if viewer else None)
     if result["dated_count"] == 0:
         raise HTTPException(
             status_code=400,
@@ -1498,7 +1582,10 @@ def assign_program(
     return result["created"]
 
 @app.delete("/api/assignments/{assignment_id}")
-def delete_assignment(assignment_id: int, db: Session = Depends(get_db)):
+def delete_assignment(assignment_id: int, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    row = db.query(crud.WorkoutAssignment).filter(crud.WorkoutAssignment.id == assignment_id).first()
+    if row and not crud.manages_assignment(db, current_user, row):
+        raise HTTPException(status_code=403, detail="You cannot change that schedule.")
     success = crud.delete_assignment(db, assignment_id)
     if not success:
         raise HTTPException(status_code=404, detail="Assignment not found")
@@ -1527,14 +1614,18 @@ class MarkPresentRequest(BaseModel):
     date: str
 
 @app.post("/api/coach/remediate/push-to-tomorrow")
-def push_to_tomorrow(req: PushToTomorrowRequest, db: Session = Depends(get_db)):
+def push_to_tomorrow(req: PushToTomorrowRequest, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    access.require_staff_of(db, current_user, crud.get_user(db, req.user_id), "That athlete is not on a team you lead.")
     new_date = crud.push_assignment_to_tomorrow(db, req.user_id, req.current_date)
     if not new_date:
         raise HTTPException(status_code=400, detail="Could not reschedule workout")
     return {"message": "Pushed to tomorrow", "new_date": new_date}
 
 @app.post("/api/coach/remediate/mark-present")
-def mark_present(req: MarkPresentRequest, db: Session = Depends(get_db)):
+def mark_present(req: MarkPresentRequest, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    athlete = access.require_staff_of(db, current_user, crud.get_user(db, req.user_id), "That athlete is not on a team you lead.")
+    if not crud.athlete_can_read_workout(db, athlete, req.workout_id):
+        raise HTTPException(status_code=403, detail="That workout is not on their schedule.")
     session = crud.mark_athlete_workout_completed(db, req.user_id, req.workout_id, req.date)
     if not session:
         raise HTTPException(status_code=400, detail="Could not mark session complete")
@@ -1852,6 +1943,31 @@ def update_calendar(
 def delete_calendar(calendar_id: int, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
     crud.delete_calendar(db, current_user, calendar_id)
     return {"message": "Calendar deleted"}
+
+def _coach_calendar(db: Session, viewer: crud.User, calendar_id: int):
+    if not _staff(viewer):
+        raise HTTPException(status_code=403, detail="Athlete accounts do not have coach tools.")
+    return crud.require_calendar(db, viewer, calendar_id)
+
+def _recurring_rule(db: Session, viewer: crud.User, rule_id: int):
+    rule = db.query(recurring.RecurringQuestionnaire).filter(recurring.RecurringQuestionnaire.id == rule_id).first()
+    if not rule:
+        raise HTTPException(status_code=404, detail="That recurring questionnaire is already gone.")
+    _coach_calendar(db, viewer, rule.calendar_id)
+    return rule
+
+# A questionnaire that repeats on a calendar until an end date.
+@app.post("/api/calendars/{calendar_id}/recurring", response_model=RecurringResponse, status_code=status.HTTP_201_CREATED)
+def create_recurring(calendar_id: int, body: RecurringWrite, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return recurring.create(db, current_user, _coach_calendar(db, current_user, calendar_id), body)
+
+@app.put("/api/recurring/{rule_id}", response_model=RecurringResponse)
+def update_recurring(rule_id: int, body: RecurringWrite, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return recurring.change(db, current_user, _recurring_rule(db, current_user, rule_id), body)
+
+@app.delete("/api/recurring/{rule_id}")
+def stop_recurring(rule_id: int, today: Optional[str] = Query(None), db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return {"days": recurring.stop(db, _recurring_rule(db, current_user, rule_id), today)}
 
 @app.get("/api/personal-bests", response_model=List[PersonalBest])
 def list_personal_bests(

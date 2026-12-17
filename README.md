@@ -35,6 +35,7 @@ When running locally, access the app from any device on your Tailnet (e.g., iPho
   * A phase has three boxes: goals, schedule, and notes. A week's banner shows them as three columns of the same height, typed in right there or in the phase form, with the week's own notes in one full-width box below. In these boxes `- ` starts a bullet, Enter carries the list on, and Tab indents a bullet. Phases are per calendar and coaches only.
 * **Exercise library across gyms (`app/library.py`):**
   * There is one shared list of exercises. A new exercise goes straight into it.
+  * **Closing the shared list:** set the GitHub Actions variable `SHARED_LIBRARY_OPEN` to `false` and deploy. From then on an exercise a coach adds or imports stays in their gym (tagged "Your gym only"), and only the app owner (`SUPER_ADMIN_EMAILS`) adds to, renames or recategorises the shared list. Nothing already in the list changes: days, defaults and videos stay as they are. Set it back to `true` to reopen. Exercises added while it was closed stay in their gym.
   * Each default (sets, reps, time, load, rest, video, intensity…) is worked out on its own: the coach's own value, else their gym's, else the shared list's. A coach's edit saves only the values they changed, so it reaches no other coach and no other gym. The editor tags each value "Yours" or "Gym", with Reset.
   * A gym admin switches the editor to **Gym defaults** to set values for every coach in the gym, and can **Apply to all coaches** to clear coaches' own values for that exercise.
   * Only the coach who added an exercise, or the app owner, renames it or changes its category. The app owner is whoever signs in with an email listed in `SUPER_ADMIN_EMAILS` (comma-separated); they can also edit the shared list's defaults.
@@ -47,8 +48,12 @@ When running locally, access the app from any device on your Tailnet (e.g., iPho
 * **Typing and dictating in Build:** the page is not redrawn under a box someone is typing in. An autosave's redraw waits until the box is left, so voice dictation (which writes its text twice when its box is swapped out) and composing keyboards work.
   * A saved chain can set reps, time, or distance per exercise.
 * **Questions and questionnaires:**
-  * Write a question once and pick how it is answered: a 1-10 scale, yes/no, or free text.
+  * Questions and questionnaires belong to one gym. Its coaches share them, and no other gym sees them. Ones made before this were split at startup (`app/questionnaires.py`): each gym that used one has its own copy, with its days, answers and red flags.
+  * Write a question once and pick how it is answered: a scale (1-10, or any range, with a word for each end), yes/no, or free text, which can be optional. A note can sit under the question. Edit opens a question from inside a questionnaire.
+  * **Recurring questionnaires** are set on a calendar (Calendars, or the calendar's menu in Build): every day, every day with a workout, or one day a week, at the beginning or end of the day, and always until an end date. They are put on real days (`app/recurring.py`), so a workout programmed later gets its questionnaire too. A day with only a questionnaire is not counted as a workout, done or missed. Changing or stopping one leaves past days, answers, and anything placed by hand alone.
+  * **Require Response** on a questionnaire in a day fades and locks everything below it for the athlete until it is complete. Coaches always see and can log the whole day.
   * A questionnaire is a string of those questions, built the way a chain is built from exercises. Athletes answer each one in Workout Entry.
+* **Preview Athlete Workout:** shows what the athlete has entered on that day, set by set, with their answers. On a calendar several athletes follow, pick whose to show. It is read-only, and opening it does not start the workout.
 * **Workout Assignment Manager:**
   * Assign workouts to a calendar or 1-on-1 to individual athletes on specific calendar dates.
   * Add custom coaching instructions and session notes.

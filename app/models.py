@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import Column, Integer, String, Float, Boolean, Text, DateTime, ForeignKey, Table, UniqueConstraint
+from sqlalchemy import Column, Index, Integer, String, Float, Boolean, Text, DateTime, ForeignKey, Table, UniqueConstraint, text
 from sqlalchemy.orm import deferred, relationship
 from app.database import Base
 
@@ -160,6 +160,26 @@ class Calendar(Base):
     coach = relationship("User", foreign_keys=[coach_id])
 
 
+class RecurringQuestionnaire(Base):
+    """A questionnaire that repeats on one calendar until its end date. See app/recurring.py."""
+    __tablename__ = "recurring_questionnaires"
+
+    id = Column(Integer, primary_key=True, index=True)
+    calendar_id = Column(Integer, ForeignKey("calendars.id", ondelete="CASCADE"), nullable=False, index=True)
+    exercise_id = Column(Integer, ForeignKey("exercises.id", ondelete="CASCADE"), nullable=False, index=True)
+    frequency = Column(String(16), nullable=False)  # daily, workouts (each day with a workout) or weekly
+    weekday = Column(Integer, nullable=True)  # weekly only: 0 is Sunday
+    start_date = Column(String(10), nullable=False)  # YYYY-MM-DD, inclusive
+    end_date = Column(String(10), nullable=False)  # YYYY-MM-DD, inclusive
+    placement = Column(String(8), default="start", nullable=False)  # start or end of the day
+    require_response = Column(Boolean, default=True, nullable=False)
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    calendar = relationship("Calendar")
+    exercise = relationship("Exercise")
+
+
 class JoinCode(Base):
     """Gym code (admin → new coach) or team code (coach → new athlete). No other kinds."""
     __tablename__ = "join_codes"
@@ -200,10 +220,20 @@ class WorkoutAssignment(Base):
     coach = relationship("User", foreign_keys=[assigned_by_coach_id])
 
 class Exercise(Base):
+    """One library entry. With no gym it is in the shared list; with one, only that gym has it.
+
+    Questionnaires always belong to a gym. Two gyms may each have one of the same name.
+    """
     __tablename__ = "exercises"
+    __table_args__ = (
+        Index("uq_exercises_shared_name", "name", unique=True,
+              sqlite_where=text("gym_id IS NULL"), postgresql_where=text("gym_id IS NULL")),
+        Index("uq_exercises_gym_name", "gym_id", "name", unique=True),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
-    name = Column(String(255), unique=True, index=True, nullable=False)
+    name = Column(String(255), index=True, nullable=False)
+    gym_id = Column(Integer, ForeignKey("gyms.id", ondelete="CASCADE"), nullable=True, index=True)
     category = Column(String(100), default="Strength", index=True)
     default_notes = Column(Text, default="")
     video_url = Column(String(500), default="")
@@ -244,12 +274,22 @@ class Exercise(Base):
 
 
 class Question(Base):
-    """One question a coach wrote. A questionnaire is a string of these."""
+    """One question a gym's coach wrote. A questionnaire is a string of these."""
     __tablename__ = "questions"
 
     id = Column(Integer, primary_key=True, index=True)
+    gym_id = Column(Integer, ForeignKey("gyms.id", ondelete="CASCADE"), nullable=True, index=True)
     text = Column(Text, nullable=False)
     answer_type = Column(String(16), nullable=False, default="scale")  # scale, yes_no, text
+    # A line shown under the question.
+    note = Column(Text, default="", nullable=False)
+    # The ends of a scale, and what each end means.
+    scale_min = Column(Integer, default=1, nullable=False)
+    scale_max = Column(Integer, default=10, nullable=False)
+    scale_low = Column(String(60), default="", nullable=False)
+    scale_high = Column(String(60), default="", nullable=False)
+    # Only a written answer can be left out.
+    required = Column(Boolean, default=True, nullable=False)
     created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
@@ -345,6 +385,8 @@ class WorkoutExercise(Base):
     chain_order = Column(Integer, default=0)
     chain_coach_open = Column(Boolean, default=False)
     chain_athlete_open = Column(Boolean, default=False)
+    # The recurring questionnaire that put this here. Empty for anything a coach placed, copies included.
+    recurring_id = Column(Integer, nullable=True, index=True)
 
     workout = relationship("Workout", back_populates="exercises")
     exercise = relationship("Exercise", back_populates="workout_links")

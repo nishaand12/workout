@@ -71,6 +71,47 @@ def can_see_user(db: Session, viewer: User, target: User) -> bool:
     return False
 
 
+def require_seen(db: Session, viewer: User, target: Optional[User], detail: str) -> User:
+    if not target or not can_see_user(db, viewer, target):
+        raise HTTPException(status_code=403, detail=detail)
+    return target
+
+
+def require_staff_of(db: Session, viewer: User, target: Optional[User], detail: str) -> User:
+    """A coach or admin acting on someone they look after."""
+    if not (is_coach(viewer) or is_admin(viewer)):
+        raise HTTPException(status_code=403, detail="Athlete accounts do not have coach tools.")
+    return require_seen(db, viewer, target, detail)
+
+
+def check_user_changes(db: Session, viewer: User, target: User, changes: dict) -> None:
+    """Who may change what on someone's account.
+
+    People change their own details, coaches their athletes', and admins anyone's in the gym.
+    Only an admin changes what an account may do, and only an admin or the person themselves
+    changes the address a coach or admin signs in with.
+    """
+    require_seen(db, viewer, target, "You cannot change that person.")
+    if is_admin(viewer) and same_gym(viewer, target):
+        return
+    if "role" in changes and changes["role"] != target.role or "is_active" in changes:
+        raise HTTPException(status_code=403, detail="Only a gym admin can do that.")
+    if "calendar_id" in changes and changes["calendar_id"] != target.calendar_id and not is_coach(viewer):
+        raise HTTPException(status_code=403, detail="Your coach chooses which calendar you follow.")
+    takes_login = any(changes.get(key) is not None and changes[key] != getattr(target, key) for key in ("email", "username"))
+    if takes_login and viewer.id != target.id and (is_coach(target) or is_admin(target)):
+        raise HTTPException(status_code=403, detail="Only a gym admin can change how a coach signs in.")
+
+
+def require_team(user: User, team: Optional[Group]) -> Group:
+    """A team this login runs: its coach, or an admin of its gym."""
+    if not team:
+        raise HTTPException(status_code=404, detail="Group not found")
+    if not same_gym(user, team) or not (is_admin(user) or (is_coach(user) and team.coach_id == user.id)):
+        raise HTTPException(status_code=403, detail="You can only do that for a team you lead.")
+    return team
+
+
 def require_gym(user: User) -> None:
     if not user.gym_id:
         raise HTTPException(status_code=403, detail="Create a gym, or enter a gym or team code, before continuing.")
