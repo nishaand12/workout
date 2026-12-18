@@ -121,7 +121,10 @@ jobs:
           image: ${{ env.ARTIFACT_REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.REPOSITORY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
           # Stay at or under the SQLAlchemy pool (5 + 10). A higher
           # concurrency checks out every connection and the rest time out.
-          flags: "--allow-unauthenticated --concurrency=15"
+          # No --allow-unauthenticated: the service is already public, and that
+          # setting stays across deploys. The deploy account may not change who
+          # has access, so passing the flag logs a denied call on every deploy.
+          flags: "--concurrency=15"
           # Plain environment variables (Secret Manager bills past 6 versions
           # per billing account). Merged, so SUPABASE_URL set on the service stays.
           # RESEND_API_KEY, NOTIFY_FROM_EMAIL and APP_URL are for emails and may be
