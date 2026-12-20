@@ -89,6 +89,7 @@ function item(partial) {
     props: [], note: "", detail: "", questions: [], requireResponse: false,
     completionOnly: false, textOnly: false, trackReps: true, trackTime: false, trackDistance: false, trackVolume: false, videoUrl: "",
     perSide: false,
+    setsMin: 0,
     dose: 2
   };
   return Object.assign(base, partial, { reps: reps.slice() });
@@ -411,6 +412,7 @@ const state = {
   phaseMiniStart: null,
   weekNotesFolded: readFoldedWeeks(),
   undo: [],
+  redo: [],
   history: [],
   toast: "",
   navMenu: null,
@@ -522,13 +524,17 @@ function ensureDay(date, athleteId = state.athleteId) {
 function findItem(day, id) {
   return ensureDay(day).items.find((it) => it.id === id);
 }
+const UNDO_STEPS = 30;
+const HISTORY_ROWS = 30;
+// Taken before every change. A new change ends the chance to redo what was undone before it.
 function snapshot() {
   state.undo.push(JSON.stringify(state.calendars));
-  if (state.undo.length > 30) state.undo.shift();
+  if (state.undo.length > UNDO_STEPS) state.undo.shift();
+  state.redo = [];
 }
 function noteHist(text) {
   state.history.unshift({ t: new Date().toLocaleTimeString(), text });
-  state.history = state.history.slice(0, 12);
+  state.history = state.history.slice(0, HISTORY_ROWS);
 }
 function toast(msg) {
   state.toast = msg;
@@ -638,17 +644,45 @@ function doseMark(key, value) {
   if (key === "distance") return raw + " " + distanceAbbr(displayDistanceUnit());
   return raw;
 }
+// A range of sets, "3-5": the athlete is shown five and has done the exercise after three.
+// it.sets is the most, it.setsMin the fewest; 0 means there is no range.
+function setsFloor(it) {
+  const most = (it && it.sets) || 1;
+  const least = parseInt(it && it.setsMin, 10) || 0;
+  return least > 0 && least < most ? least : most;
+}
+function setsText(it) {
+  const most = (it && it.sets) || 1;
+  const least = setsFloor(it);
+  return least < most ? least + "-" + most : String(most);
+}
+// What a coach typed for sets: "4", or "3-5" / "3 to 5". Null when it is neither.
+function readSets(value) {
+  const text = String(value == null ? "" : value).trim();
+  const range = text.match(/^(\d+)\s*(?:-|–|—|to)\s*(\d+)$/i);
+  const clamp = (n) => Math.max(1, Math.min(10, n));
+  if (range) {
+    const a = clamp(parseInt(range[1], 10));
+    const b = clamp(parseInt(range[2], 10));
+    const most = Math.max(a, b);
+    const least = Math.min(a, b);
+    return { sets: most, setsMin: least < most ? least : 0 };
+  }
+  if (!/^\d+$/.test(text)) return null;
+  return { sets: clamp(parseInt(text, 10)), setsMin: 0 };
+}
 // "3 x 2 · 10 m": the first measure carries the set count, the rest follow it.
 // Reps counted on each side read "3 x 8/side".
 function doseText(it) {
   let keys = doseKeys(it);
   if (!keys.length) keys = ["reps"];
-  const count = it.sets || 1;
+  const count = setsText(it);
+  const ranged = setsFloor(it) < (it.sets || 1) ? " (" + count + " sets)" : "";
   const side = (key) => (key === "reps" && it.perSide ? "/side" : "");
   return keys.map((key, index) => {
     const values = doseArray(it, key);
     const same = values.every((v) => String(v) === String(values[0]));
-    if (index === 0) return same ? count + " x " + doseMark(key, values[0]) + side(key) : values.map((v) => doseMark(key, v)).join(", ") + side(key);
+    if (index === 0) return same ? count + " x " + doseMark(key, values[0]) + side(key) : values.map((v) => doseMark(key, v)).join(", ") + side(key) + ranged;
     return same ? doseMark(key, values[0]) + side(key) : values.map((v) => doseMark(key, v)).join("/") + side(key);
   }).join(" · ");
 }
@@ -727,6 +761,7 @@ function resizeSets(it, n) {
     return next;
   };
   it.sets = n;
+  if ((it.setsMin || 0) >= n) it.setsMin = 0;
   it.reps = grow(it.reps, it.reps[0] || 1);
   ["loads", "rests", "restReps", "distances", "times", "intensities", "tempos", "velocities", "powers", "pcts"].forEach((k) => { it[k] = grow(it[k] || [], ""); });
 }
@@ -1205,7 +1240,7 @@ async function enterApp(data) {
 }
 const NOTE_SKIP = {
   Rests: 1, RestReps: 1, Distances: 1, Times: 1, Intensities: 1, IntensityKind: 1,
-  Tempos: 1, Velocities: 1, Powers: 1, Pcts: 1, Props: 1, Flags: 1, Additional: 1, Seeded: 1
+  Tempos: 1, Velocities: 1, Powers: 1, Pcts: 1, Props: 1, Flags: 1, Additional: 1, Seeded: 1, SetsMin: 1
 };
 function taggedValue(lines, label) {
   const line = lines.find((row) => row.indexOf(label + ":") === 0) || "";
@@ -1233,6 +1268,7 @@ function parseNotes(notes, restSeconds) {
     times: splitTag(lines, "Times"),
     intensities: splitTag(lines, "Intensities"),
     intensityKind: taggedValue(lines, "IntensityKind"),
+    setsMin: parseInt(taggedValue(lines, "SetsMin"), 10) || 0,
     props: splitTag(lines, "Props").filter(Boolean),
     flags: splitTag(lines, "Flags"),
     additional
@@ -1288,6 +1324,7 @@ function itemNotes(it) {
   if (dosed && it.completionOnly && it.textOnly) flags.push("textOnly");
   if (flags.length) lines.push("Flags:" + flags.join(","));
   if (it.intensityKind) lines.push("IntensityKind:" + it.intensityKind);
+  if ((it.type || "lift") === "lift" && setsFloor(it) < sets) lines.push("SetsMin:" + setsFloor(it));
   const keys = {
     Rests: "rests", RestReps: "restReps", Distances: "distances", Intensities: "intensities",
     Tempos: "tempos", Velocities: "velocities", Powers: "powers", Pcts: "pcts"
@@ -1386,6 +1423,7 @@ function workoutToDayItems(workout) {
       trackVolume: flags.indexOf("trackVolume") >= 0,
       requireResponse: type === "questionnaire" && flags.indexOf("requireResponse") >= 0,
       perSide: type === "lift" && flags.indexOf("perSide") >= 0,
+      setsMin: type === "lift" && parsed.setsMin > 0 && parsed.setsMin < sets ? parsed.setsMin : 0,
       completionOnly,
       textOnly: type === "lift" && completionOnly && (flags.indexOf("textOnly") >= 0 || isTextOnlyCategory(cat)),
       exerciseId: we.exercise_id,
@@ -1642,6 +1680,7 @@ function daySignature(day) {
     type: it.type || "",
     letter: it.letter || "",
     sets: it.sets || 0,
+    setsMin: setsFloor(it) < (it.sets || 1) ? setsFloor(it) : 0,
     reps: it.reps || [],
     loads: it.loads || [],
     rests: it.rests || [],
@@ -1683,7 +1722,9 @@ function daySignature(day) {
     items
   });
 }
+// Marks every day that differs for saving, and returns their dates.
 function markCalendarDiff(before, after) {
+  const changed = [];
   const athleteIds = new Set(Object.keys(before || {}).concat(Object.keys(after || {})));
   athleteIds.forEach((athleteId) => {
     const dates = new Set(Object.keys((before && before[athleteId]) || {}).concat(Object.keys((after && after[athleteId]) || {})));
@@ -1692,8 +1733,10 @@ function markCalendarDiff(before, after) {
       const next = after && after[athleteId] && after[athleteId][date];
       if (!next || daySignature(prev) === daySignature(next)) return;
       noteDayEdit(date, athleteId);
+      changed.push(date);
     });
   });
+  return changed.sort();
 }
 function installBuildAutosave() {
   if (installBuildAutosave.done) return;
@@ -2934,8 +2977,10 @@ function prsPanelHtml() {
 }
 function historyPanelHtml() {
   const rows = state.history.map((h) => `<div class="bp-hist"><span>${esc(h.t)}</span>${esc(h.text)}</div>`).join("");
+  const redos = (state.redo || []).length;
   return `<div class="bp-tools"><button type="button" class="ghost" ${state.undo.length ? "" : "disabled"} onclick="undo()">↺ Undo last change</button>
-      <div class="bp-note">${state.undo.length} change${state.undo.length === 1 ? "" : "s"} can be undone.</div></div>
+      <button type="button" class="ghost" ${redos ? "" : "disabled"} onclick="redo()">↻ Redo</button>
+      <div class="bp-note">${state.undo.length} change${state.undo.length === 1 ? "" : "s"} can be undone${redos ? ", " + redos + " redone" : ""}.</div></div>
     <div class="bp-scroll">${rows || `<div class="bp-empty">No actions yet.</div>`}</div>`;
 }
 
@@ -3750,7 +3795,8 @@ function buildView() {
           <button class="ghost" onclick="saveFocused()">${saveLabel}</button>
           <button class="ghost" onclick="openAsAthlete(state.athleteId)">Open as athlete</button>
           ${handoutsOn() ? `<button class="ghost" title="A page to print or save as a PDF" onclick="openHandout()">Handout</button>` : ""}
-          <button class="ghost" onclick="undo()">↺ UNDO</button>
+          <button class="ghost" title="Undo (Ctrl+Z)" onclick="undo()">↺ UNDO</button>
+          <button class="ghost" title="Redo (Ctrl+Shift+Z or Ctrl+Y)" ${(state.redo || []).length ? "" : "disabled"} onclick="redo()">↻ REDO</button>
           <div class="seg">
             <button onclick="shiftWeek(-1)">‹</button>
             <button class="today-pill" onclick="jumpToday()">Today</button>
@@ -4001,6 +4047,7 @@ function dayCol(date) {
   const header = sel.length
     ? `<button class="recur" style="background:#2457c5">Selected (${sel.length})</button>
        ${sel.some((it) => it.type !== "note") ? `<span class="sel-letter-anchor"><button type="button" class="pill sel-letter-btn" title="Set the letter for every selected exercise" aria-expanded="${state.selLetterMenu === date ? "true" : "false"}" onclick="toggleSelectedLetterMenu('${date}', event)">Letter ▾</button>${state.selLetterMenu === date ? selectedLetterPop(date) : ""}</span>` : ""}
+       ${bulkEditable(sel).length > 1 ? `<button type="button" class="pill bulk-edit-btn" title="Change sets, reps, load and more on every selected exercise" onclick="openBulkEdit('${date}', event)">Edit all</button>` : ""}
        <button class="iconbtn" title="Copy" onclick="openCopy('${date}','copy')">⧉</button>
        <button class="iconbtn" title="Move" onclick="openCopy('${date}','move')">→</button>
        <button class="iconbtn" title="Delete" onclick="askDelete('${date}')">🗑</button>`
@@ -4073,13 +4120,14 @@ function chainBlockHtml(date, day, group) {
   const head = group[0];
   const instance = esc(head.chainInstance);
   const open = chainIsOpen(head, "coach");
-  const selected = state.pick && state.pick.level === "chain" && state.pick.date === date && state.pick.instance === head.chainInstance;
+  const selected = (state.pick && state.pick.level === "chain" && state.pick.date === date && state.pick.instance === head.chainInstance)
+    || group.every((it) => it.selected);
   const boxed = state.chainBox && state.chainBox.date === date && state.chainBox.instance === head.chainInstance;
   const hot = clipHotMatches(date, { level: "chain", instance: head.chainInstance });
   const name = head.chainName || "Chain";
   const sub = chainSubline(group);
   return `<div class="chain-block${selected ? " chain-selected" : ""}${hot ? " clip-hot" : ""}${open ? "" : " is-collapsed"}" draggable="true" data-chain-instance="${instance}" ondragstart="dragStart(event,'${date}','${head.id}')">
-    <div class="ex chain-head${boxed ? " editing" : ""}" data-id="${esc(head.id)}" onclick="selectChain('${date}','${instance}', event)">
+    <div class="ex chain-head${boxed ? " editing" : ""}" data-id="${esc(head.id)}" onclick="selectChain('${date}','${instance}', event)" oncontextmenu="ctrlPickChain(event,'${date}','${instance}')">
       ${letterBadge(head.letter)}
       <button type="button" class="ex-main" draggable="false" title="${esc(name + "\n" + sub)}" aria-expanded="${boxed ? "true" : "false"}" onclick="selectChain('${date}','${instance}', event)">
         <div class="ex-name">${esc(name)}</div>
@@ -4935,7 +4983,7 @@ function setRow(date, it, label) {
   return `<div class="row sets-row"><span class="sets-label">${label}</span><div class="stepper">
     <button type="button" aria-label="Fewer ${label}" onclick="changeSets('${date}','${it.id}',-1)">−</button>${setsBox(date, it, label)}
     <button type="button" aria-label="More ${label}" onclick="changeSets('${date}','${it.id}',1)">+</button>
-  </div><span class="hint"># of ${label}: 1–10</span>
+  </div><span class="hint"># of ${label}: 1–10${label === "Sets" ? ", or a range like 3-5" : ""}</span>
   ${fill}
   <button type="button" class="iconbtn" title="Delete" onclick="askDelete('${date}','${it.id}')">🗑</button></div>`;
 }
@@ -5039,22 +5087,27 @@ function setLetter(date, id, letter) {
 function changeSets(date, id, d) {
   const it = findItem(date, id);
   if (!it) return;
-  setSetsCount(date, id, (it.sets || 1) + d);
+  // The buttons move the most sets; the fewest stays while it is still below it.
+  const most = Math.max(1, Math.min(10, (it.sets || 1) + d));
+  const least = setsFloor(it) < (it.sets || 1) ? setsFloor(it) : 0;
+  setSetsCount(date, id, least && least < most ? least + "-" + most : most);
 }
 // The number between − and + is a box: type the count, or press the buttons.
 function setsBox(date, it, label) {
-  return `<input class="sets-num" type="text" inputmode="numeric" maxlength="2" autocomplete="off" aria-label="Number of ${esc(String(label).toLowerCase())} for ${esc(it.name)}" data-focus="sets-${it.id}" value="${it.sets}" onfocus="this.select()" onchange="setSetsCount('${date}','${it.id}', this.value)" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}">`;
+  return `<input class="sets-num" type="text" maxlength="7" autocomplete="off" aria-label="Number of ${esc(String(label).toLowerCase())} for ${esc(it.name)}" data-focus="sets-${it.id}" value="${setsText(it)}" onfocus="this.select()" onchange="setSetsCount('${date}','${it.id}', this.value)" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}">`;
 }
 function setSetsCount(date, id, value) {
   const it = findItem(date, id);
   if (!it) return;
-  const typed = parseInt(value, 10);
-  const n = Math.max(1, Math.min(10, isNaN(typed) ? (it.sets || 1) : typed));
-  // Anything that is not a count from 1 to 10 goes back to what it was.
-  if (n === (it.sets || 1)) { render(); return; }
+  // Anything that is not a count from 1 to 10, or a range of them, goes back to what it was.
+  const typed = readSets(value) || { sets: it.sets || 1, setsMin: setsFloor(it) < (it.sets || 1) ? setsFloor(it) : 0 };
+  const ranged = (it.type || "lift") === "lift" ? typed.setsMin : 0;
+  const n = typed.sets;
+  if (n === (it.sets || 1) && ranged === (setsFloor(it) < (it.sets || 1) ? setsFloor(it) : 0)) { render(); return; }
   snapshot();
   it._set1Session = null;
   resizeSets(it, n);
+  it.setsMin = ranged;
   refreshFutureCopies(date);
   noteDayEdit(date);
   render();
@@ -5536,6 +5589,9 @@ function datePopInfo(key) {
     const first = state.recurMenu;
     return { start: first, end: recurDates(first).slice(-1)[0], min: first, max: addDays(first, RECUR_RANGE_MAX_DAYS - 1), marks: state.athleteId, hint: "Pick the last day (up to a week)" };
   }
+  const h = state.modal && state.modal.type === "handout" ? state.modal : null;
+  if (h && key === "handout-start") return { start: h.start, end: h.end, marks: h.targetId, hint: "Pick the first day on the handout" };
+  if (h && key === "handout-end") return { start: h.start, end: h.end, min: h.start, max: addDays(h.start, HANDOUT_MAX_DAYS), marks: h.targetId, hint: "Pick the last day on the handout" };
   return null;
 }
 function monthStart(date) {
@@ -5623,6 +5679,12 @@ function pickDate(date) {
   if (pop.key === "recur-end") {
     state.recurEnd = date;
     state.datePop = null;
+  } else if (pop.key === "handout-start" || pop.key === "handout-end") {
+    // The first day leads on to the last; setHandoutDates keeps the pair in order and redraws.
+    const first = pop.key === "handout-start";
+    setHandoutDates(first ? date : null, first ? null : date);
+    if (first && state.modal && state.modal.type === "handout") show("handout-end", state.modal.end);
+    else state.datePop = null;
   } else if (!m) {
     state.datePop = null;
   } else if (pop.key === "copy-from") {
@@ -6608,7 +6670,7 @@ function athleteExercise(we) {
   }).join("");
   const skip = {
     Rests: 1, RestReps: 1, Distances: 1, Intensities: 1, IntensityKind: 1,
-    Tempos: 1, Velocities: 1, Powers: 1, Pcts: 1, Props: 1, Flags: 1, Seeded: 1, Additional: 1
+    Tempos: 1, Velocities: 1, Powers: 1, Pcts: 1, Props: 1, Flags: 1, Seeded: 1, Additional: 1, SetsMin: 1
   };
   const note = String(we.notes || "").split("\n").filter((line) => !skip[line.split(":")[0]]).join(" · ");
   const heads = extras.map((field) => `<th>${esc(field.label)}</th>`).join("");
@@ -6682,8 +6744,30 @@ function selectExercise(date, id, ev, opts) {
   if (it) it.selected = true;
   if (!opts || !opts.silent) render();
 }
+// Ctrl+click on a chain adds every exercise in it to the day's selection, or takes them all out
+// when they are all in already. The chain's own box stays shut.
+function multiPickChain(date, instance) {
+  const members = ensureDay(date).items.filter((it) => it.chainInstance === instance);
+  if (!members.length) return;
+  if (state.editor && !closeEditor()) return;
+  const on = !members.every((it) => it.selected);
+  state.chainBox = null;
+  state.searchDay = state.swap = null;
+  state.focusDay = date;
+  clearOtherDaySelections(date);
+  state.pick = { level: "exercise", date };
+  members.forEach((it) => { it.selected = on; });
+  render();
+}
+function ctrlPickChain(ev, date, instance) {
+  if (!ev || !ev.ctrlKey) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  multiPickChain(date, instance);
+}
 function selectChain(date, instance, ev) {
   if (ev) ev.stopPropagation();
+  if (isMultiPick(ev)) { multiPickChain(date, instance); return; }
   if (state.editor && !closeEditor()) return;
   const same = state.chainBox && state.chainBox.date === date && state.chainBox.instance === instance;
   clearRowSelection();
@@ -6699,6 +6783,94 @@ function selectDay(date, ev) {
   state.chainBox = null;
   state.pick = { level: "day", date };
   state.focusDay = date;
+  render();
+}
+// Bulk edit: one form whose filled boxes are written onto every selected exercise at once.
+// Notes, rests, questionnaires, circuits and text-only blocks have no sets to fill and are left alone.
+const BULK_FIELDS = [
+  ["reps", "Reps"], ["time", "Time (s)"], ["distance", "Distance"], ["load", "Load"], ["rest", "Rest (s)"],
+  ["restRep", "Rest/rep (s)"], ["intensity", "Intensity"], ["tempo", "Tempo"], ["velocity", "Velocity"],
+  ["power", "Peak power"], ["pct", "%PR"]
+];
+function bulkEditable(items) {
+  return (items || []).filter((it) => (it.type || "lift") === "lift" && !isTextOnlyItem(it));
+}
+function openBulkEdit(date, ev) {
+  if (ev) ev.stopPropagation();
+  if (state.editor && !closeEditor()) return;
+  const picked = bulkEditable(selectedItems(date));
+  if (picked.length < 2) { toast("Select two or more exercises first"); return; }
+  state.chainBox = null;
+  state.selLetterMenu = null;
+  state.modal = { type: "bulk", date, values: {} };
+  render();
+}
+function bulkEditHtml(m) {
+  const all = selectedItems(m.date);
+  const picked = bulkEditable(all);
+  const skipped = all.length - picked.length;
+  const v = m.values || {};
+  const box = (key, label, extra) => `<label class="edit-field"><span>${esc(label)}</span><input class="field" id="bulk-${key}" autocomplete="off" value="${esc(v[key] || "")}" placeholder="No change" oninput="state.modal.values['${key}']=this.value" ${extra || ""}></label>`;
+  const kinds = [["", "No change"], ["rpe", "RPE"], ["rir", "RIR"], ["pct1rm", "% of 1-rep max"]]
+    .map(([code, label]) => `<option value="${code}" ${(v.intensityKind || "") === code ? "selected" : ""}>${label}</option>`).join("");
+  return `<div class="modal-back"><div class="modal ns-modal bulk-modal" role="dialog" aria-label="Edit selected exercises" onclick="event.stopPropagation()">
+    <h3>Edit ${picked.length} exercises</h3>
+    <div class="modal-body">
+      <p class="ns-hint">Fill in only what should change. One value goes on every set; commas give each set its own, like 8, 6, 4.${skipped ? ` ${skipped} selected item${skipped === 1 ? " has" : "s have"} no sets and will be left as ${skipped === 1 ? "it is" : "they are"}.` : ""}</p>
+      <div class="edit-fields grid">
+        ${box("sets", "Sets (1–10, or a range like 3-5)", 'maxlength="7"')}
+        ${BULK_FIELDS.slice(0, 7).map(([key, label]) => box(key, label)).join("")}
+        <label class="edit-field"><span>Intensity is</span><select class="field" id="bulk-intensityKind" onchange="state.modal.values.intensityKind=this.value">${kinds}</select></label>
+        ${BULK_FIELDS.slice(7).map(([key, label]) => box(key, label)).join("")}
+      </div>
+    </div>
+    <button class="full primary" type="button" onclick="applyBulkEdit()">Apply to ${picked.length} exercises</button>
+    <button class="full" type="button" onclick="state.modal=null;render()">Cancel</button>
+  </div></div>`;
+}
+// "8" fills every set; "8, 6, 4" gives each set its own and repeats the last one after that.
+function bulkSetValues(key, text, sets) {
+  const parts = String(text).split(",").map((part) => {
+    const value = part.trim();
+    return key === "time" || key === "rest" || key === "restRep" ? value.replace(/s$/i, "") : value;
+  });
+  return Array.from({ length: sets }, (_, i) => parts[Math.min(i, parts.length - 1)]);
+}
+function applyBulkEdit() {
+  const m = state.modal;
+  if (!m || m.type !== "bulk") return;
+  const date = m.date;
+  const values = m.values || {};
+  const typed = (key) => String(values[key] == null ? "" : values[key]).trim();
+  const picked = bulkEditable(selectedItems(date));
+  const sets = typed("sets") ? readSets(typed("sets")) : null;
+  if (typed("sets") && !sets) { toast("Sets is a number from 1 to 10, or a range like 3-5"); return; }
+  const kind = intensityKindCode(values.intensityKind);
+  const changes = BULK_FIELDS.filter(([key]) => typed(key));
+  if (!picked.length || (!sets && !kind && !changes.length)) { toast("Nothing to change"); return; }
+  snapshot();
+  picked.forEach((it) => {
+    it._set1Session = null;
+    if (sets) { resizeSets(it, sets.sets); it.setsMin = sets.setsMin; }
+    const count = it.sets || 1;
+    if (!it.props) it.props = [];
+    changes.forEach(([key]) => {
+      it[SET_ARRAY[key]] = bulkSetValues(key, typed(key), count);
+      if (key === "reps") it.trackReps = true;
+      else if (key === "time") it.trackTime = true;
+      else if (key === "distance") it.trackDistance = true;
+      else if (it.props.indexOf(key) < 0) it.props.push(key);
+    });
+    if (kind) {
+      it.intensityKind = kind;
+      if (it.props.indexOf("intensity") < 0) it.props.push("intensity");
+    } else if (it.props.indexOf("intensity") >= 0 && !it.intensityKind) it.intensityKind = "rpe";
+  });
+  refreshFutureCopies(date);
+  noteDayEdit(date);
+  noteHist("Edited " + picked.length + " exercises together");
+  state.modal = null;
+  toast("Changed " + picked.length + " exercises");
   render();
 }
 // Several selected exercises take one letter together, in the order they sit in the day,
@@ -7538,19 +7710,32 @@ function completeItem(date, id) {
   render();
 }
 
-function undo() {
-  if (!state.undo.length) return;
-  const prev = state.undo.pop();
-  if (!prev) return;
-  const before = state.calendars;
+// Undo and redo trade the whole calendar for the copy on the other stack. Each one is written
+// into the action history with the days it changed, and those days save like any other edit.
+function stepHistory(from, to, verb, done) {
+  if (!from.length) return false;
+  const prev = from.pop();
+  if (!prev) return false;
   let restored;
-  try { restored = JSON.parse(prev); } catch (err) { return; }
+  try { restored = JSON.parse(prev); } catch (err) { return false; }
+  const before = state.calendars;
+  to.push(JSON.stringify(before));
+  if (to.length > UNDO_STEPS) to.shift();
   state.calendars = restored;
   state.editor = null;
   state.chainBox = null;
-  markCalendarDiff(before, restored);
-  toast("Undone");
+  const days = Array.from(new Set(markCalendarDiff(before, restored)));
+  const where = !days.length ? "" : days.length <= 3 ? " on " + days.map(fmtDayShort).join(", ") : " on " + days.length + " days";
+  noteHist(verb + " a change" + where);
+  toast(done);
   render();
+  return true;
+}
+function undo() {
+  return stepHistory(state.undo, state.redo, "Undid", "Undone");
+}
+function redo() {
+  return stepHistory(state.redo, state.undo, "Redid", "Redone");
 }
 
 function importedDataPanel(day) {
@@ -8104,11 +8289,12 @@ function itemStatus(it, saved) {
   const log = saved || {};
   if (it.type === "circuit") return { done: setIsComplete(it, log.entered || {}) ? 1 : 0, total: 1 };
   if (it.type === "questionnaire" || isTextOnlyItem(it)) return { done: log.done ? 1 : 0, total: 1 };
-  const total = it.sets || 1;
+  // With a range of sets every row counts, and the fewest of them finish the exercise.
+  const rows = it.sets || 1;
   const cells = log.cells || {};
   let done = 0;
-  for (let i = 0; i < total; i++) if (cells[i] && cells[i].done) done += 1;
-  return { done, total };
+  for (let i = 0; i < rows; i++) if (cells[i] && cells[i].done) done += 1;
+  return { done, total: setsFloor(it) };
 }
 function entryHead(aid, date, it) {
   const status = entryItemStatus(aid, date, it);
@@ -8154,6 +8340,7 @@ function entryItem(aid, date, it, locked) {
   }
   const fields = entryColumns(it);
   const setCount = it.sets || 1;
+  const least = setsFloor(it);
   const rows = Array.from({ length: setCount }, (_, i) => {
     const cell = (state.logs[key] && state.logs[key].cells && state.logs[key].cells[i]) || {};
     const entered = cell.entered || {};
@@ -8166,12 +8353,15 @@ function entryItem(aid, date, it, locked) {
       return `<td><input aria-label="${esc(label)} set ${i + 1}" inputmode="${mode}"${target} value="${esc(value)}" data-focus="entry-${esc(key)}-${i}-${field}" data-keep enterkeyhint="${last ? "done" : "next"}" onchange="logCell('${key}',${i},'${field}',this.value,'${date}','${it.id}',${it.weId || 0})"></td>`;
     }).join("");
     // No Done box: a set is done once the athlete enters a value in it.
-    return `<tr class="${done ? "set-done" : ""}"><td class="set-n">${done ? `<span class="set-check" aria-label="Set ${i + 1} done">✓</span>` : i + 1}</td>${inputs}</tr>`;
+    return `<tr class="${done ? "set-done" : ""}${i >= least ? " set-extra" : ""}"><td class="set-n">${done ? `<span class="set-check" aria-label="Set ${i + 1} done">✓</span>` : i + 1}</td>${inputs}</tr>`;
   }).join("");
-  const table = `<div class="sets-scroll"><table class="sets"><tr><th>Set</th>${fields.map((field) => `<th>${field[1]}</th>`).join("")}</tr>${rows}</table></div>`;
+  const range = least < setCount
+    ? `<div class="hint sets-range">${least} to ${setCount} sets: ${least} finish${least === 1 ? "es" : ""} this exercise, and ${setCount - least === 1 ? "set " + setCount + " is" : "sets " + (least + 1) + "–" + setCount + " are"} optional.</div>`
+    : "";
+  const table = `${range}<div class="sets-scroll"><table class="sets"><tr><th>Set</th>${fields.map((field) => `<th>${field[1]}</th>`).join("")}</tr>${rows}</table></div>`;
   const status = entryItemStatus(aid, date, it);
   const allDone = status && status.done >= status.total;
-  return entryShell(aid, date, it, `${athletePlayerHtml(it)}${table}<button class="complete${allDone ? " done" : ""}" type="button" title="Marks every set done with the numbers shown" onclick="completeAllSets('${key}','${date}','${it.id}',${it.weId || 0})">${allDone ? "✓ Completed" : "Complete all sets"}</button>${entryExtrasHtml(it)}`);
+  return entryShell(aid, date, it, `${athletePlayerHtml(it)}${table}<button class="complete${allDone ? " done" : ""}" type="button" title="Marks every set done with the numbers shown" onclick="completeAllSets('${key}','${date}','${it.id}',${it.weId || 0})">${allDone ? "✓ Completed" : (least < setCount ? "Complete " + least + " set" + (least === 1 ? "" : "s") : "Complete all sets")}</button>${entryExtrasHtml(it)}`);
 }
 // Enter (Next on a phone keyboard that has one) goes to the next box of the exercise: across the
 // set, then down to the next one. After the last box it closes the keyboard.
@@ -8328,13 +8518,18 @@ function completeAllSets(key, date, itemId, weId, quiet) {
   const it = entryItemById(date, itemId);
   if (!it) return;
   const log = state.logs[key] || (state.logs[key] = { cells: {}, hydrated: true });
-  const total = it.sets || 1;
-  let allDone = true;
-  for (let i = 0; i < total; i++) if (!(log.cells && log.cells[i] && log.cells[i].done)) allDone = false;
-  for (let i = 0; i < total; i++) {
-    const cell = log.cells && log.cells[i];
-    if (!allDone && cell && cell.done) continue;
+  // With a range of sets the button fills the fewest that finish the exercise. Pressed again,
+  // it clears every set that is done, the optional ones too.
+  const rows = it.sets || 1;
+  const isDone = (i) => !!(log.cells && log.cells[i] && log.cells[i].done);
+  let count = 0;
+  for (let i = 0; i < rows; i++) if (isDone(i)) count += 1;
+  const allDone = count >= setsFloor(it);
+  for (let i = 0; i < rows; i++) {
+    if (allDone ? !isDone(i) : isDone(i)) continue;
+    if (!allDone && count >= setsFloor(it)) break;
     logCell(key, i, "done", !allDone, date, itemId, weId);
+    if (!allDone) count += 1;
   }
   if (!allDone && !quiet) toast("Logged " + (it.name || "exercise"));
 }
@@ -13179,6 +13374,7 @@ function openHandout() {
   loadDescriptions(true).then(() => { if (state.modal && state.modal.type === "handout") { state.modal.checked = true; render(); } }).catch(() => {});
   ensureCalendarRange(target.id, start, addDays(start, 6)).then(() => render());
 }
+const HANDOUT_MAX_DAYS = 92;
 function setHandoutDates(start, end) {
   const m = state.modal;
   if (!m || m.type !== "handout") return;
@@ -13186,7 +13382,7 @@ function setHandoutDates(start, end) {
   if (iso.test(start || "")) m.start = start;
   if (iso.test(end || "")) m.end = end;
   if (m.end < m.start) m.end = m.start;
-  if (m.end > addDays(m.start, 92)) m.end = addDays(m.start, 92);
+  if (m.end > addDays(m.start, HANDOUT_MAX_DAYS)) m.end = addDays(m.start, HANDOUT_MAX_DAYS);
   render();
   ensureCalendarRange(m.targetId, m.start, m.end).then(() => render());
 }
@@ -13363,21 +13559,21 @@ function handoutHtml(m) {
   const gap = m.how && m.checked && missing.length
     ? `<div class="ns-banner">${missing.length} of ${content.exercises.length} ${missing.length === 1 ? "has" : "have"} no approved description and will print with your cues only: ${esc(missing.slice(0, 6).map((ex) => ex.name).join(", "))}${missing.length > 6 ? ", and more" : ""}. <button type="button" class="auth-link" onclick="openDescriptions()">Write or approve them</button></div>`
     : "";
-  return `<div class="modal-back"><div class="modal ns-modal" role="dialog" aria-label="Print a handout" onclick="event.stopPropagation()">
+  return `<div class="modal-back"><div class="modal ns-modal" role="dialog" aria-label="Print a handout" onclick="event.stopPropagation();shutDatePop()">
     <h3>Print a handout</h3>
     <div class="modal-body">
       <p class="ns-hint">A page to print or save as a PDF: each day's exercises with a box to tick, then how to do each one.</p>
       <label class="edit-field span"><span>Name on the handout</span><input class="field" maxlength="80" value="${esc(m.who || "")}" oninput="state.modal.who=this.value"></label>
       <div class="ns-row">
-        <label class="edit-field"><span>First day</span><input class="field" type="date" value="${esc(m.start)}" onchange="setHandoutDates(this.value, null)"></label>
-        <label class="edit-field"><span>Last day</span><input class="field" type="date" value="${esc(m.end)}" onchange="setHandoutDates(null, this.value)"></label>
+        <div class="edit-field"><span class="edit-label">First day</span>${dateField("handout-start", m.start, "First day")}</div>
+        <div class="edit-field"><span class="edit-label">Last day</span>${dateField("handout-end", m.end, "Last day")}</div>
       </div>
       <label class="ns-check"><input type="checkbox" ${m.how ? "checked" : ""} onchange="state.modal.how=this.checked;render()"><span>Include how to do each exercise, with pictures and video codes</span></label>
       <p class="ns-hint">${summary}</p>
       ${gap}
     </div>
     <button class="full primary" type="button" ${m.busy || !content.days.length ? "disabled" : ""} onclick="makeHandout()">${m.busy ? "Making it…" : "Open handout"}</button>
-    <button class="full" type="button" onclick="state.modal=null;render()">Cancel</button>
+    <button class="full" type="button" onclick="state.modal=null;state.datePop=null;render()">Cancel</button>
   </div></div>`;
 }
 function modalHtml() {
@@ -13400,6 +13596,7 @@ function modalHtml() {
   if (m.type === "ex-feedback") return exerciseFeedbackHtml(m);
   if (m.type === "notif-settings") return notificationSettingsHtml(m);
   if (m.type === "credentials") return credentialsHtml(m);
+  if (m.type === "bulk") return bulkEditHtml(m);
   if (m.type === "notice") return noticeHtml(m);
   if (m.type === "program-link") return programLinkHtml(m);
   if (m.type === "profile") return profileHtml(m);
@@ -13537,7 +13734,14 @@ document.addEventListener("keydown", (ev) => {
   }
   const tag = (ev.target.tagName || "").toLowerCase();
   const typing = tag === "input" || tag === "textarea" || tag === "select" || (ev.target.isContentEditable);
-  if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "z") {
+  const zKey = ev.key.toLowerCase() === "z";
+  if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && ((zKey && ev.shiftKey) || (ev.key.toLowerCase() === "y" && !ev.shiftKey))) {
+    if (typing) return;
+    ev.preventDefault();
+    redo();
+    return;
+  }
+  if ((ev.metaKey || ev.ctrlKey) && zKey) {
     if (typing) return;
     ev.preventDefault();
     undo();
@@ -13585,6 +13789,7 @@ window.shiftWeek = shiftWeek;
 window.loadEarlierWeeks = loadEarlierWeeks;
 window.jumpToday = jumpToday;
 window.undo = undo;
+window.redo = redo;
 window.openSearch = openSearch;
 window.addFromCatalog = addFromCatalog;
 window.createExercise = createExercise;
@@ -13613,6 +13818,9 @@ window.saveProfile = saveProfile;
 window.completeAllSets = completeAllSets;
 window.completeChain = completeChain;
 window.ctrlPick = ctrlPick;
+window.ctrlPickChain = ctrlPickChain;
+window.openBulkEdit = openBulkEdit;
+window.applyBulkEdit = applyBulkEdit;
 window.pickGymLogo = pickGymLogo;
 window.removeGymLogo = removeGymLogo;
 Object.assign(window, {
@@ -15439,7 +15647,11 @@ function flagFitsAnswer(rule, answerType) {
   if (!rule) return false;
   if (answerType === "scale") return rule.op === "lte" || rule.op === "gte";
   if (answerType === "yes_no") return rule.op === "eq";
-  return rule.op === "any";
+  return rule.op === "any" || rule.op === "words";
+}
+// A list of words with nothing in it is no red flag at all.
+function emptyWordsFlag(rule) {
+  return !!rule && rule.op === "words" && !String(rule.value || "").replace(/[,;\s]/g, "");
 }
 function sameFlag(a, b) {
   if (!a && !b) return true;
@@ -15450,7 +15662,7 @@ async function saveQuestionFlags(flags, ids) {
   const stored = (state.notifPrefs && state.notifPrefs.flags) || {};
   let ok = true;
   for (const id of ids) {
-    const rule = flags[id] || null;
+    const rule = flags[id] && !emptyWordsFlag(flags[id]) ? flags[id] : null;
     if (sameFlag(rule, stored[id])) continue;
     try {
       const res = await api("PUT", "/api/notifications/questions/" + id + "/flag", rule ? { op: rule.op, value: rule.value } : { op: "", value: "" });
@@ -15490,11 +15702,16 @@ function notifFlagControl(q, rule) {
         <option value="No" ${value === "No" ? "selected" : ""}>Flag a No</option>
       </select>`;
   }
-  const any = !!(rule && rule.op === "any");
+  const op = rule && (rule.op === "any" || rule.op === "words") ? rule.op : "";
+  const words = op === "words"
+    ? `<input type="text" class="q-flag-words" maxlength="300" aria-label="Words to flag" placeholder="pain, sharp, dizzy" value="${esc(rule.value || "")}" onchange="setNotifFlag(${id}, 'words', this.value)">
+       <span class="q-flag-hint">Separate words or phrases with commas. Capitals do not matter, and "pain" also flags "painful".</span>`
+    : "";
   return `<select aria-label="Red flag for ${esc(q.text)}" onchange="setNotifFlag(${id}, this.value, '')">
-      <option value="" ${any ? "" : "selected"}>No red flag</option>
-      <option value="any" ${any ? "selected" : ""}>Flag any answer</option>
-    </select>`;
+      <option value="" ${op ? "" : "selected"}>No red flag</option>
+      <option value="any" ${op === "any" ? "selected" : ""}>Flag any answer</option>
+      <option value="words" ${op === "words" ? "selected" : ""}>Flag these words</option>
+    </select>${words}`;
 }
 function notificationSettingsHtml(m) {
   const close = `state.modal=null;render()`;

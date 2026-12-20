@@ -878,6 +878,9 @@ button.month-cell:hover { border-color: #555; }
 .ns-kind-h b { font-size: 15px; color: var(--nt-text); }
 .ns-kind-h p { margin: 2px 0 0; font-size: 13px; color: var(--nt-muted); line-height: 1.35; }
 .ns-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; }
+/* The handout's calendar opens in the flow of the dialog: its body scrolls, and would clip one that floats. */
+.ns-modal .ns-row { align-items: flex-start; }
+.ns-modal .date-field .mini-cal { position: static; margin-top: 6px; }
 .ns-label { flex-basis: 100%; font-size: 12px; font-weight: 600; color: var(--nt-text-2); }
 .ns-check, .ns-radio { display: inline-flex; align-items: center; gap: 7px; font-size: 14px; color: var(--nt-text); white-space: nowrap; cursor: pointer; }
 .ns-check input, .ns-radio input { width: 16px; height: 16px; margin: 0; accent-color: var(--nt-accent); flex: none; }
@@ -918,6 +921,8 @@ button.month-cell:hover { border-color: #555; }
 .chain-member.q-member .q-flag { flex: 1 0 100%; }
 .q-flag { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--nt-muted); }
 .q-flag > span { flex: none; }
+.q-flag input.q-flag-words { flex: 1 1 180px; min-width: 0; height: 30px; padding: 0 8px; border: 1px solid var(--nt-line); border-radius: 6px; background: var(--nt-field); color: var(--nt-text); font: inherit; font-size: 13px; }
+.q-flag > span.q-flag-hint { flex: 1 0 100%; font-size: 11px; }
 .q-flag select, .q-flag input[type="number"] { height: 30px; padding: 0 8px; border: 1px solid var(--nt-line); border-radius: 6px; background: var(--nt-field); color: var(--nt-text); font: inherit; font-size: 13px; }
 .q-flag-field > .q-flag { margin-top: 2px; }
 .q-notify-hint { margin: 2px 0 8px; }
@@ -966,3 +971,5 @@ button.month-cell:hover { border-color: #555; }
 @media (max-width: 720px) {
   .billing-details { grid-template-columns: 1fr; }
 }
+.ui-page .sets tr.set-extra:not(.set-done) td.set-n { opacity: .55; }
+.ui-page .sets-range { margin: 0 0 6px; }

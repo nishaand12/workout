@@ -14,6 +14,7 @@ in-app list still works and no email is sent.
 """
 import base64
 import json
+import re
 import logging
 from datetime import datetime, timezone
 from typing import List, Optional
@@ -42,7 +43,8 @@ logger = logging.getLogger("uvicorn.error")
 KINDS = ("note", "questionnaire", "pr")
 # Kinds sent to a person as an athlete. Every other kind is sent to them as a coach.
 ATHLETE_KINDS = ("reply",)
-FLAG_OPS = ("lte", "gte", "eq", "any")
+FLAG_OPS = ("lte", "gte", "eq", "any", "words")
+FLAG_WORDS_MAX = 300  # characters in one question's list of words to flag
 QUESTIONNAIRE_MODES = ("all", "flagged", "off")
 LIST_LIMIT = 40
 REMINDER_TIME = "09:00"
@@ -139,7 +141,14 @@ def normalize_prefs(raw) -> dict:
             continue
         if not isinstance(rule, dict) or rule.get("op") not in FLAG_OPS:
             continue
-        value = str(rule.get("value") if rule.get("value") is not None else "").strip()[:20]
+        value = str(rule.get("value") if rule.get("value") is not None else "").strip()
+        if rule["op"] == "words":
+            value = ", ".join(flag_words(value))
+            if not value:
+                continue
+            prefs["flags"][str(question_id)] = {"op": "words", "value": value}
+            continue
+        value = value[:20]
         if rule["op"] in ("lte", "gte"):
             try:
                 value = str(int(float(value)))
@@ -207,7 +216,8 @@ def set_question_flag(db: Session, user: User, question_id: int, op: str, value:
             raise HTTPException(status_code=400, detail="That is not a red flag rule.")
         prefs["flags"][key] = {"op": op, "value": value}
         if key not in normalize_prefs(prefs)["flags"]:
-            raise HTTPException(status_code=400, detail="That red flag needs a number, or Yes or No.")
+            detail = "Type at least one word to flag." if op == "words" else "That red flag needs a number, or Yes or No."
+            raise HTTPException(status_code=400, detail=detail)
     return save_prefs(db, user, prefs)
 
 
@@ -495,12 +505,37 @@ def coach_replied(db: Session, coach: User, athlete: User, text: str, where: str
     return _push(db, athlete, "reply", athlete, title, text, payload, f"reply:{message_id}", email=email)
 
 
+def flag_words(value: str) -> list:
+    """A coach's typed list ("pain, sharp, dizzy") as words and phrases: no blanks, no repeats."""
+    words, seen = [], set()
+    for part in re.split(r"[,;\n]", str(value or "")[:FLAG_WORDS_MAX]):
+        word = " ".join(part.split())
+        if word and word.lower() not in seen:
+            seen.add(word.lower())
+            words.append(word)
+    return words
+
+
+def _has_flag_word(answer: str, words: list) -> bool:
+    """True when the answer holds one of the words, in any case, at the start of a word.
+
+    So "pain" flags "Painful today" and "knee pain", and leaves "Spain" alone.
+    """
+    text = " ".join(str(answer).split())
+    for word in words:
+        if re.search(r"(?<!\w)" + re.escape(word), text, re.IGNORECASE):
+            return True
+    return False
+
+
 def _is_flagged(rule: Optional[dict], answer: str) -> bool:
     if not rule or str(answer).strip() == "":
         return False
     op, value = rule.get("op"), rule.get("value", "")
     if op == "any":
         return True
+    if op == "words":
+        return _has_flag_word(answer, flag_words(value))
     if op == "eq":
         return str(answer).strip().lower() == str(value).strip().lower()
     try:
