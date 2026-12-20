@@ -4856,13 +4856,21 @@ def _sets_to_finish(exercise_row) -> int:
         return 0
     notes = exercise_row.notes or ""
     flags = ""
+    fewest = 0
     for line in notes.splitlines():
         if line.startswith("Flags:"):
             flags = line[len("Flags:"):]
+        elif line.startswith("SetsMin:"):
+            # A range of sets ("3-5"): the row holds the most, this line the fewest that finish it.
+            try:
+                fewest = int(line[len("SetsMin:"):].strip())
+            except ValueError:
+                fewest = 0
     # A circuit, a questionnaire, and a read-and-tick block are each logged as one tick.
     if "circuit" in category or "question" in category or "textOnly" in flags.split(","):
         return 1
-    return max(1, exercise_row.prescribed_sets or 1)
+    most = max(1, exercise_row.prescribed_sets or 1)
+    return fewest if 0 < fewest < most else most
 
 
 def workout_progress(workout, session) -> dict:
