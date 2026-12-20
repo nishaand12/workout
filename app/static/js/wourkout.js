@@ -8653,6 +8653,18 @@ function showCredentials(title, message, email, password) {
   state.modal = { type: "credentials", title, message: message || "", email: email || "", password };
   render();
 }
+// A message that stays until it is closed, for news too long or too important for a toast.
+function showNotice(title, message) {
+  state.modal = { type: "notice", title, message: message || "" };
+  render();
+}
+function noticeHtml(m) {
+  return `<div class="modal-back"><div class="modal cred-modal" role="dialog" aria-label="${esc(m.title)}" onclick="event.stopPropagation()">
+    <h3>${esc(m.title)}</h3>
+    <div class="modal-body"><div class="sub">${esc(m.message)}</div></div>
+    <button class="full primary" type="button" onclick="state.modal=null;render()">Done</button>
+  </div></div>`;
+}
 function credentialsHtml(m) {
   const details = "wourkout sign-in\nEmail: " + m.email + "\nTemporary password: " + m.password;
   return `<div class="modal-back"><div class="modal cred-modal" role="dialog" aria-label="${esc(m.title)}" onclick="event.stopPropagation()">
@@ -9776,11 +9788,13 @@ async function addUserRecord(ev) {
   let added = "";
   let newLogin = null;
   let newLink = null;
+  let newNotice = null;
   try {
     if (state.auth && state.auth.token && state.auth.user && state.auth.user.gym_id) {
       if (role === "coach") {
         const created = await api("POST", "/api/gym/coaches", { name: fullName, email, redirect_to: inviteRedirect() });
         if (created && created.temporary_password) newLogin = { title: "Coach added", message: created.invite_message || "", email: created.user.email, password: created.temporary_password };
+        else if (created && created.invite_message) newNotice = { title: created.invite_status === "already_coach" ? "Already a coach" : "Coach added", message: created.invite_message };
       } else {
         const teams = ledTeams(state.gymContext);
         const teamEl = document.getElementById("user-team-id");
@@ -9808,6 +9822,7 @@ async function addUserRecord(ev) {
       state.toolForm.email = "";
       state.userTab = role === "coach" ? "coaches" : "athletes";
       if (newLogin) showCredentials(newLogin.title || "Athlete added", newLogin.message, newLogin.email, newLogin.password);
+      else if (newNotice) showNotice(newNotice.title, newNotice.message);
       else if (newLink && showNewProgramLink(newLink)) { /* the dialog shows the link to copy */ }
       else { toast(added || "User added"); render(); }
       return;
@@ -13385,6 +13400,7 @@ function modalHtml() {
   if (m.type === "ex-feedback") return exerciseFeedbackHtml(m);
   if (m.type === "notif-settings") return notificationSettingsHtml(m);
   if (m.type === "credentials") return credentialsHtml(m);
+  if (m.type === "notice") return noticeHtml(m);
   if (m.type === "program-link") return programLinkHtml(m);
   if (m.type === "profile") return profileHtml(m);
   if (m.type === "notif-detail") return notificationDetailHtml(m);
@@ -13942,6 +13958,7 @@ async function addCoach(e) {
     });
     await loadGymContext();
     if (created.temporary_password) showCredentials("Coach added", created.invite_message || "", created.user.email, created.temporary_password);
+    else if (created.invite_message) showNotice(created.invite_status === "already_coach" ? "Already a coach" : "Coach added", created.invite_message);
     else toast("Coach added");
   } catch (err) {
     state.roleError = err.message || "Could not add that coach";

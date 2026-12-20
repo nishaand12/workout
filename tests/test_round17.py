@@ -263,6 +263,55 @@ class PermissionTests(_Base):
         self._all("delete", f"/api/records/{record}", 200, {"athlete": self.athlete})
 
 
+class ExistingCoachTests(_Base):
+    """Someone who already has an account is made a coach: they are told, and so is the admin."""
+
+    def _add(self, auth, email, email_works=True):
+        sent, patch = self._capture()
+        if not email_works:  # the real sender, with email not set up on the server
+            patch = mock.patch.multiple(settings, RESEND_API_KEY="", NOTIFY_FROM_EMAIL="")
+        with mock.patch.multiple(settings, **r14.EMAIL_ON), patch:
+            made = self.client.post("/api/gym/coaches", json={"name": "Pat", "email": email}, headers=auth)
+        self.assertEqual(made.status_code, 201, made.text)
+        return made.json(), sent
+
+    def test_an_athlete_made_a_coach_gets_an_email(self):
+        auth, team = self._gym_coach("One")
+        athlete, _ = self._athlete(auth, team)
+        email = athlete["user"]["email"]
+
+        made, sent = self._add(auth, email)
+        self.assertIsNone(made["temporary_password"])
+        self.assertEqual(made["invite_status"], "sent")
+        self.assertIn("already had an account", made["invite_message"])
+        self.assertIn(email, made["invite_message"])
+        self.assertEqual([m["to"] for m in sent], [email])
+        self.assertIn("coach", sent[0]["subject"])
+        self.assertIn("made you a coach", sent[0]["text"])
+        self.assertIn(r14.EMAIL_ON["APP_URL"], sent[0]["text"])
+        self.assertNotIn("emporary password", sent[0]["text"])
+
+        # Adding them again changes nothing and sends nothing.
+        again, sent = self._add(auth, email)
+        self.assertEqual(again["invite_status"], "already_coach")
+        self.assertIn("already a coach", again["invite_message"])
+        self.assertEqual(sent, [])
+
+    def test_the_admin_is_told_when_no_email_could_go(self):
+        auth, team = self._gym_coach("One")
+        athlete, _ = self._athlete(auth, team)
+        made, sent = self._add(auth, athlete["user"]["email"], email_works=False)
+        self.assertEqual(made["invite_status"], "not_sent")
+        self.assertIn("please let them know", made["invite_message"])
+
+    def test_a_new_coach_still_gets_a_password(self):
+        auth, _ = self._gym_coach("One")
+        made, sent = self._add(auth, f"new.coach.{self.stamp}@example.com")
+        self.assertTrue(made["temporary_password"])
+        self.assertEqual(len(sent), 1)
+        self.assertIn("emporary password", sent[0]["text"])
+
+
 class RecurringTests(_Base):
 
     def setUp(self):
