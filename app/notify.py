@@ -314,6 +314,23 @@ def send_welcome_email(user: User, password: str, link: str, coach: Optional[Use
     return send_email(user.email, "Welcome to wourkout: how to sign in", "\n".join(lines), footer=False)
 
 
+def send_coach_role_email(user: User, link: str, admin: Optional[User] = None) -> bool:
+    """Tell someone who already had an account that they are now a coach too."""
+    first = (user.name or "").strip().split(" ")[0] or "there"
+    who = (admin.name or "").strip() if admin else ""
+    gym = (admin.gym.name if admin and admin.gym else "") or ""
+    lines = [
+        f"Hi {first},",
+        "",
+        f"{who or 'Your gym admin'} made you a coach{' at ' + gym if gym else ''} on wourkout.",
+        "",
+        f"Sign in at {link} the way you already do, with this email address and your own password." if link
+        else "Sign in the way you already do, with this email address and your own password.",
+        "If you have forgotten your password, use Forgot password on the sign-in page.",
+    ]
+    return send_email(user.email, "You are now a coach on wourkout", "\n".join(lines), footer=False)
+
+
 def send_email(to: str, subject: str, text: str, footer: bool = True) -> bool:
     """One plain email through Resend. Never raises: a failed email must not fail the athlete's save."""
     to = (to or "").strip()

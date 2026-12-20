@@ -1759,10 +1759,26 @@ def _send_welcome(user: crud.User, password: str, redirect_to: Optional[str], co
             return {"status": "sent", "message": f"Welcome email with a temporary password sent to {user.email}."}
     return crud.send_login_invite(user.email, user.name, redirect_to, temp_password=password)
 
+def _tell_existing_coach(user: crud.User, was_coach: bool, redirect_to: Optional[str], admin: crud.User) -> dict:
+    """Someone who already had an account was added as a coach: no new password, so say what happened."""
+    name = (user.name or user.email or "This person").strip()
+    if was_coach:
+        return {"status": "already_coach", "message": f"{name} is already a coach here, so nothing changed and no email was sent."}
+    had = f"{name} already had an account, so it now has the coach role as well. They sign in with the password they already use."
+    link = settings.APP_URL or crud._invite_redirect(redirect_to) or ""
+    if notify.send_coach_role_email(user, link, admin):
+        return {"status": "sent", "message": f"{had} An email telling them was sent to {user.email}."}
+    return {"status": "not_sent", "message": f"{had} No email could be sent, so please let them know."}
+
 @app.post("/api/gym/coaches", response_model=GymMemberCreated, status_code=status.HTTP_201_CREATED)
 def add_coach(body: GymMemberCreate, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    before = crud.get_user_by_email_or_username(db, body.email.strip().lower())
+    was_coach = bool(before and ("coach" in before.roles or before.role == "coach"))
     user, password = crud.add_gym_coach(db, current_user, body.name, body.email)
-    invite = _send_welcome(user, password, body.redirect_to, current_user) if password else None
+    if password:
+        invite = _send_welcome(user, password, body.redirect_to, current_user)
+    else:
+        invite = _tell_existing_coach(user, was_coach, body.redirect_to, current_user)
     return {
         "user": user,
         "temporary_password": password,
