@@ -23,6 +23,9 @@ class Gym(Base):
     # How many AI drafts this gym has asked for on ai_drafts_on (a UTC date), against the daily cap.
     ai_drafts_on = Column(String(10), default="", nullable=False)
     ai_drafts_count = Column(Integer, default=0, nullable=False)
+    # The same count for quick add, where a coach says or types exercises onto a day.
+    ai_adds_on = Column(String(10), default="", nullable=False)
+    ai_adds_count = Column(Integer, default=0, nullable=False)
     # The gym's logo, shown in place of the wourkout name in the top bar to everyone signed in to
     # this gym. A small image as a data: URL, set by a gym admin. Read only when asked for.
     logo = deferred(Column(Text, default="", nullable=False))
@@ -697,8 +700,11 @@ class ExerciseDescription(Base):
     exercise_id = Column(Integer, ForeignKey("exercises.id", ondelete="CASCADE"), primary_key=True)
     text = Column(Text, default="", nullable=False)
     draft = Column(Text, default="", nullable=False)
-    # A picture for the handout. Empty uses the exercise video's preview picture.
+    # Pictures for the handout: the start of the movement, then the middle and the end. With none
+    # of the three, the handout uses the exercise video's preview picture.
     image_url = Column(String(500), default="", nullable=False)
+    image_mid_url = Column(String(500), default="", nullable=False)
+    image_end_url = Column(String(500), default="", nullable=False)
     approved_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     approved_at = Column(DateTime, nullable=True)
     drafted_at = Column(DateTime, nullable=True)

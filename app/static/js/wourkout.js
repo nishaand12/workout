@@ -4060,6 +4060,7 @@ function dayCol(date) {
   return `<div class="day ${focused}${daySelected ? " day-selected" : ""}${dayHot ? " clip-hot" : ""}${edge ? " in-phase" : ""}" data-day="${date}" style="border-left:3px solid ${edge || day.color || "#3b82f6"}${edge ? ";--day-accent:" + edge : ""}" onmouseenter="state.hoverDay='${date}'" onclick="state.focusDay='${date}';render()" ondragover="dragOver(event)" ondrop="dropOn(event,'${date}',null)">
     <div class="day-top"><button type="button" class="day-date" onclick="selectDay('${date}', event)">${fmtDay(date)}</button>
       <span class="tools">
+        ${quickAddOn() ? `<button class="iconbtn" title="Quick add: say or type exercises" aria-label="Quick add: say or type exercises" onclick="openQuickAdd('${date}', event)">🎤</button>` : ""}
         <button class="iconbtn" title="Copy Workout" onclick="openCopy('${date}','workout')">⧉</button>
         <button class="iconbtn" title="Workout menu" onclick="openDayMenu('${date}', event)">⋯</button>
       </span>
@@ -6836,6 +6837,25 @@ function bulkSetValues(key, text, sets) {
   });
   return Array.from({ length: sets }, (_, i) => parts[Math.min(i, parts.length - 1)]);
 }
+// Write a set count and per-set values onto one exercise. `sets` is what readSets gave, or null to
+// keep the count; `values` is [key, text] pairs, each text read the way bulkSetValues reads it.
+function writeDose(it, sets, values, kind) {
+  it._set1Session = null;
+  if (sets) { resizeSets(it, sets.sets); it.setsMin = sets.setsMin; }
+  const count = it.sets || 1;
+  if (!it.props) it.props = [];
+  values.forEach(([key, text]) => {
+    it[SET_ARRAY[key]] = bulkSetValues(key, text, count);
+    if (key === "reps") it.trackReps = true;
+    else if (key === "time") it.trackTime = true;
+    else if (key === "distance") it.trackDistance = true;
+    else if (it.props.indexOf(key) < 0) it.props.push(key);
+  });
+  if (kind) {
+    it.intensityKind = kind;
+    if (it.props.indexOf("intensity") < 0) it.props.push("intensity");
+  } else if (it.props.indexOf("intensity") >= 0 && !it.intensityKind) it.intensityKind = "rpe";
+}
 function applyBulkEdit() {
   const m = state.modal;
   if (!m || m.type !== "bulk") return;
@@ -6849,29 +6869,198 @@ function applyBulkEdit() {
   const changes = BULK_FIELDS.filter(([key]) => typed(key));
   if (!picked.length || (!sets && !kind && !changes.length)) { toast("Nothing to change"); return; }
   snapshot();
-  picked.forEach((it) => {
-    it._set1Session = null;
-    if (sets) { resizeSets(it, sets.sets); it.setsMin = sets.setsMin; }
-    const count = it.sets || 1;
-    if (!it.props) it.props = [];
-    changes.forEach(([key]) => {
-      it[SET_ARRAY[key]] = bulkSetValues(key, typed(key), count);
-      if (key === "reps") it.trackReps = true;
-      else if (key === "time") it.trackTime = true;
-      else if (key === "distance") it.trackDistance = true;
-      else if (it.props.indexOf(key) < 0) it.props.push(key);
-    });
-    if (kind) {
-      it.intensityKind = kind;
-      if (it.props.indexOf("intensity") < 0) it.props.push("intensity");
-    } else if (it.props.indexOf("intensity") >= 0 && !it.intensityKind) it.intensityKind = "rpe";
-  });
+  picked.forEach((it) => writeDose(it, sets, changes.map(([key]) => [key, typed(key)]), kind));
   refreshFutureCopies(date);
   noteDayEdit(date);
   noteHist("Edited " + picked.length + " exercises together");
   state.modal = null;
   toast("Changed " + picked.length + " exercises");
   render();
+}
+// ---- Quick add ---------------------------------------------------------------------------
+// A coach says or types what goes on a day ("back squat, 5 sets of 5 at 100"). The server asks
+// the AI to read it against the gym's library, the coach sees what was understood, and only
+// then is anything put on the day. The browser's own speech recognition does the listening.
+const QUICK_FIELDS = ["reps", "load", "rest", "time", "distance", "intensity", "tempo"];
+function quickAddOn() {
+  return !!(state.gymContext && state.gymContext.ai_drafts_ready) && state.role !== "athlete";
+}
+function speechMaker() {
+  return (typeof window !== "undefined" && (window.SpeechRecognition || window.webkitSpeechRecognition)) || null;
+}
+let quickEar = null;
+function openQuickAdd(date, ev) {
+  if (ev) ev.stopPropagation();
+  if (!quickAddOn()) return;
+  if (state.editor && !closeEditor()) return;
+  state.searchDay = state.dayMenu = null;
+  state.focusDay = date;
+  state.modal = { type: "quick", date, text: "", items: null, busy: false, listening: false, used: null, cap: null };
+  state.pendingFocus = "quick-text";
+  render();
+}
+function stopQuickListening() {
+  const ear = quickEar;
+  quickEar = null;
+  if (ear) { try { ear.stop(); } catch (err) { /* already stopped */ } }
+  if (state.modal && state.modal.type === "quick") state.modal.listening = false;
+}
+function closeQuickAdd() {
+  stopQuickListening();
+  state.modal = null;
+  render();
+}
+// What has been heard goes after what is already in the box, so speech and typing mix.
+function toggleQuickListening() {
+  const m = state.modal;
+  if (!m || m.type !== "quick" || m.busy) return;
+  if (m.listening) { stopQuickListening(); render(); return; }
+  const Maker = speechMaker();
+  if (!Maker) { toast("This browser cannot listen. Type it, or use your keyboard's microphone."); return; }
+  const ear = new Maker();
+  const before = (m.text || "").trim();
+  let heard = "";
+  ear.lang = (typeof navigator !== "undefined" && navigator.language) || "en-US";
+  ear.continuous = true;
+  ear.interimResults = true;
+  const show = (text) => {
+    m.text = [before, text.trim()].filter(Boolean).join(" ");
+    m.items = null;
+    const box = document.getElementById("quick-text");
+    if (box) box.value = m.text;
+  };
+  ear.onresult = (event) => {
+    if (quickEar !== ear || state.modal !== m) { try { ear.stop(); } catch (err) { /* gone */ } return; }
+    let interim = "";
+    for (let i = event.resultIndex; i < event.results.length; i += 1) {
+      const piece = event.results[i][0].transcript;
+      if (event.results[i].isFinal) heard += piece + " ";
+      else interim += piece;
+    }
+    show(heard + interim);
+  };
+  ear.onerror = (event) => {
+    const why = event && event.error;
+    if (why === "not-allowed" || why === "service-not-allowed") toast("Allow the microphone for this site, then try again.");
+    else if (why === "audio-capture") toast("No microphone was found.");
+    else if (why && why !== "no-speech" && why !== "aborted") toast("Could not listen. Type it instead.");
+  };
+  ear.onend = () => {
+    if (quickEar === ear) quickEar = null;
+    if (state.modal === m) { m.listening = false; show(heard); render(); }
+  };
+  try {
+    ear.start();
+  } catch (err) {
+    toast("Could not start listening. Type it instead.");
+    return;
+  }
+  quickEar = ear;
+  m.listening = true;
+  render();
+}
+async function readQuickAdd() {
+  const m = state.modal;
+  if (!m || m.type !== "quick" || m.busy) return;
+  stopQuickListening();
+  const text = (m.text || "").trim();
+  if (!text) { toast("Say or type what to add first"); render(); return; }
+  m.busy = true;
+  render();
+  try {
+    const got = await api("POST", "/api/build/quick-add", { text });
+    if (state.modal !== m) return;
+    // Seconds are kept as the bare number, the way the build page holds them.
+    const seconds = (value) => String(value || "").replace(/\s*s(ec(ond)?s?)?\.?$/i, "");
+    m.items = (got.items || []).map((row) => Object.assign({}, row, { rest: seconds(row.rest), time: seconds(row.time), on: !!row.known && !!exerciseRecord(row.name) }));
+    m.used = got.used;
+    m.cap = got.cap;
+    if (!m.items.length) toast("No exercises were found in that. Try saying it another way.");
+  } catch (err) {
+    toast(err.message || "Could not read that");
+  }
+  if (state.modal !== m) return;
+  m.busy = false;
+  render();
+}
+// "5 x 5 · 100 · rest 90s": what was understood for one exercise, in a line.
+function quickDoseText(row) {
+  const parts = [];
+  if (row.sets && row.reps) parts.push(row.sets + " x " + row.reps);
+  else if (row.sets) parts.push(row.sets + " set" + (row.sets === "1" ? "" : "s"));
+  else if (row.reps) parts.push(row.reps + " reps");
+  if (row.time) parts.push(row.time + "s each");
+  if (row.distance) parts.push(row.distance);
+  if (row.load) parts.push("load " + row.load);
+  if (row.intensity) parts.push((({ rpe: "RPE ", rir: "RIR ", pct1rm: "% of max " })[row.intensity_kind] || "intensity ") + row.intensity);
+  if (row.tempo) parts.push("tempo " + row.tempo);
+  if (row.rest) parts.push("rest " + row.rest + "s");
+  return parts.join(" · ");
+}
+// One understood row as a day item: the library's own defaults, with what was said written over them.
+function quickItem(row) {
+  const it = fromCatalog({ name: row.name, type: catalogType({ name: row.name, type: "lift" }) });
+  const note = String(row.note || "").trim();
+  if (note) it.note = [String(it.note || "").trim(), note].filter(Boolean).join("\n");
+  if ((it.type || "lift") !== "lift" || isTextOnlyItem(it)) return it;
+  const values = QUICK_FIELDS.map((key) => [key, String(row[key] || "").trim()]).filter(([, text]) => text);
+  let sets = row.sets ? readSets(row.sets) : null;
+  // "8, 6, 4" with no set count said is three sets.
+  const reps = String(row.reps || "");
+  if (!sets && reps.indexOf(",") >= 0) sets = readSets(String(reps.split(",").length));
+  writeDose(it, sets, values, intensityKindCode(row.intensity_kind));
+  return it;
+}
+function addQuickItems() {
+  const m = state.modal;
+  if (!m || m.type !== "quick" || m.busy) return;
+  const rows = (m.items || []).filter((row) => row.on && row.known && exerciseRecord(row.name));
+  if (!rows.length) { toast("Nothing to add"); return; }
+  const date = m.date;
+  stopQuickListening();
+  snapshot();
+  const day = ensureDay(date);
+  rows.forEach((row) => {
+    const it = quickItem(row);
+    if (it.letter) it.letter = letterForNewItem(day.items, it, LETTERS);
+    day.items.push(it);
+  });
+  state.modal = null;
+  state.focusDay = date;
+  refreshFutureCopies(date);
+  noteDayEdit(date);
+  noteHist(rows.length === 1 ? "Added " + rows[0].name + " by quick add" : "Added " + rows.length + " exercises by quick add");
+  toast(rows.length === 1 ? rows[0].name + " added" : rows.length + " exercises added");
+  render();
+}
+function quickAddHtml(m) {
+  const canListen = !!speechMaker();
+  const rows = (m.items || []).map((row, i) => {
+    const known = !!row.known && !!exerciseRecord(row.name);
+    const dose = quickDoseText(row);
+    return `<label class="ns-check quick-row${known ? "" : " unknown"}">
+      <input type="checkbox" ${row.on && known ? "checked" : ""} ${known ? "" : "disabled"} onchange="state.modal.items[${i}].on=this.checked;render()">
+      <span><b>${esc(row.name)}</b>${dose ? ` <span class="quick-dose">${esc(dose)}</span>` : ""}
+        ${row.note ? `<small>${esc(row.note)}</small>` : ""}
+        ${known ? (dose ? "" : `<small>Nothing else was said, so it gets the library's usual sets and reps.</small>`) : `<small class="quick-miss">Not in your library, so it will not be added. Add it with “+ Add Exercise”, or say it the way the library names it.</small>`}
+      </span></label>`;
+  }).join("");
+  const count = (m.items || []).filter((row) => row.on && row.known && exerciseRecord(row.name)).length;
+  return `<div class="modal-back"><div class="modal ns-modal quick-modal" role="dialog" aria-label="Quick add" onclick="event.stopPropagation()">
+    <h3>Quick add · ${esc(fmtDay(m.date))}</h3>
+    <div class="modal-body">
+      <p class="ns-hint">Say or type the exercises for this day, like “back squat, 5 sets of 5 at 100, then 3 sets of 10 push ups with 60 seconds rest”. You see what was understood before anything is added.</p>
+      <textarea class="field" id="quick-text" data-focus="quick-text" rows="3" maxlength="600" placeholder="${canListen ? "Press the microphone and speak, or type here" : "Type here, or use your keyboard's microphone"}" oninput="state.modal.text=this.value;if(state.modal.items){state.modal.items=null;render()}">${esc(m.text || "")}</textarea>
+      <div class="ns-row">
+        ${canListen ? `<button type="button" class="btn btn-secondary btn-sm${m.listening ? " quick-live" : ""}" aria-pressed="${!!m.listening}" ${m.busy ? "disabled" : ""} onclick="toggleQuickListening()">${m.listening ? "■ Stop listening" : "🎤 Speak"}</button>` : ""}
+        <button type="button" class="btn btn-primary btn-sm" ${m.busy ? "disabled" : ""} onclick="readQuickAdd()">${m.busy ? "Reading…" : (m.items ? "Read it again" : "Read it")}</button>
+      </div>
+      ${m.items && m.items.length ? `<div class="quick-list">${rows}</div>` : ""}
+      <p class="ns-hint">What you say or type here and your library's exercise names are sent to the AI service, so leave out athletes' names.${canListen ? " Your browser may use its maker's speech service to hear you." : ""}${m.cap != null ? ` ${Math.max(0, m.cap - m.used)} of today's ${m.cap} quick adds left for this gym.` : ""}</p>
+    </div>
+    ${m.items && m.items.length ? `<button class="full primary" type="button" ${count ? "" : "disabled"} onclick="addQuickItems()">${count ? `Add ${count} exercise${count === 1 ? "" : "s"}` : "Nothing to add"}</button>` : ""}
+    <button class="full" type="button" onclick="closeQuickAdd()">Cancel</button>
+  </div></div>`;
 }
 // Several selected exercises take one letter together, in the order they sit in the day,
 // so picking B for three of them makes B1, B2, B3. A chain moves as one block; notes keep no letter.
@@ -13086,11 +13275,46 @@ async function loadDescriptions(force) {
   return state.descriptions;
 }
 function descriptionFor(exerciseId) {
-  return (state.descriptions && state.descriptions.rows[exerciseId]) || { exercise_id: exerciseId, text: "", draft: "", image_url: "" };
+  return (state.descriptions && state.descriptions.rows[exerciseId]) || { exercise_id: exerciseId, text: "", draft: "", image_url: "", image_mid_url: "", image_end_url: "" };
+}
+// A description's pictures: the start, middle and end of the movement, each a link the coach pasted.
+const PICTURE_SLOTS = [["image_url", "image", "Start"], ["image_mid_url", "imageMid", "Middle"], ["image_end_url", "imageEnd", "End"]];
+// The address a picture loads from. A Google Drive or Dropbox share link opens a page, not the
+// picture, so it is turned into the address of the picture itself.
+function pictureSrc(link) {
+  const url = String(link || "").trim();
+  if (!/^https:\/\//i.test(url)) return "";
+  const drive = url.match(/^https:\/\/(?:drive|docs)\.google\.com\/(?:file\/d\/|open\?(?:.*&)?id=|uc\?(?:.*&)?id=|thumbnail\?(?:.*&)?id=)([\w-]{10,})/i);
+  if (drive) return "https://drive.google.com/thumbnail?id=" + drive[1] + "&sz=w1000";
+  if (/^https:\/\/(?:www\.)?dropbox\.com\//i.test(url)) {
+    return /[?&]dl=0/.test(url) ? url.replace(/([?&])dl=0/, "$1raw=1") : url + (url.indexOf("?") < 0 ? "?" : "&") + "raw=1";
+  }
+  return url;
+}
+// A small look at what a pasted link loads, so a link that is not a picture shows up at once.
+function pictureTryHtml(link) {
+  const src = pictureSrc(link);
+  if (!src) return String(link || "").trim() ? `<small class="bad">A picture link starts with https://</small>` : "";
+  return `<img src="${esc(src)}" alt="" referrerpolicy="no-referrer" onerror="this.parentNode.classList.add('bad')"><small>This link did not load as a picture. Check that anyone with the link can view it.</small>`;
+}
+function tryPicture(input) {
+  const holder = input && input.parentNode && input.parentNode.querySelector(".ho-pic-try");
+  if (!holder) return;
+  holder.classList.remove("bad");
+  holder.innerHTML = pictureTryHtml(input.value);
+}
+// The pictures that print for a description, in order, each with what it shows.
+function descriptionPictures(row) {
+  return PICTURE_SLOTS
+    .map(([field, , label]) => ({ src: pictureSrc(row && row[field]), label }))
+    .filter((pic) => pic.src);
 }
 function keepDescription(row) {
   if (!state.descriptions || !row) return;
-  state.descriptions.rows[row.exercise_id] = { exercise_id: row.exercise_id, text: row.text || "", draft: row.draft || "", image_url: row.image_url || "" };
+  state.descriptions.rows[row.exercise_id] = {
+    exercise_id: row.exercise_id, text: row.text || "", draft: row.draft || "",
+    image_url: row.image_url || "", image_mid_url: row.image_mid_url || "", image_end_url: row.image_end_url || ""
+  };
   if (row.drafts_cap != null) {
     state.descriptions.used = row.drafts_used || 0;
     state.descriptions.cap = row.drafts_cap || 0;
@@ -13104,7 +13328,7 @@ function descriptionStatus(exerciseId) {
 const DESCRIPTION_STATUS = { done: ["Approved", "green"], draft: ["Draft to review", "amber"], none: ["No description", ""] };
 async function openDescriptions(exerciseId) {
   if (!handoutsOn()) return;
-  state.modal = { type: "descriptions", loading: true, q: "", show: "all", open: null, text: "", image: "", busy: "", bulk: null };
+  state.modal = { type: "descriptions", loading: true, q: "", show: "all", open: null, text: "", image: "", imageMid: "", imageEnd: "", busy: "", bulk: null };
   render();
   try {
     await loadDescriptions(true);
@@ -13128,7 +13352,7 @@ function openDescriptionRow(exerciseId) {
   // With nothing approved yet, the draft is what the coach starts from.
   m.text = row.text || row.draft || "";
   m.fromDraft = !row.text && !!row.draft;
-  m.image = row.image_url || "";
+  PICTURE_SLOTS.forEach(([field, key]) => { m[key] = row[field] || ""; });
   state.pendingFocus = "desc-text";
   render();
 }
@@ -13147,7 +13371,7 @@ async function saveDescriptionRow() {
   m.busy = "save";
   render();
   try {
-    keepDescription(await api("PUT", "/api/handouts/descriptions/" + id, { text: m.text || "", image_url: (m.image || "").trim() }));
+    keepDescription(await api("PUT", "/api/handouts/descriptions/" + id, Object.assign({ text: m.text || "" }, ...PICTURE_SLOTS.map(([field, key]) => ({ [field]: (m[key] || "").trim() })))));
     m.open = null;
     toast((m.text || "").trim() ? "Description approved. It will print on handouts." : "Description removed");
   } catch (err) {
@@ -13260,13 +13484,13 @@ function descriptionsHtml(m) {
     const row = descriptionFor(e.id);
     const open = m.open === e.id;
     const [word, tone] = DESCRIPTION_STATUS[status];
-    const thumb = row.image_url || videoThumb(e.video_url);
+    const thumb = (descriptionPictures(row)[0] || {}).src || videoThumb(e.video_url);
     const editor = open ? `<div class="ho-edit">
         ${row.draft && row.text ? `<div class="ho-draft"><b>AI draft</b><p>${esc(row.draft)}</p><div class="ns-row"><button type="button" class="auth-link" onclick="useDescriptionDraft()">Use this draft</button><button type="button" class="auth-link" onclick="discardDescriptionDraft()">Throw it away</button></div></div>` : ""}
         ${m.fromDraft ? `<div class="ns-banner">This is an AI draft. Read it against how you teach the exercise, change what is wrong, then approve it.${row.draft && !row.text ? ` <button type="button" class="auth-link" onclick="discardDescriptionDraft()">Throw it away</button>` : ""}</div>` : ""}
         <label class="edit-field span"><span>How to do it (prints on handouts)</span><textarea rows="7" maxlength="1200" data-focus="desc-text" oninput="state.modal.text=this.value">${esc(m.text || "")}</textarea></label>
-        <label class="edit-field span"><span>Picture link (optional)</span><input class="field" type="url" placeholder="https://…" value="${esc(m.image || "")}" oninput="state.modal.image=this.value"></label>
-        <p class="ns-hint">${videoThumb(e.video_url) ? "Left empty, the handout uses the video's preview picture." : "This exercise has no video, so without a link it prints with no picture."}</p>
+        <div class="ho-pics">${PICTURE_SLOTS.map(([, key, label]) => `<label class="edit-field"><span>${label} picture link (optional)</span><input class="field" type="url" placeholder="https://…" value="${esc(m[key] || "")}" data-focus="desc-pic-${key}" oninput="state.modal.${key}=this.value" onchange="tryPicture(this)"><span class="ho-pic-try">${pictureTryHtml(m[key])}</span></label>`).join("")}</div>
+        <p class="ns-hint">Paste a link to a picture on the web, or a Google Drive share link set to “Anyone with the link”. ${videoThumb(e.video_url) ? "With no links, the handout uses the video's preview picture." : "This exercise has no video, so with no links it prints with no picture."}</p>
         <div class="ns-row">
           <button type="button" class="btn btn-primary btn-sm" ${m.busy ? "disabled" : ""} onclick="saveDescriptionRow()">${m.busy === "save" ? "Saving…" : (m.fromDraft ? "Approve and save" : "Save")}</button>
           ${d.aiReady ? `<button type="button" class="btn btn-secondary btn-sm" ${m.busy || !left ? "disabled" : ""} onclick="draftDescriptionRow()">${m.busy === "draft" ? "Drafting…" : (row.draft || row.text ? "Draft again with AI" : "Draft with AI")}</button>` : ""}
@@ -13405,9 +13629,12 @@ function handoutContent(targetId, start, end) {
       seen[key] = true;
       const row = record ? descriptionFor(record.id) : { text: "", image_url: "" };
       const video = safeVideoUrl(it.videoUrl || (record && record.video_url) || "");
+      // The gym's own pictures, each named for what it shows. Without any, the video's preview.
+      const own = descriptionPictures(row);
+      const images = own.length ? own : (videoThumb(video) ? [{ src: videoThumb(video), label: "" }] : []);
       exercises.push({
         name: it.name, text: row.text || "", video,
-        image: row.image_url || videoThumb(video),
+        image: images.length ? images[0].src : "", images,
         cues: (record && record.default_notes) || ""
       });
     });
@@ -13440,6 +13667,13 @@ const HANDOUT_CSS = `
   .how { display: flex; gap: 12px; padding: 10px 0; border-bottom: 0.6pt solid #d5d8dd; break-inside: avoid; }
   .how .pic { flex: 0 0 1.55in; }
   .how .pic img { width: 100%; border-radius: 4px; display: block; }
+  .how .pic figure { margin: 0; }
+  .how .pic figcaption { font-size: 8.5pt; color: #444; text-align: center; margin-top: 2px; }
+  .how.wide { flex-wrap: wrap; }
+  .how.wide > h3 { flex: 0 0 100%; margin: 0; }
+  .how.wide .pic { flex: 0 0 100%; display: flex; gap: 10px; }
+  .how.wide .pic figure { flex: 0 1 2.1in; min-width: 0; }
+  .how.wide .pic img { max-height: 2in; object-fit: contain; object-position: left top; }
   .how .body { flex: 1; min-width: 0; }
   .how h3 { margin: 0 0 3px; font-size: 11.5pt; }
   .how p { margin: 0 0 4px; white-space: pre-wrap; }
@@ -13455,7 +13689,7 @@ const HANDOUT_CSS = `
     .sheet { max-width: none; margin: 0; padding: 0; box-shadow: none; }
     .day-head, tr.chain td { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   }
-  @media (max-width: 600px) { .sheet { padding: 16px; margin: 0; } .how { flex-wrap: wrap; } .how .pic { flex-basis: 40%; } }
+  @media (max-width: 600px) { .sheet { padding: 16px; margin: 0; } .how { flex-wrap: wrap; } .how .pic { flex-basis: 40%; } .how.wide .pic { flex-basis: 100%; } }
 `;
 function handoutDayLabel(date) {
   return new Date(date + "T12:00:00").toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" });
@@ -13490,9 +13724,14 @@ function handoutDayHtml(day) {
 }
 function handoutHowHtml(ex) {
   const code = ex.video ? qrSvg(ex.video) : "";
-  return `<div class="how">
-    ${ex.image ? `<div class="pic"><img src="${esc(ex.image)}" alt="" referrerpolicy="no-referrer" onerror="this.parentNode.remove()"></div>` : ""}
-    <div class="body"><h3>${esc(ex.name)}</h3>
+  const images = ex.images || (ex.image ? [{ src: ex.image, label: "" }] : []);
+  const figure = (pic) => `<figure><img src="${esc(pic.src)}" alt="${esc(pic.label ? ex.name + ", " + pic.label.toLowerCase() : "")}" referrerpolicy="no-referrer" onerror="this.parentNode.remove()">${pic.label && images.length > 1 ? `<figcaption>${esc(pic.label)}</figcaption>` : ""}</figure>`;
+  // Two or three pictures run across the page under the name; one sits beside the text.
+  const wide = images.length > 1;
+  return `<div class="how${wide ? " wide" : ""}">
+    ${wide ? `<h3>${esc(ex.name)}</h3>` : ""}
+    ${images.length ? `<div class="pic n${images.length}">${images.map(figure).join("")}</div>` : ""}
+    <div class="body">${wide ? "" : `<h3>${esc(ex.name)}</h3>`}
       ${ex.text ? `<p>${esc(ex.text)}</p>` : ""}
       ${ex.cues ? `<p class="cue"><b>From your coach:</b> ${esc(ex.cues)}</p>` : ""}
       ${!ex.text && !ex.cues ? `<p class="none">Ask your coach to show you this one.</p>` : ""}
@@ -13597,6 +13836,7 @@ function modalHtml() {
   if (m.type === "notif-settings") return notificationSettingsHtml(m);
   if (m.type === "credentials") return credentialsHtml(m);
   if (m.type === "bulk") return bulkEditHtml(m);
+  if (m.type === "quick") return quickAddHtml(m);
   if (m.type === "notice") return noticeHtml(m);
   if (m.type === "program-link") return programLinkHtml(m);
   if (m.type === "profile") return profileHtml(m);
@@ -13790,6 +14030,12 @@ window.loadEarlierWeeks = loadEarlierWeeks;
 window.jumpToday = jumpToday;
 window.undo = undo;
 window.redo = redo;
+window.tryPicture = tryPicture;
+window.openQuickAdd = openQuickAdd;
+window.closeQuickAdd = closeQuickAdd;
+window.toggleQuickListening = toggleQuickListening;
+window.readQuickAdd = readQuickAdd;
+window.addQuickItems = addQuickItems;
 window.openSearch = openSearch;
 window.addFromCatalog = addFromCatalog;
 window.createExercise = createExercise;

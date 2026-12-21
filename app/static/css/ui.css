@@ -956,6 +956,14 @@ button.month-cell:hover { border-color: #555; }
 .ho-edit { display: flex; flex-direction: column; gap: 8px; padding: 4px 12px 12px; }
 .ho-edit textarea { width: 100%; min-height: 150px; resize: vertical; font: inherit; line-height: 1.45; }
 .ho-edit .edit-field { margin: 0; }
+/* The three picture links, each with a small look at what it loads. */
+.ho-pics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.ho-pic-try { display: block; margin-top: 4px; }
+.ho-pic-try img { display: block; max-width: 100%; max-height: 90px; border-radius: 4px; border: 1px solid var(--nt-line); }
+.ho-pic-try small { display: none; color: var(--nt-red, #b42318); }
+.ho-pic-try.bad img { display: none; }
+.ho-pic-try.bad small, .ho-pic-try small.bad { display: block; }
+@media (max-width: 560px) { .ho-pics { grid-template-columns: 1fr; } }
 .ho-draft { border: 1px dashed var(--nt-line); border-radius: 8px; padding: 8px 10px; font-size: 13px; color: var(--nt-text-2); }
 .ho-draft p { margin: 4px 0 6px; white-space: pre-wrap; }
 .ho-gym { white-space: normal; padding: 4px 0; }
@@ -973,3 +981,13 @@ button.month-cell:hover { border-color: #555; }
 }
 .ui-page .sets tr.set-extra:not(.set-done) td.set-n { opacity: .55; }
 .ui-page .sets-range { margin: 0 0 6px; }
+
+/* Quick add: what was said, then what was understood, one row per exercise. */
+.quick-modal textarea { width: 100%; resize: vertical; font: inherit; line-height: 1.45; }
+.quick-list { display: flex; flex-direction: column; gap: 6px; margin: 10px 0 4px; }
+.quick-row { align-items: flex-start; padding: 8px 10px; border: 1px solid var(--nt-line); border-radius: 8px; }
+.quick-row > span { min-width: 0; white-space: normal; }
+.quick-row small { display: block; color: var(--nt-muted, #667085); }
+.quick-row.unknown { opacity: .75; border-style: dashed; }
+.quick-dose { font-weight: 400; }
+.quick-live { color: #b42318; border-color: #b42318; }
