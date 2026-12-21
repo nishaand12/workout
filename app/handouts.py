@@ -6,7 +6,8 @@ itself is laid out in the browser. This module keeps what it prints.
 Three rules hold everything together:
 
 * Handouts are a per-gym feature. The app owner (SUPER_ADMIN_EMAILS) turns it on for a gym;
-  until then every route here answers 403.
+  until then every route here answers 403. Quick add (app/quick_add.py) has its own switch,
+  kept here beside this one.
 * Only a description a coach saved prints. An AI draft is kept beside it and waits for a coach
   to read, change and save it.
 * A gym may ask for AI_DRAFTS_PER_DAY drafts a day. Each request counts when it is made, not
@@ -108,6 +109,7 @@ def context_flags(db: Session, user: User) -> dict:
     return {
         "handouts_enabled": bool(gym and gym.handouts_enabled),
         "ai_drafts_ready": ai_ready(),
+        "quick_add_enabled": bool(gym and gym.quick_add_enabled) and ai_ready(),
         "can_manage_features": library.is_super_admin(user),
     }
 
@@ -255,19 +257,29 @@ def _require_owner(user: User) -> None:
         raise HTTPException(status_code=403, detail="Only the app owner can do that.")
 
 
+def _features_payload(gym: Gym) -> dict:
+    used = int(gym.ai_adds_count or 0) if gym.ai_adds_on == _today() else 0
+    return {
+        "id": gym.id, "name": gym.name,
+        "handouts_enabled": bool(gym.handouts_enabled), "quick_add_enabled": bool(gym.quick_add_enabled),
+        "drafts_used": drafts_used(gym), "quick_adds_used": used,
+    }
+
+
 def list_gym_features(db: Session, user: User) -> List[dict]:
     _require_owner(user)
-    return [
-        {"id": gym.id, "name": gym.name, "handouts_enabled": bool(gym.handouts_enabled), "drafts_used": drafts_used(gym)}
-        for gym in db.query(Gym).order_by(Gym.name.asc()).all()
-    ]
+    return [_features_payload(gym) for gym in db.query(Gym).order_by(Gym.name.asc()).all()]
 
 
-def set_gym_handouts(db: Session, user: User, gym_id: int, enabled: bool) -> dict:
+def set_gym_features(db: Session, user: User, gym_id: int, handouts_enabled: Optional[bool] = None,
+                     quick_add_enabled: Optional[bool] = None) -> dict:
     _require_owner(user)
     gym = db.query(Gym).filter(Gym.id == gym_id).first()
     if not gym:
         raise HTTPException(status_code=404, detail="Gym not found")
-    gym.handouts_enabled = bool(enabled)
+    if handouts_enabled is not None:
+        gym.handouts_enabled = bool(handouts_enabled)
+    if quick_add_enabled is not None:
+        gym.quick_add_enabled = bool(quick_add_enabled)
     db.commit()
-    return {"id": gym.id, "name": gym.name, "handouts_enabled": bool(gym.handouts_enabled), "drafts_used": drafts_used(gym)}
+    return _features_payload(gym)

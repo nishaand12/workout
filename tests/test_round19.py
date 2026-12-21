@@ -11,6 +11,8 @@ except ImportError:  # run as tests.test_round19
 
 from app import quick_add  # noqa: E402
 from app.config import settings  # noqa: E402
+from app.database import SessionLocal  # noqa: E402
+from app.models import Gym  # noqa: E402
 
 
 # The handout tests' helpers (a gym with handouts on, an exercise), without their tests.
@@ -66,6 +68,43 @@ class QuickAddTests(th._Helpers, unittest.TestCase):
         made = self.client.post("/api/exercises", json={"name": name, "category": category}, headers=auth)
         self.assertEqual(made.status_code, 201, made.text)
         return made.json()
+
+    def _gym_coach(self, label="Coach", quick_add=True):
+        auth, team = super()._gym_coach(label)
+        if quick_add:
+            gym_id = self.client.get("/api/gym/context", headers=auth).json()["gym_id"]
+            with SessionLocal() as db:
+                db.query(Gym).filter(Gym.id == gym_id).update({"quick_add_enabled": True})
+                db.commit()
+        return auth, team
+
+    def test_quick_add_is_off_until_the_app_owner_turns_it_on(self):
+        auth, _ = self._gym_coach(quick_add=False)
+        gym_id = self.client.get("/api/gym/context", headers=auth).json()["gym_id"]
+        res, fake = self._ask(auth, "squat")
+        self.assertEqual((res.status_code, len(fake.calls)), (403, 0))
+        self.assertEqual(self.client.put(f"/api/admin/gym-features/{gym_id}", json={"quick_add_enabled": True}, headers=auth).status_code, 403)
+        me = self.client.get("/api/auth/me", headers=auth).json()
+        with mock.patch.multiple(settings, SUPER_ADMIN_EMAILS=frozenset({me["email"].lower()}), OPENAI_API_KEY="sk-test"):
+            self.assertFalse(self.client.get("/api/gym/context", headers=auth).json()["quick_add_enabled"])
+            on = self.client.put(f"/api/admin/gym-features/{gym_id}", json={"quick_add_enabled": True}, headers=auth)
+            self.assertEqual(on.status_code, 200, on.text)
+            # The other switch is left as it was.
+            self.assertEqual((on.json()["quick_add_enabled"], on.json()["handouts_enabled"]), (True, False))
+            self.assertTrue(self.client.get("/api/gym/context", headers=auth).json()["quick_add_enabled"])
+            off = self.client.put(f"/api/admin/gym-features/{gym_id}", json={"handouts_enabled": True}, headers=auth).json()
+            self.assertEqual((off["quick_add_enabled"], off["handouts_enabled"]), (True, True))
+        res, _ = self._ask(auth, "squat")
+        self.assertEqual(res.status_code, 200, res.text)
+        mine = [g for g in self._features(auth, me["email"]) if g["id"] == gym_id][0]
+        self.assertEqual(mine["quick_adds_used"], 1)
+        # On for the gym but with no AI service, the build screen does not show it.
+        with mock.patch.object(settings, "OPENAI_API_KEY", ""):
+            self.assertFalse(self.client.get("/api/gym/context", headers=auth).json()["quick_add_enabled"])
+
+    def _features(self, auth, email):
+        with mock.patch.object(settings, "SUPER_ADMIN_EMAILS", frozenset({email.lower()})):
+            return self.client.get("/api/admin/gym-features", headers=auth).json()
 
     def _ask(self, auth, text, reply=None, fake=None, **config):
         fake = fake or th.FakeOpenAI(reply=json.dumps(reply if reply is not None else {"items": []}))

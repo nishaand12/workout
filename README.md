@@ -211,7 +211,7 @@ Descriptions belong to the gym, not to the shared exercise list, and only one a 
 
 Each description can carry up to three picture links, for the start, middle and end of the movement. A link is any `https://` address of a picture, or a Google Drive or Dropbox share link that anyone with the link can view. With no links, the handout prints the video's preview picture.
 
-The same key turns on quick add on the build screen, for every gym: the microphone button on a day lets a coach say or type exercises ("back squat, 5 sets of 5 at 100"), shows what was understood, and adds them once the coach agrees. Only library exercises are added. What the coach said and the library's exercise names are sent to the AI service. Listening uses the browser's own speech recognition (Chrome, Edge, Safari); elsewhere the coach types. Each gym may ask `AI_QUICK_ADDS_PER_DAY` times a day (200 unless set).
+Quick add on the build screen uses the same key and its own per-gym switch, off until the app owner turns it on in the same Gym features list. In a gym with it on, the microphone button on a day lets a coach say or type exercises ("back squat, 5 sets of 5 at 100"), shows what was understood, and adds them once the coach agrees. Only library exercises are added. What the coach said and the library's exercise names are sent to the AI service. Listening uses the browser's own speech recognition (Chrome, Edge, Safari); elsewhere the coach types. Each gym may ask `AI_QUICK_ADDS_PER_DAY` times a day (200 unless set).
 
 Set `JWT_SECRET` (a GitHub Actions secret, any long random string) as well. It signs sign-in tokens; without it the app uses a fallback that is written in this repository. Setting or changing it signs everyone out once.
 

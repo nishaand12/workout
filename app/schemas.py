@@ -613,7 +613,9 @@ class GymFeatures(BaseModel):
     id: int
     name: str
     handouts_enabled: bool = False
+    quick_add_enabled: bool = False
     drafts_used: int = 0
+    quick_adds_used: int = 0
 
 class GymBrand(BaseModel):
     gym_name: str = ""
@@ -624,7 +626,9 @@ class GymBrandWrite(BaseModel):
     logo: str = ""
 
 class GymFeaturesWrite(BaseModel):
-    handouts_enabled: bool
+    # Left out, a switch is not changed.
+    handouts_enabled: Optional[bool] = None
+    quick_add_enabled: Optional[bool] = None
 
 class PasswordResetRequest(BaseModel):
     email: str
@@ -851,6 +855,8 @@ class GymContext(BaseModel):
     # whether this person is the app owner who turns the feature on per gym.
     handouts_enabled: bool = False
     ai_drafts_ready: bool = False
+    # Quick add on the build screen: on for this gym, and the AI service is set up.
+    quick_add_enabled: bool = False
     can_manage_features: bool = False
 
 class GymMemberCreate(BaseModel):

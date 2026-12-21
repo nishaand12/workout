@@ -25,7 +25,7 @@ vm.createContext(sandbox);
 
 const source = fs.readFileSync("app/static/js/build-order.js", "utf8") + "\n" + fs.readFileSync("app/static/js/wourkout.js", "utf8") + `
 globalThis.__lib = {
-  state, item, ensureDay, dayCol, modalHtml, undo,
+  state, item, ensureDay, dayCol, modalHtml, undo, openGymFeatures, setGymFeature,
   pictureSrc, descriptionPictures, keepDescription, openDescriptionRow, saveDescriptionRow, descriptionsHtml,
   handoutContent, handoutHowHtml,
   quickAddOn, openQuickAdd, readQuickAdd, addQuickItems, quickItem, quickDoseText, toggleQuickListening, closeQuickAdd
@@ -48,7 +48,7 @@ sandbox.__setApi(async (method, url, body) => {
 });
 
 state.role = "coach";
-state.gymContext = { handouts_enabled: true, ai_drafts_ready: true, athletes: [], calendars: [{ id: 11, name: "Fall block", athlete_ids: [], athlete_names: [] }] };
+state.gymContext = { handouts_enabled: true, ai_drafts_ready: true, quick_add_enabled: true, athletes: [], calendars: [{ id: 11, name: "Fall block", athlete_ids: [], athlete_names: [] }] };
 state.athleteId = "cal:11";
 state.calendars = { "cal:11": {} };
 state.calendarLoaded = { "cal:11": true };
@@ -117,15 +117,15 @@ const D = "2027-05-03";
   day.items = [];
 }
 
-// ---- 2. Quick add: shown only when the AI is set up ----
+// ---- 2. Quick add: shown only in a gym that has it turned on ----
 {
   lib.ensureDay(D);
   assert.ok(lib.dayCol(D).includes("openQuickAdd('" + D + "'"));
-  state.gymContext.ai_drafts_ready = false;
+  state.gymContext.quick_add_enabled = false;
   assert.ok(!lib.dayCol(D).includes("openQuickAdd("));
   lib.openQuickAdd(D);
-  assert.ok(!state.modal, "it does not open without the AI");
-  state.gymContext.ai_drafts_ready = true;
+  assert.ok(!state.modal, "it does not open in a gym without it");
+  state.gymContext.quick_add_enabled = true;
 }
 
 // ---- 3. Quick add: what was understood is shown first, and only known exercises are added ----
@@ -232,6 +232,31 @@ const D = "2027-05-03";
   lib.closeQuickAdd();
   assert.ok(second.stopped && state.modal === null);
   delete sandbox.webkitSpeechRecognition;
+}
+
+// ---- 6. The app owner turns quick add on per gym ----
+{
+  state.gymContext.gym_id = 4;
+  state.gymContext.quick_add_enabled = false;
+  let gyms = [{ id: 4, name: "Verify Physio", handouts_enabled: true, quick_add_enabled: false, drafts_used: 0, quick_adds_used: 3 }];
+  sandbox.__setApi(async (method, url, body) => {
+    calls.push({ method, url, body });
+    if (method === "PUT") gyms = [Object.assign({}, gyms[0], body)];
+    return method === "PUT" ? gyms[0] : gyms;
+  });
+  await lib.openGymFeatures();
+  const html = lib.modalHtml();
+  assert.ok(html.includes("setGymFeature(4, 'quick_add_enabled'") && html.includes("setGymFeature(4, 'handouts_enabled'"));
+  assert.ok(html.includes("3 quick adds today"));
+  await lib.setGymFeature(4, "quick_add_enabled", true);
+  assert.deepEqual(plain(calls[calls.length - 1].body), { quick_add_enabled: true }, "only the switch that was flipped is sent");
+  assert.equal(state.gymContext.quick_add_enabled, true, "their own gym changes at once");
+  assert.equal(state.gymContext.handouts_enabled, true);
+  assert.ok(state.toast.includes("Quick add on for Verify Physio"));
+  state.gymContext.ai_drafts_ready = false;
+  await lib.setGymFeature(4, "quick_add_enabled", true);
+  assert.equal(state.gymContext.quick_add_enabled, false, "on for the gym, but no AI service: still not shown");
+  state.modal = null;
 }
 
 console.log("round 19 ui tests passed");
