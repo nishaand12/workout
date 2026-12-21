@@ -48,6 +48,8 @@ class Settings:
     OPENAI_BASE_URL: str = (os.getenv("OPENAI_BASE_URL", "").strip() or "https://api.openai.com/v1").rstrip("/")
     # The most drafts one gym may ask for in a day, so a mistake cannot run up the bill.
     AI_DRAFTS_PER_DAY: int = int(os.getenv("AI_DRAFTS_PER_DAY", "").strip() or 100)
+    # How many times a day one gym may ask the model to read a quick add.
+    AI_QUICK_ADDS_PER_DAY: int = int(os.getenv("AI_QUICK_ADDS_PER_DAY", "").strip() or 200)
 
     # A patient's sign-in link stops working this long after it is sent.
     PATIENT_LINK_HOURS: int = int(os.getenv("PATIENT_LINK_HOURS", 72))

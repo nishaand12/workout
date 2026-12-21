@@ -87,13 +87,15 @@ def _row_payload(row: ExerciseDescription) -> dict:
         "text": row.text or "",
         "draft": row.draft or "",
         "image_url": row.image_url or "",
+        "image_mid_url": row.image_mid_url or "",
+        "image_end_url": row.image_end_url or "",
         "approved_at": row.approved_at,
         "drafted_at": row.drafted_at,
     }
 
 
 def _empty_payload(exercise_id: int) -> dict:
-    return {"exercise_id": exercise_id, "text": "", "draft": "", "image_url": "", "approved_at": None, "drafted_at": None}
+    return {"exercise_id": exercise_id, "text": "", "draft": "", "image_url": "", "image_mid_url": "", "image_end_url": "", "approved_at": None, "drafted_at": None}
 
 
 def _usage(gym: Gym) -> dict:
@@ -113,7 +115,7 @@ def context_flags(db: Session, user: User) -> dict:
 def list_descriptions(db: Session, user: User) -> dict:
     gym = require_enabled(db, user)
     rows = db.query(ExerciseDescription).filter(ExerciseDescription.gym_id == gym.id).all()
-    return {**_usage(gym), "rows": [_row_payload(row) for row in rows if row.text or row.draft or row.image_url]}
+    return {**_usage(gym), "rows": [_row_payload(row) for row in rows if row.text or row.draft or row.image_url or row.image_mid_url or row.image_end_url]}
 
 
 def _exercise(db: Session, user: User, exercise_id: int) -> Exercise:
@@ -128,7 +130,7 @@ def _row(db: Session, gym: Gym, exercise: Exercise, create: bool = False) -> Opt
         ExerciseDescription.gym_id == gym.id, ExerciseDescription.exercise_id == exercise.id,
     ).first()
     if not row and create:
-        row = ExerciseDescription(gym_id=gym.id, exercise_id=exercise.id, text="", draft="", image_url="")
+        row = ExerciseDescription(gym_id=gym.id, exercise_id=exercise.id, text="", draft="", image_url="", image_mid_url="", image_end_url="")
         db.add(row)
     return row
 
@@ -143,7 +145,8 @@ def _clean_image_url(value: str) -> str:
 
 
 def save_description(db: Session, user: User, exercise_id: int, text: Optional[str] = None,
-                     image_url: Optional[str] = None, discard_draft: bool = False) -> dict:
+                     image_url: Optional[str] = None, discard_draft: bool = False,
+                     image_mid_url: Optional[str] = None, image_end_url: Optional[str] = None) -> dict:
     """A coach saves the text that prints. Saving it is the approval, and clears any draft."""
     gym = require_enabled(db, user)
     exercise = _exercise(db, user, exercise_id)
@@ -156,8 +159,9 @@ def save_description(db: Session, user: User, exercise_id: int, text: Optional[s
         row.draft = ""
         row.approved_by = user.id if cleaned else None
         row.approved_at = datetime.utcnow() if cleaned else None
-    if image_url is not None:
-        row.image_url = _clean_image_url(image_url)
+    for field, value in (("image_url", image_url), ("image_mid_url", image_mid_url), ("image_end_url", image_end_url)):
+        if value is not None:
+            setattr(row, field, _clean_image_url(value))
     if discard_draft:
         row.draft = ""
     db.commit()

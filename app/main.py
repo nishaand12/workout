@@ -54,10 +54,11 @@ from app import recurring
 from app import links
 from app import programs
 from app import handouts
+from app import quick_add
 from app import teambuildr
 from app import invoices
 from app.schemas import InvoiceSettingsWrite, InvoicePlanWrite, InvoiceSendWrite, InvoiceStatusWrite
-from app.schemas import HandoutDescription, HandoutDescriptions, HandoutDescriptionWrite, HandoutDraft, GymFeatures, GymFeaturesWrite
+from app.schemas import HandoutDescription, HandoutDescriptions, HandoutDescriptionWrite, HandoutDraft, GymFeatures, GymFeaturesWrite, QuickAddAsk, QuickAddAnswer
 from app.schemas import GymBrand, GymBrandWrite, AthleteReminderUpdate, LinkSignIn, ProgramLinkRequest, ProgramLinkResponse, SavedProgramWrite, SavedProgramUpdate, SavedProgramResponse
 from app.schemas import RecurringWrite, RecurringResponse
 from app.schemas import ExerciseNoteWrite, SessionMessageWrite, NotificationsRead, NotificationSettingsWrite, QuestionFlagWrite, QuestionnaireNotifyWrite
@@ -131,6 +132,8 @@ def ensure_schema_migrations():
             ("handouts_enabled", "BOOLEAN DEFAULT FALSE"),
             ("ai_drafts_on", "VARCHAR(10) DEFAULT ''"),
             ("ai_drafts_count", "INTEGER DEFAULT 0"),
+            ("ai_adds_on", "VARCHAR(10) DEFAULT ''"),
+            ("ai_adds_count", "INTEGER DEFAULT 0"),
             ("logo", "TEXT DEFAULT ''"),
             ("billing", "TEXT DEFAULT ''"),
             ("invoice_seq", "INTEGER DEFAULT 0"),
@@ -141,10 +144,19 @@ def ensure_schema_migrations():
             "UPDATE gyms SET handouts_enabled = COALESCE(handouts_enabled, FALSE)",
             "UPDATE gyms SET ai_drafts_on = COALESCE(ai_drafts_on, '')",
             "UPDATE gyms SET ai_drafts_count = COALESCE(ai_drafts_count, 0)",
+            "UPDATE gyms SET ai_adds_on = COALESCE(ai_adds_on, '')",
+            "UPDATE gyms SET ai_adds_count = COALESCE(ai_adds_count, 0)",
             "UPDATE gyms SET logo = COALESCE(logo, '')",
             "UPDATE gyms SET billing = COALESCE(billing, '')",
             "UPDATE gyms SET invoice_seq = COALESCE(invoice_seq, 0)",
         ))
+
+    if "exercise_descriptions" in tables:
+        dcols = {c["name"] for c in inspector.get_columns("exercise_descriptions")}
+        for name in ("image_mid_url", "image_end_url"):
+            if name not in dcols:
+                statements.append(f"ALTER TABLE exercise_descriptions ADD COLUMN {name} VARCHAR(500) DEFAULT ''")
+            statements.append(f"UPDATE exercise_descriptions SET {name} = COALESCE({name}, '')")
 
     if "groups" in tables:
         gcols = {c["name"] for c in inspector.get_columns("groups")}
@@ -1653,6 +1665,11 @@ def get_gym_context(db: Session = Depends(get_db), current_user: crud.User = Dep
 # -------------------------------------------------------------
 # Printed handouts: each gym's exercise descriptions, and AI drafts of them
 # -------------------------------------------------------------
+@app.post("/api/build/quick-add", response_model=QuickAddAnswer)
+def quick_add_exercises(body: QuickAddAsk, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    """What a coach said or typed, as exercises to put on a day. Nothing is saved."""
+    return quick_add.understand(db, current_user, body.text)
+
 @app.get("/api/handouts/descriptions", response_model=HandoutDescriptions)
 def handout_descriptions(db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
     return handouts.list_descriptions(db, current_user)
@@ -1660,7 +1677,10 @@ def handout_descriptions(db: Session = Depends(get_db), current_user: crud.User 
 @app.put("/api/handouts/descriptions/{exercise_id}", response_model=HandoutDescription)
 def save_handout_description(exercise_id: int, body: HandoutDescriptionWrite, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
     """A coach saves the text that prints. Saving is the approval."""
-    return handouts.save_description(db, current_user, exercise_id, body.text, body.image_url, body.discard_draft)
+    return handouts.save_description(
+        db, current_user, exercise_id, body.text, body.image_url, body.discard_draft,
+        image_mid_url=body.image_mid_url, image_end_url=body.image_end_url,
+    )
 
 @app.post("/api/handouts/descriptions/{exercise_id}/draft", response_model=HandoutDraft)
 def draft_handout_description(exercise_id: int, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):

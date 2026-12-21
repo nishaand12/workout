@@ -559,7 +559,10 @@ class HandoutDescription(BaseModel):
     text: str = ""
     # An AI draft waiting for a coach. It never prints.
     draft: str = ""
+    # Pictures of the start, middle and end of the movement.
     image_url: str = ""
+    image_mid_url: str = ""
+    image_end_url: str = ""
     approved_at: Optional[datetime] = None
     drafted_at: Optional[datetime] = None
 
@@ -578,7 +581,33 @@ class HandoutDescriptionWrite(BaseModel):
     # Left out, a field is not changed. An empty text removes the description.
     text: Optional[str] = None
     image_url: Optional[str] = None
+    image_mid_url: Optional[str] = None
+    image_end_url: Optional[str] = None
     discard_draft: bool = False
+
+class QuickAddAsk(BaseModel):
+    text: str = ""
+
+class QuickAddItem(BaseModel):
+    # A library exercise's name when known, else the name as the coach said it.
+    name: str
+    known: bool = False
+    said: str = ""
+    sets: str = ""
+    reps: str = ""
+    load: str = ""
+    rest: str = ""
+    time: str = ""
+    distance: str = ""
+    intensity: str = ""
+    intensity_kind: str = ""
+    tempo: str = ""
+    note: str = ""
+
+class QuickAddAnswer(BaseModel):
+    items: List[QuickAddItem] = []
+    used: int = 0
+    cap: int = 0
 
 class GymFeatures(BaseModel):
     id: int
