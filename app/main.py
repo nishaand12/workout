@@ -132,6 +132,7 @@ def ensure_schema_migrations():
             ("handouts_enabled", "BOOLEAN DEFAULT FALSE"),
             ("ai_drafts_on", "VARCHAR(10) DEFAULT ''"),
             ("ai_drafts_count", "INTEGER DEFAULT 0"),
+            ("quick_add_enabled", "BOOLEAN DEFAULT FALSE"),
             ("ai_adds_on", "VARCHAR(10) DEFAULT ''"),
             ("ai_adds_count", "INTEGER DEFAULT 0"),
             ("logo", "TEXT DEFAULT ''"),
@@ -144,6 +145,7 @@ def ensure_schema_migrations():
             "UPDATE gyms SET handouts_enabled = COALESCE(handouts_enabled, FALSE)",
             "UPDATE gyms SET ai_drafts_on = COALESCE(ai_drafts_on, '')",
             "UPDATE gyms SET ai_drafts_count = COALESCE(ai_drafts_count, 0)",
+            "UPDATE gyms SET quick_add_enabled = COALESCE(quick_add_enabled, FALSE)",
             "UPDATE gyms SET ai_adds_on = COALESCE(ai_adds_on, '')",
             "UPDATE gyms SET ai_adds_count = COALESCE(ai_adds_count, 0)",
             "UPDATE gyms SET logo = COALESCE(logo, '')",
@@ -1693,7 +1695,7 @@ def gym_features(db: Session = Depends(get_db), current_user: crud.User = Depend
 
 @app.put("/api/admin/gym-features/{gym_id}", response_model=GymFeatures)
 def set_gym_features(gym_id: int, body: GymFeaturesWrite, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
-    return handouts.set_gym_handouts(db, current_user, gym_id, body.handouts_enabled)
+    return handouts.set_gym_features(db, current_user, gym_id, body.handouts_enabled, body.quick_add_enabled)
 
 @app.get("/api/gym/items", response_model=List[GymSavedItem])
 def list_gym_items(

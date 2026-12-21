@@ -6883,7 +6883,7 @@ function applyBulkEdit() {
 // then is anything put on the day. The browser's own speech recognition does the listening.
 const QUICK_FIELDS = ["reps", "load", "rest", "time", "distance", "intensity", "tempo"];
 function quickAddOn() {
-  return !!(state.gymContext && state.gymContext.ai_drafts_ready) && state.role !== "athlete";
+  return !!(state.gymContext && state.gymContext.quick_add_enabled) && state.role !== "athlete";
 }
 function speechMaker() {
   return (typeof window !== "undefined" && (window.SpeechRecognition || window.webkitSpeechRecognition)) || null;
@@ -13539,25 +13539,35 @@ async function openGymFeatures() {
   }
   render();
 }
-async function setGymHandouts(gymId, on) {
+const GYM_FEATURES = { handouts_enabled: "Handouts", quick_add_enabled: "Quick add" };
+function setGymHandouts(gymId, on) { return setGymFeature(gymId, "handouts_enabled", on); }
+async function setGymFeature(gymId, field, on) {
   const m = state.modal;
-  if (!m || m.type !== "gym-features") return;
+  if (!m || m.type !== "gym-features" || !GYM_FEATURES[field]) return;
   try {
-    const saved = await api("PUT", "/api/admin/gym-features/" + gymId, { handouts_enabled: !!on });
+    const saved = await api("PUT", "/api/admin/gym-features/" + gymId, { [field]: !!on });
     m.gyms = m.gyms.map((g) => (g.id === saved.id ? saved : g));
-    if (state.gymContext && state.gymContext.gym_id === saved.id) state.gymContext.handouts_enabled = saved.handouts_enabled;
-    toast(`Handouts ${saved.handouts_enabled ? "on" : "off"} for ${saved.name}`);
+    if (state.gymContext && state.gymContext.gym_id === saved.id) {
+      state.gymContext.handouts_enabled = saved.handouts_enabled;
+      // Quick add also needs the AI service, which the gym's own context already knows about.
+      state.gymContext.quick_add_enabled = !!saved.quick_add_enabled && !!state.gymContext.ai_drafts_ready;
+    }
+    toast(`${GYM_FEATURES[field]} ${saved[field] ? "on" : "off"} for ${saved.name}`);
   } catch (err) {
     toast(err.message || "Could not change that");
   }
   render();
 }
 function gymFeaturesHtml(m) {
-  const rows = (m.gyms || []).map((g) => `<label class="ns-check ho-gym"><input type="checkbox" ${g.handouts_enabled ? "checked" : ""} onchange="setGymHandouts(${g.id}, this.checked)"><span><b>${esc(g.name)}</b>${g.drafts_used ? ` · ${g.drafts_used} AI draft${g.drafts_used === 1 ? "" : "s"} today` : ""}</span></label>`).join("");
+  const used = (n, word) => (n ? ` · ${n} ${word}${n === 1 ? "" : "s"} today` : "");
+  const rows = (m.gyms || []).map((g) => `<div class="ho-gym"><b>${esc(g.name)}</b>
+      <label class="ns-check"><input type="checkbox" ${g.handouts_enabled ? "checked" : ""} onchange="setGymFeature(${g.id}, 'handouts_enabled', this.checked)"><span>Printed handouts${used(g.drafts_used, "AI draft")}</span></label>
+      <label class="ns-check"><input type="checkbox" ${g.quick_add_enabled ? "checked" : ""} onchange="setGymFeature(${g.id}, 'quick_add_enabled', this.checked)"><span>Quick add${used(g.quick_adds_used, "quick add")}</span></label>
+    </div>`).join("");
   return `<div class="modal-back"><div class="modal ns-modal" role="dialog" aria-label="Gym features" onclick="event.stopPropagation()">
-    <h3>Printed handouts, by gym</h3>
+    <h3>Features, by gym</h3>
     <div class="modal-body">
-      <p class="ns-hint">Only you see this. A gym with handouts on can write and AI-draft exercise descriptions and print patient handouts.</p>
+      <p class="ns-hint">Only you see this. A gym with handouts on can write and AI-draft exercise descriptions and print patient handouts. A gym with quick add on can say or type exercises onto a day on the build screen, read by the AI service.</p>
       ${m.loading ? `<p class="hx-empty">Loading…</p>` : (rows || `<p class="hx-empty">No gyms yet.</p>`)}
     </div>
     <button class="full" type="button" onclick="state.modal=null;render()">Done</button>
@@ -14031,6 +14041,7 @@ window.jumpToday = jumpToday;
 window.undo = undo;
 window.redo = redo;
 window.tryPicture = tryPicture;
+window.setGymFeature = setGymFeature;
 window.openQuickAdd = openQuickAdd;
 window.closeQuickAdd = closeQuickAdd;
 window.toggleQuickListening = toggleQuickListening;

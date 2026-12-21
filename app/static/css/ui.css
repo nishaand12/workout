@@ -966,7 +966,8 @@ button.month-cell:hover { border-color: #555; }
 @media (max-width: 560px) { .ho-pics { grid-template-columns: 1fr; } }
 .ho-draft { border: 1px dashed var(--nt-line); border-radius: 8px; padding: 8px 10px; font-size: 13px; color: var(--nt-text-2); }
 .ho-draft p { margin: 4px 0 6px; white-space: pre-wrap; }
-.ho-gym { white-space: normal; padding: 4px 0; }
+.ho-gym { white-space: normal; padding: 6px 0; border-bottom: 1px solid var(--nt-line); }
+.ho-gym > b { display: block; margin-bottom: 2px; }
 @media (max-width: 560px) { .ho-tools { flex-wrap: wrap; } .ho-pic { display: none; } }
 
 /* Payments: the gym's invoice details, schedules and sent invoices */

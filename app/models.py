@@ -24,6 +24,8 @@ class Gym(Base):
     ai_drafts_on = Column(String(10), default="", nullable=False)
     ai_drafts_count = Column(Integer, default=0, nullable=False)
     # The same count for quick add, where a coach says or types exercises onto a day.
+    # Quick add is off for a gym until the app owner turns it on.
+    quick_add_enabled = Column(Boolean, default=False, nullable=False)
     ai_adds_on = Column(String(10), default="", nullable=False)
     ai_adds_count = Column(Integer, default=0, nullable=False)
     # The gym's logo, shown in place of the wourkout name in the top bar to everyone signed in to

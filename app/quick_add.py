@@ -7,6 +7,7 @@ it themselves.
 * The model picks each exercise from the names in this gym's library. A name that is not in the
   library comes back marked unknown, and is never added.
 * What the coach said and the library's exercise names are sent to the model. Nothing else is.
+* Quick add is a per-gym feature: the app owner turns it on for a gym, as with handouts.
 * A gym may ask AI_QUICK_ADDS_PER_DAY times a day. Each request counts when it is made.
 """
 import json
@@ -165,6 +166,8 @@ def _clean_items(parsed: dict, names: List[str]) -> List[dict]:
 
 def understand(db: Session, user: User, text: str) -> dict:
     gym = handouts._gym(db, user)
+    if not gym.quick_add_enabled:
+        raise HTTPException(status_code=403, detail="Quick add is not turned on for this gym.")
     if not handouts.ai_ready():
         raise HTTPException(status_code=503, detail="Quick add is not set up. Add the exercises by hand.")
     said = " ".join((text or "").split())
