@@ -357,6 +357,41 @@ function textMatches(text, query) {
   const words = String(query).split(/[^\p{L}\p{N}]+/u).map(searchKey).filter(Boolean);
   return words.length > 1 && words.every((word) => hay.includes(word));
 }
+// Saved handout text for search. Drafts wait for a coach to approve them, so they stay out.
+function descriptionSearchText(exerciseId) {
+  if (!handoutsOn() || !state.descriptions) return "";
+  return descriptionFor(exerciseId).text || "";
+}
+// Names first. Descriptions are searched only when no name in this list matches.
+function filterExercisesByQuery(list, query) {
+  const q = String(query == null ? "" : query).trim();
+  if (!q) return { rows: list, fromDescriptions: false };
+  const byName = list.filter((e) => textMatches(e.name, q));
+  if (byName.length) return { rows: byName, fromDescriptions: false };
+  const byDesc = list.filter((e) => {
+    const text = descriptionSearchText(e.id);
+    return text && textMatches(text, q);
+  });
+  return { rows: byDesc, fromDescriptions: byDesc.length > 0 };
+}
+function filterCatalogByQuery(list, query) {
+  const q = String(query == null ? "" : query).trim();
+  if (!q) return { rows: list, fromDescriptions: false };
+  const byName = list.filter((c) => textMatches(c.name, q));
+  if (byName.length) return { rows: byName, fromDescriptions: false };
+  const byDesc = list.filter((c) => {
+    const record = exerciseRecord(c.name);
+    const text = record ? descriptionSearchText(record.id) : "";
+    return text && textMatches(text, q);
+  });
+  return { rows: byDesc, fromDescriptions: byDesc.length > 0 };
+}
+const DESCRIPTION_SEARCH_HINT = "No names match. Showing exercises whose descriptions match.";
+// Descriptions are read once the gym is known to have handouts, so a search can fall back to them.
+function ensureSearchDescriptions() {
+  if (!handoutsOn() || state.descriptions) return;
+  loadDescriptions().then(() => render()).catch((err) => { console.error(err); });
+}
 
 const state = {
   view: "build",
@@ -2353,6 +2388,7 @@ async function loadGymContext() {
   if (!state.serverExercises.length) loadExercises();
   state.gymContext = await api("GET", "/api/gym/context");
   syncFromGymContext();
+  ensureSearchDescriptions();
   if (state.athleteId && state.athleteId !== "none") {
     loadCalendarSchedule(state.athleteId);
   }
@@ -2781,7 +2817,7 @@ function goTool(view) {
   if (view === "build" && state.athleteId && state.athleteId !== "none") loadCalendarSchedule(state.athleteId);
   if (view === "build" && !state.serverExercises.length) loadExercises();
   if (view === "users" || view === "calendars") loadRoster();
-  if (view === "exercises") loadExercises();
+  if (view === "exercises") { loadExercises(); ensureSearchDescriptions(); }
   if (view === "goals" || view === "maxes") loadGoals();
   if (view === "reporting" || view === "attendance") { loadCompliance(); loadGymActivity(); }
   if (view === "feed" || view === "journal" || view === "leaderboard" || view === "weightroom") loadGymActivity();
@@ -2810,6 +2846,7 @@ function toggleBuildPanel(key) {
   state.panelQ = "";
   if (state.buildPanel) state.preview = null;
   if (state.buildPanel === "library" && !state.serverExercises.length) loadExercises();
+  if (state.buildPanel === "library") ensureSearchDescriptions();
   if (state.buildPanel !== "phases") state.phaseDraft = null;
   else state.phaseMiniStart = null;
   // Opening the journal reads it again: an athlete may have written since.
@@ -2865,9 +2902,10 @@ function libraryPanelHtml() {
   const q = (state.panelQ || "").trim();
   const cat = state.panelCat || "All";
   const date = state.focusDay || APP_TODAY;
-  const rows = (state.serverExercises || []).filter((e) => !e.hidden
-    && (cat === "All" || canonicalCategory(e.category || "Strength") === cat)
-    && textMatches(e.name, q));
+  const visible = (state.serverExercises || []).filter((e) => !e.hidden
+    && (cat === "All" || canonicalCategory(e.category || "Strength") === cat));
+  const found = filterExercisesByQuery(visible, q);
+  const rows = found.rows;
   const chains = cat === "All" ? visibleChains().filter((c) => textMatches(c.name, q)) : [];
   const exRows = rows.slice(0, 120).map((e) => {
     const open = state.panelOpen === e.id;
@@ -2901,6 +2939,7 @@ function libraryPanelHtml() {
       </div>
       <select aria-label="Library category" onchange="state.panelCat=this.value;render()">${["All"].concat(EXERCISE_CATEGORIES).map((c) => `<option ${c === cat ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>
       <div class="bp-note">${visual ? "A picture" : "＋"} adds to <b>${esc(fmtDay(date))}</b>. Click a day to change it.</div>
+      ${found.fromDescriptions ? `<div class="bp-note">${DESCRIPTION_SEARCH_HINT}</div>` : ""}
     </div>
     <div class="bp-scroll">${visual ? chainRows + (tiles || (chainRows ? "" : empty)) : chainRows + (exRows || empty)}</div>`;
 }
@@ -4297,6 +4336,7 @@ function openSearch(date, ev) {
   state.focusDay = date;
   state.editor = null;
   state.pendingFocus = "ex-search";
+  ensureSearchDescriptions();
   render();
 }
 // Clicking an exercise's name in the editor opens the same search, to put a different exercise in its place.
@@ -4308,6 +4348,7 @@ function openSwap(date, id, ev) {
   state.searchQ = "";
   state.propMenu = state.letterMenu = state.optionsMenu = state.supersetMenu = state.trackMenu = false;
   state.pendingFocus = "ex-search";
+  ensureSearchDescriptions();
   render();
 }
 function endSwap() {
@@ -4353,13 +4394,15 @@ function searchPop(date) {
   const swap = state.swap && state.swap.date === date ? state.swap : null;
   const visual = searchIsVisual();
   const structural = (c) => c.type === "break" || c.type === "rest" || c.type === "video";
-  const list = CATALOG.filter((c) => {
+  const visible = CATALOG.filter((c) => {
     if (swap && structural(c)) return false;
     if (visual && structural(c)) return false;
     const record = exerciseRecord(c.name);
     if (record && record.hidden) return false;
-    return textMatches(c.name, q);
-  }).slice(0, visual ? SEARCH_VISUAL_TILES : SEARCH_TEXT_ROWS);
+    return true;
+  });
+  const found = filterCatalogByQuery(visible, q);
+  const list = found.rows.slice(0, visual ? SEARCH_VISUAL_TILES : SEARCH_TEXT_ROWS);
   const chains = swap ? [] : visibleChains().filter((chain) => {
     return textMatches(chain.name, q) || textMatches(chain.kind || "", q);
   }).slice(0, 8);
@@ -4379,6 +4422,7 @@ function searchPop(date) {
       <div class="search-view" role="group" aria-label="Show exercises as">${viewPill("text", "Text")}${viewPill("visual", "Visual")}</div>
     </div>
     <div class="search-results">
+      ${found.fromDescriptions ? `<div class="hint search-none">${DESCRIPTION_SEARCH_HINT}</div>` : ""}
       ${chainRows}
       ${visual ? tiles : rows}
       <button class="opt create-row" onclick="createExercise('${date}')">+ Create New Exercise <span class="tag">Ctrl+Enter</span></button>
@@ -10710,7 +10754,8 @@ function applyGymDefaultsToCoaches() {
 function exerciseRows() {
   const q = state.liftQ;
   if (state.serverExercises.length) {
-    return state.serverExercises.filter((e) => (state.showHiddenLibrary || !e.hidden) && categoryVisible(e.category) && textMatches(e.name, q));
+    const visible = state.serverExercises.filter((e) => (state.showHiddenLibrary || !e.hidden) && categoryVisible(e.category));
+    return filterExercisesByQuery(visible, q).rows;
   }
   return state.lifts.filter((l) => {
     const mapped = l.type === "Circuits" || l.type === "circuit" ? "Circuit" : (l.type === "Questionnaires" || l.type === "questionnaire" ? "Questionnaire" : "Strength");
@@ -10736,6 +10781,10 @@ function exerciseDefaultsText(l) {
 function liftsView() {
   const rows = exerciseRows();
   const server = state.serverExercises.length > 0;
+  const fromDescriptions = server && filterExercisesByQuery(
+    state.serverExercises.filter((e) => (state.showHiddenLibrary || !e.hidden) && categoryVisible(e.category)),
+    state.liftQ
+  ).fromDescriptions;
   const total = server ? state.serverExercises.filter((e) => !e.hidden).length : state.lifts.length;
   const hiddenCount = (server ? state.serverExercises.filter((e) => e.hidden).length : 0) + (state.chains || []).filter((c) => c.hidden).length;
   const filters = ["All"].concat(EXERCISE_CATEGORIES);
@@ -10774,6 +10823,7 @@ function liftsView() {
           <button class="btn btn-primary" type="submit">Add exercise</button>
         </form>
       </div>
+      ${fromDescriptions ? `<p class="ui-card-note">${DESCRIPTION_SEARCH_HINT}</p>` : ""}
       <p class="ui-card-note"><b>Hide</b> takes an exercise or chain out of your library and pickers. Days that already use it keep it, and you can unhide it later. <b>Delete</b> also removes it from all of your programming, past and future, and cannot be undone. Both only affect you: other coaches keep their own library.</p>
     </section>
     <section class="ui-card">
@@ -11192,6 +11242,7 @@ async function loadChains() {
   }
 }
 function openChainEditor(chainId) {
+  ensureSearchDescriptions();
   const chain = chainId ? (state.chains || []).find((row) => row.id === chainId) : null;
   state.modal = {
     type: "chain",
@@ -13194,7 +13245,7 @@ function setChainMemberField(index, key, value) {
 function chainEditorHtml(m) {
   const kinds = ["Warm up", "Circuit", "Cooldown"];
   const q = String(m.pickQ || "").trim();
-  const matches = (state.serverExercises || []).filter((row) => !row.hidden && textMatches(row.name, q));
+  const matches = filterExercisesByQuery((state.serverExercises || []).filter((row) => !row.hidden), q).rows;
   const options = matches.slice(0, 6);
   const members = (m.members || []).map((mem, index) => isRestName(mem.name) ? `<div class="chain-member chain-member-rest">
       <span>${index + 1}. Rest</span>
@@ -13267,12 +13318,19 @@ function describable(e) {
 }
 // The gym's descriptions, by exercise id. Read once, then kept in step with each save.
 async function loadDescriptions(force) {
+  if (loadDescriptions.pending) {
+    await loadDescriptions.pending;
+    if (!force) return state.descriptions;
+  }
   if (state.descriptions && !force) return state.descriptions;
-  const got = await api("GET", "/api/handouts/descriptions");
-  const rows = {};
-  (got.rows || []).forEach((row) => { rows[row.exercise_id] = row; });
-  state.descriptions = { rows, aiReady: !!got.ai_ready, used: got.drafts_used || 0, cap: got.drafts_cap || 0 };
-  return state.descriptions;
+  loadDescriptions.pending = (async () => {
+    const got = await api("GET", "/api/handouts/descriptions");
+    const rows = {};
+    (got.rows || []).forEach((row) => { rows[row.exercise_id] = row; });
+    state.descriptions = { rows, aiReady: !!got.ai_ready, used: got.drafts_used || 0, cap: got.drafts_cap || 0 };
+    return state.descriptions;
+  })().finally(() => { loadDescriptions.pending = null; });
+  return loadDescriptions.pending;
 }
 function descriptionFor(exerciseId) {
   return (state.descriptions && state.descriptions.rows[exerciseId]) || { exercise_id: exerciseId, text: "", draft: "", image_url: "", image_mid_url: "", image_end_url: "" };
@@ -13476,7 +13534,9 @@ function descriptionsHtml(m) {
   const all = (state.serverExercises || []).filter(describable);
   const counts = { all: all.length, none: 0, draft: 0, done: 0 };
   all.forEach((e) => { counts[descriptionStatus(e.id)] += 1; });
-  const shown = all.filter((e) => (m.show === "all" || descriptionStatus(e.id) === m.show) && textMatches(e.name, m.q || ""));
+  const named = all.filter((e) => m.show === "all" || descriptionStatus(e.id) === m.show);
+  const found = filterExercisesByQuery(named, m.q || "");
+  const shown = found.rows;
   const pill = (key, label) => `<button type="button" class="pill ${m.show === key ? "on" : ""}" aria-pressed="${m.show === key}" onclick="state.modal.show='${key}';state.modal.open=null;render()">${label} ${counts[key]}</button>`;
   const left = Math.max(0, d.cap - d.used);
   const rows = shown.slice(0, 200).map((e) => {
@@ -13520,6 +13580,7 @@ function descriptionsHtml(m) {
       </div>
       <div class="ho-filter" role="group" aria-label="Which exercises to show">${pill("all", "All")}${pill("none", "None yet")}${pill("draft", "To review")}${pill("done", "Approved")}</div>
       ${bulk}
+      ${found.fromDescriptions ? `<p class="ns-hint">${DESCRIPTION_SEARCH_HINT}</p>` : ""}
       <div class="ho-list">${rows || `<p class="hx-empty">${all.length ? "Nothing here." : "No exercises in your library yet."}</p>`}${shown.length > 200 ? `<p class="ns-hint">Showing 200 of ${shown.length}. Search to narrow it down.</p>` : ""}</div>
     </div>
     ${close}
@@ -13551,6 +13612,7 @@ async function setGymFeature(gymId, field, on) {
       state.gymContext.handouts_enabled = saved.handouts_enabled;
       // Quick add also needs the AI service, which the gym's own context already knows about.
       state.gymContext.quick_add_enabled = !!saved.quick_add_enabled && !!state.gymContext.ai_drafts_ready;
+      if (saved.handouts_enabled) ensureSearchDescriptions();
     }
     toast(`${GYM_FEATURES[field]} ${saved[field] ? "on" : "off"} for ${saved.name}`);
   } catch (err) {
