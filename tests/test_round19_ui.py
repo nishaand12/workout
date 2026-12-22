@@ -1,4 +1,4 @@
-"""Run the round 19 UI checks: three picture links on handouts, and quick add by voice or typing."""
+"""Run the round 19 UI checks: three picture links on handouts, and quick add of a day's plan."""
 import os
 import subprocess
 import unittest

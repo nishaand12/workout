@@ -4099,7 +4099,7 @@ function dayCol(date) {
   return `<div class="day ${focused}${daySelected ? " day-selected" : ""}${dayHot ? " clip-hot" : ""}${edge ? " in-phase" : ""}" data-day="${date}" style="border-left:3px solid ${edge || day.color || "#3b82f6"}${edge ? ";--day-accent:" + edge : ""}" onmouseenter="state.hoverDay='${date}'" onclick="state.focusDay='${date}';render()" ondragover="dragOver(event)" ondrop="dropOn(event,'${date}',null)">
     <div class="day-top"><button type="button" class="day-date" onclick="selectDay('${date}', event)">${fmtDay(date)}</button>
       <span class="tools">
-        ${quickAddOn() ? `<button class="iconbtn" title="Quick add: say or type exercises" aria-label="Quick add: say or type exercises" onclick="openQuickAdd('${date}', event)">🎤</button>` : ""}
+        ${quickAddOn() ? `<button class="iconbtn" title="Quick add: say or type the day's plan" aria-label="Quick add: say or type the day's plan" onclick="openQuickAdd('${date}', event)">🎤</button>` : ""}
         <button class="iconbtn" title="Copy Workout" onclick="openCopy('${date}','workout')">⧉</button>
         <button class="iconbtn" title="Workout menu" onclick="openDayMenu('${date}', event)">⋯</button>
       </span>
@@ -6939,7 +6939,8 @@ function openQuickAdd(date, ev) {
   if (state.editor && !closeEditor()) return;
   state.searchDay = state.dayMenu = null;
   state.focusDay = date;
-  state.modal = { type: "quick", date, text: "", items: null, busy: false, listening: false, used: null, cap: null };
+  state.modal = { type: "quick", date, text: "", title: "", applyTitle: false, items: null, busy: false, listening: false, used: null, cap: null };
+  if (!state.chains) loadChains();
   state.pendingFocus = "quick-text";
   render();
 }
@@ -6970,6 +6971,7 @@ function toggleQuickListening() {
   const show = (text) => {
     m.text = [before, text.trim()].filter(Boolean).join(" ");
     m.items = null;
+    m.title = "";
     const box = document.getElementById("quick-text");
     if (box) box.value = m.text;
   };
@@ -7014,12 +7016,26 @@ async function readQuickAdd() {
   try {
     const got = await api("POST", "/api/build/quick-add", { text });
     if (state.modal !== m) return;
+    const needsChains = (got.items || []).some((row) => row.kind === "chain" || (row.candidates || []).some((cand) => cand.kind === "chain"));
+    if (needsChains) {
+      const missing = (got.items || []).some((row) => {
+        if (row.kind === "chain" && row.known && !quickChain(row)) return true;
+        return (row.candidates || []).some((cand) => cand.kind === "chain" && !(state.chains || []).some((chain) => chain.id === cand.id));
+      });
+      if (!state.chains || missing) await loadChains();
+    }
+    if (state.modal !== m) return;
     // Seconds are kept as the bare number, the way the build page holds them.
     const seconds = (value) => String(value || "").replace(/\s*s(ec(ond)?s?)?\.?$/i, "");
-    m.items = (got.items || []).map((row) => Object.assign({}, row, { rest: seconds(row.rest), time: seconds(row.time), on: !!row.known && !!exerciseRecord(row.name) }));
+    m.title = String(got.title || "").trim();
+    m.applyTitle = !!m.title;
+    m.items = (got.items || []).map((row) => Object.assign({}, row, {
+      rest: seconds(row.rest), time: seconds(row.time),
+      on: quickRowReady(row)
+    }));
     m.used = got.used;
     m.cap = got.cap;
-    if (!m.items.length) toast("No exercises were found in that. Try saying it another way.");
+    if (!m.items.length && !m.title) toast("No exercises were found in that. Try saying it another way.");
   } catch (err) {
     toast(err.message || "Could not read that");
   }
@@ -7041,68 +7057,143 @@ function quickDoseText(row) {
   if (row.rest) parts.push("rest " + row.rest + "s");
   return parts.join(" · ");
 }
+function quickChain(row) {
+  if (!row || row.kind !== "chain") return null;
+  return (state.chains || []).find((chain) => !chain.hidden && (row.id ? chain.id === row.id : chain.name === row.name)) || null;
+}
+function quickExercise(row) {
+  if (!row) return null;
+  if (row.id) {
+    const byId = (state.serverExercises || []).find((exercise) => exercise.id === row.id);
+    if (byId) return byId;
+  }
+  return exerciseRecord(row.name);
+}
+function quickRowReady(row) {
+  if (!row) return false;
+  if (row.kind === "chain") return !!row.known && !!quickChain(row);
+  return !!row.known && !!quickExercise(row);
+}
+function pickQuickMatch(index, value) {
+  const m = state.modal;
+  if (!m || !m.items || !m.items[index]) return;
+  const row = m.items[index];
+  const [kind, id] = String(value || "").split(":");
+  const hit = (row.candidates || []).find((cand) => cand.kind === kind && String(cand.id) === String(id));
+  if (!hit) {
+    row.known = false;
+    row.on = false;
+    render();
+    return;
+  }
+  row.kind = hit.kind;
+  row.id = hit.id;
+  row.name = hit.name;
+  row.known = true;
+  row.matched_by = row.matched_by || "name";
+  row.on = quickRowReady(row);
+  render();
+}
 // One understood row as a day item: the library's own defaults, with what was said written over them.
 function quickItem(row) {
-  const it = fromCatalog({ name: row.name, type: catalogType({ name: row.name, type: "lift" }) });
+  const record = quickExercise(row);
+  const name = (record && record.name) || row.name;
+  const it = fromCatalog({ name, type: catalogType({ name, type: "lift" }) });
   const note = String(row.note || "").trim();
-  if (note) it.note = [String(it.note || "").trim(), note].filter(Boolean).join("\n");
+  // The plan shows the note that was said. Applying it should not bring back a library note the coach did not approve.
+  if (note) it.note = note;
   if ((it.type || "lift") !== "lift" || isTextOnlyItem(it)) return it;
   const values = QUICK_FIELDS.map((key) => [key, String(row[key] || "").trim()]).filter(([, text]) => text);
   let sets = row.sets ? readSets(row.sets) : null;
   // "8, 6, 4" with no set count said is three sets.
   const reps = String(row.reps || "");
   if (!sets && reps.indexOf(",") >= 0) sets = readSets(String(reps.split(",").length));
+  const intensity = String(row.intensity || "");
+  if (!sets && intensity.indexOf(",") >= 0) sets = readSets(String(intensity.split(",").length));
   writeDose(it, sets, values, intensityKindCode(row.intensity_kind));
   return it;
+}
+function addQuickChain(day, row) {
+  const chain = quickChain(row);
+  if (!chain || !(chain.members || []).length) return;
+  const instance = "c" + chain.id + "x" + uid();
+  chain.members.forEach((member, index) => {
+    day.items.push(chainMemberItem(chain, member, index, instance, day));
+  });
+  if (row.letter) reorderChainForLetter(day.items, instance, row.letter);
 }
 function addQuickItems() {
   const m = state.modal;
   if (!m || m.type !== "quick" || m.busy) return;
-  const rows = (m.items || []).filter((row) => row.on && row.known && exerciseRecord(row.name));
-  if (!rows.length) { toast("Nothing to add"); return; }
+  const rows = (m.items || []).filter((row) => row.on && quickRowReady(row));
+  const title = m.applyTitle ? String(m.title || "").trim() : "";
+  if (!rows.length && !title) { toast("Nothing to add"); return; }
   const date = m.date;
   stopQuickListening();
   snapshot();
   const day = ensureDay(date);
+  if (title) day.title = title;
+  const unnamed = [];
   rows.forEach((row) => {
+    if (row.kind === "chain") { addQuickChain(day, row); return; }
     const it = quickItem(row);
-    if (it.letter) it.letter = letterForNewItem(day.items, it, LETTERS);
     day.items.push(it);
+    if (row.letter) reorderForLetter(day.items, it.id, row.letter);
+    else unnamed.push(it);
+  });
+  // Named letters go on first, so an exercise with no letter said takes the next free one.
+  unnamed.forEach((it) => {
+    if (it.letter) it.letter = letterForNewItem(day.items.filter((other) => other.id !== it.id), it, LETTERS);
   });
   state.modal = null;
   state.focusDay = date;
   refreshFutureCopies(date);
   noteDayEdit(date);
-  noteHist(rows.length === 1 ? "Added " + rows[0].name + " by quick add" : "Added " + rows.length + " exercises by quick add");
-  toast(rows.length === 1 ? rows[0].name + " added" : rows.length + " exercises added");
+  const bits = [];
+  if (title) bits.push("named the workout");
+  if (rows.length) bits.push(rows.length === 1 ? "added " + rows[0].name : "added " + rows.length + " items");
+  noteHist("Quick add: " + bits.join(", "));
+  toast(title && !rows.length ? "Workout name saved" : (rows.length === 1 ? rows[0].name + " added" : rows.length + " items added"));
   render();
 }
 function quickAddHtml(m) {
   const canListen = !!speechMaker();
   const rows = (m.items || []).map((row, i) => {
-    const known = !!row.known && !!exerciseRecord(row.name);
+    const known = quickRowReady(row);
     const dose = quickDoseText(row);
-    return `<label class="ns-check quick-row${known ? "" : " unknown"}">
-      <input type="checkbox" ${row.on && known ? "checked" : ""} ${known ? "" : "disabled"} onchange="state.modal.items[${i}].on=this.checked;render()">
-      <span><b>${esc(row.name)}</b>${dose ? ` <span class="quick-dose">${esc(dose)}</span>` : ""}
+    const choices = (row.candidates || []).map((cand) => `<option value="${esc(cand.kind)}:${cand.id}" ${known && row.kind === cand.kind && row.id === cand.id ? "selected" : ""}>${esc(cand.name)}${cand.kind === "chain" ? " (chain)" : ""}</option>`).join("");
+    const pick = !known && choices
+      ? `<select class="field" aria-label="Which library item ${esc(row.said || row.name)} meant" onchange="pickQuickMatch(${i}, this.value)"><option value="">Pick the library item</option>${choices}</select>`
+      : "";
+    const miss = known ? "" : (choices
+      ? `<small class="quick-miss">Several library items match “${esc(row.said || row.name)}”. Pick one to add it.</small>`
+      : `<small class="quick-miss">Not in your library, so it will not be added. Add it with “+ Add Exercise”, or say it the way the library names it.</small>`);
+    return `<div class="ns-check quick-row${known ? "" : " unknown"}">
+      <input type="checkbox" ${row.on && known ? "checked" : ""} ${known ? "" : "disabled"} aria-label="Add ${esc(row.name)}" onchange="state.modal.items[${i}].on=this.checked;render()">
+      <span>${row.letter ? `<b>${esc(row.letter)}</b> · ` : ""}${row.kind === "chain" ? `<span class="chain-mark">Chain</span> ` : ""}<b>${esc(row.name)}</b>${dose ? ` <span class="quick-dose">${esc(dose)}</span>` : ""}
+        ${row.matched_by === "description" ? `<small>Matched from the handout description.</small>` : ""}
         ${row.note ? `<small>${esc(row.note)}</small>` : ""}
-        ${known ? (dose ? "" : `<small>Nothing else was said, so it gets the library's usual sets and reps.</small>`) : `<small class="quick-miss">Not in your library, so it will not be added. Add it with “+ Add Exercise”, or say it the way the library names it.</small>`}
-      </span></label>`;
+        ${pick}
+        ${known ? (dose || row.kind === "chain" ? "" : `<small>Nothing else was said, so it gets the library's usual sets and reps.</small>`) : miss}
+      </span></div>`;
   }).join("");
-  const count = (m.items || []).filter((row) => row.on && row.known && exerciseRecord(row.name)).length;
+  const count = (m.items || []).filter((row) => row.on && quickRowReady(row)).length;
+  const titleRow = m.title ? `<label class="ns-check quick-row"><input type="checkbox" ${m.applyTitle ? "checked" : ""} onchange="state.modal.applyTitle=this.checked;render()"><span><b>Workout name</b> ${esc(m.title)}</span></label>` : "";
+  const plan = (m.items && m.items.length) || m.title;
+  const applyLabel = count || (m.applyTitle && m.title) ? "Apply this plan" : "Nothing to add";
   return `<div class="modal-back"><div class="modal ns-modal quick-modal" role="dialog" aria-label="Quick add" onclick="event.stopPropagation()">
     <h3>Quick add · ${esc(fmtDay(m.date))}</h3>
     <div class="modal-body">
-      <p class="ns-hint">Say or type the exercises for this day, like “back squat, 5 sets of 5 at 100, then 3 sets of 10 push ups with 60 seconds rest”. You see what was understood before anything is added.</p>
-      <textarea class="field" id="quick-text" data-focus="quick-text" rows="3" maxlength="600" placeholder="${canListen ? "Press the microphone and speak, or type here" : "Type here, or use your keyboard's microphone"}" oninput="state.modal.text=this.value;if(state.modal.items){state.modal.items=null;render()}">${esc(m.text || "")}</textarea>
+      <p class="ns-hint">Say or type the plan for this day, like “call it Lower body, then B: back squats, 5 sets of 5 at 100, last two sets at 7-8 RPE”. You see the change plan before anything is added.</p>
+      <textarea class="field" id="quick-text" data-focus="quick-text" rows="3" maxlength="600" placeholder="${canListen ? "Press the microphone and speak, or type here" : "Type here, or use your keyboard's microphone"}" oninput="state.modal.text=this.value;if(state.modal.items){state.modal.items=null;state.modal.title='';render()}">${esc(m.text || "")}</textarea>
       <div class="ns-row">
         ${canListen ? `<button type="button" class="btn btn-secondary btn-sm${m.listening ? " quick-live" : ""}" aria-pressed="${!!m.listening}" ${m.busy ? "disabled" : ""} onclick="toggleQuickListening()">${m.listening ? "■ Stop listening" : "🎤 Speak"}</button>` : ""}
         <button type="button" class="btn btn-primary btn-sm" ${m.busy ? "disabled" : ""} onclick="readQuickAdd()">${m.busy ? "Reading…" : (m.items ? "Read it again" : "Read it")}</button>
       </div>
-      ${m.items && m.items.length ? `<div class="quick-list">${rows}</div>` : ""}
-      <p class="ns-hint">What you say or type here and your library's exercise names are sent to the AI service, so leave out athletes' names.${canListen ? " Your browser may use its maker's speech service to hear you." : ""}${m.cap != null ? ` ${Math.max(0, m.cap - m.used)} of today's ${m.cap} quick adds left for this gym.` : ""}</p>
+      ${plan ? `<div class="quick-list">${titleRow}${rows}</div>` : ""}
+      <p class="ns-hint">What you say or type here, your library's exercise names, and your chain names are sent to the AI service, so leave out athletes' names. Matching to the library happens here, after that.${canListen ? " Your browser may use its maker's speech service to hear you." : ""}${m.cap != null ? ` ${Math.max(0, m.cap - m.used)} of today's ${m.cap} quick adds left for this gym.` : ""}</p>
     </div>
-    ${m.items && m.items.length ? `<button class="full primary" type="button" ${count ? "" : "disabled"} onclick="addQuickItems()">${count ? `Add ${count} exercise${count === 1 ? "" : "s"}` : "Nothing to add"}</button>` : ""}
+    ${plan ? `<button class="full primary" type="button" ${count || (m.applyTitle && m.title) ? "" : "disabled"} onclick="addQuickItems()">${applyLabel}</button>` : ""}
     <button class="full" type="button" onclick="closeQuickAdd()">Cancel</button>
   </div></div>`;
 }
@@ -13629,7 +13720,7 @@ function gymFeaturesHtml(m) {
   return `<div class="modal-back"><div class="modal ns-modal" role="dialog" aria-label="Gym features" onclick="event.stopPropagation()">
     <h3>Features, by gym</h3>
     <div class="modal-body">
-      <p class="ns-hint">Only you see this. A gym with handouts on can write and AI-draft exercise descriptions and print patient handouts. A gym with quick add on can say or type exercises onto a day on the build screen, read by the AI service.</p>
+      <p class="ns-hint">Only you see this. A gym with handouts on can write and AI-draft exercise descriptions and print patient handouts. A gym with quick add on can say or type a day's plan on the build screen, read by the AI service, then approve the change plan.</p>
       ${m.loading ? `<p class="hx-empty">Loading…</p>` : (rows || `<p class="hx-empty">No gyms yet.</p>`)}
     </div>
     <button class="full" type="button" onclick="state.modal=null;render()">Done</button>

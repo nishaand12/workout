@@ -1,4 +1,4 @@
-"""Round 19: three picture links on a handout description, and quick add (say or type exercises)."""
+"""Round 19: three picture links on a handout description, and quick add (say or type a day's plan)."""
 import json
 import unittest
 import uuid
@@ -56,7 +56,7 @@ class PictureLinkTests(_HandoutHelpers, unittest.TestCase):
 
 
 def _blank(**values):
-    row = {"exercise": "", "said": "", "sets": "", "reps": "", "load": "", "rest": "", "time": "", "distance": "",
+    row = {"said": "", "kind": "", "letter": "", "sets": "", "reps": "", "load": "", "rest": "", "time": "", "distance": "",
            "intensity": "", "intensity_kind": "", "tempo": "", "note": ""}
     row.update(values)
     return row
@@ -116,17 +116,18 @@ class QuickAddTests(th._Helpers, unittest.TestCase):
         tag = uuid.uuid4().hex[:8]
         squat = self._exercise(auth, f"Back Squat {tag}")["name"]
         self._exercise(auth, f"Check in {tag}", category="Questionnaire")
-        res, fake = self._ask(auth, "  back squat five by five\n at 100, and a zercher carry ", {"items": [
-            _blank(exercise=squat.upper(), said="back squat", sets="5", reps="5", load="100", rest="90 seconds", intensity="8", intensity_kind="RPE", note="Belt on"),
-            _blank(exercise="Deadlift That Is Not There", said="zercher carry", sets="lots", distance="20 m", intensity_kind="rpe"),
+        res, fake = self._ask(auth, "  back squat five by five\n at 100, and a zercher carry ", {"title": "Lower body", "items": [
+            _blank(said=squat, sets="5", reps="5", load="100", rest="90 seconds", intensity="8", intensity_kind="RPE", note="Belt on", letter="B"),
+            _blank(said="zercher carry", sets="lots", distance="20 m", intensity_kind="rpe"),
             _blank(),
             "junk",
         ]})
         self.assertEqual(res.status_code, 200, res.text)
         body = res.json()
         first, second = body["items"]
-        self.assertEqual((first["name"], first["known"], first["sets"], first["reps"], first["load"], first["rest"]), (squat, True, "5", "5", "100", "90"))
-        self.assertEqual((first["intensity"], first["intensity_kind"], first["note"]), ("8", "rpe", "Belt on"))
+        self.assertEqual((body["title"], first["name"], first["known"], first["letter"], first["sets"], first["reps"], first["load"], first["rest"]),
+                         ("Lower body", squat, True, "B", "5", "5", "100", "90"))
+        self.assertEqual((first["intensity"], first["intensity_kind"], first["note"], first["matched_by"]), ("8", "rpe", "Belt on", "name"))
         # A name the library does not hold is never passed off as one that it does.
         self.assertEqual((second["name"], second["known"], second["sets"], second["distance"], second["intensity_kind"]), ("zercher carry", False, "", "20 m", ""))
         self.assertEqual((body["used"], body["cap"]), (1, settings.AI_QUICK_ADDS_PER_DAY))
@@ -143,7 +144,7 @@ class QuickAddTests(th._Helpers, unittest.TestCase):
         theirs, _ = self._gym_coach("Other")
         with mock.patch.object(settings, "SHARED_LIBRARY_OPEN", False):
             private = self._exercise(theirs, f"Their Secret Lift {uuid.uuid4().hex[:8]}")["name"]
-        res, fake = self._ask(mine, "their secret lift", {"items": [_blank(exercise=private, said="their secret lift")]})
+        res, fake = self._ask(mine, "their secret lift", {"items": [_blank(said="their secret lift")]})
         self.assertEqual(res.status_code, 200, res.text)
         self.assertNotIn(private, fake.calls[0]["json"]["messages"][1]["content"])
         self.assertEqual([(row["name"], row["known"]) for row in res.json()["items"]], [("their secret lift", False)])
@@ -173,8 +174,112 @@ class QuickAddTests(th._Helpers, unittest.TestCase):
         fenced = "```json\n" + json.dumps({"items": [_blank(said=name, reps="8, 6, 4", time="30s")]}) + "\n```"
         res, _ = self._ask(auth, "push up", fake=th.FakeOpenAI(reply=fenced))
         self.assertEqual(res.status_code, 200, res.text)
-        # The model left `exercise` empty, but what was said is a library name exactly.
+        # What was said is a library name exactly, so it matches without the model copying it.
         self.assertEqual([(row["name"], row["known"], row["reps"], row["time"]) for row in res.json()["items"]], [(name, True, "8, 6, 4", "30")])
+
+    def test_a_plural_or_older_library_name_still_matches(self):
+        auth, _ = self._gym_coach()
+        tag = uuid.uuid4().hex[:8]
+        squat = self._exercise(auth, f"Zercher Squat {tag}")["name"]
+        res, _ = self._ask(auth, "zercher squats", {"items": [_blank(said=f"zercher squats {tag}")]})
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual([(row["name"], row["known"], row["matched_by"]) for row in res.json()["items"]], [(squat, True, "name")])
+        # An older reply may still name the library exercise in `exercise`.
+        res, _ = self._ask(auth, "that lift", {"items": [_blank(said=f"mystery move {tag}", exercise=squat)]})
+        self.assertEqual([(row["name"], row["known"]) for row in res.json()["items"]], [(squat, True)])
+
+    def test_several_name_matches_wait_for_the_coach_to_pick(self):
+        auth, _ = self._gym_coach()
+        tag = uuid.uuid4().hex[:8]
+        back = self._exercise(auth, f"Alpha Lift {tag}")
+        front = self._exercise(auth, f"Beta Lift {tag}")
+        res, _ = self._ask(auth, f"lift {tag}", {"items": [_blank(said=f"lift {tag}", sets="3", reps="5")]})
+        self.assertEqual(res.status_code, 200, res.text)
+        row = res.json()["items"][0]
+        self.assertEqual((row["known"], row["sets"], row["reps"]), (False, "3", "5"))
+        self.assertEqual(sorted(cand["name"] for cand in row["candidates"]), sorted([back["name"], front["name"]]))
+
+    def test_a_description_matches_only_when_no_name_does(self):
+        auth, _ = self._gym_coach()
+        gym_id = self.client.get("/api/gym/context", headers=auth).json()["gym_id"]
+        with SessionLocal() as db:
+            db.query(Gym).filter(Gym.id == gym_id).update({"handouts_enabled": True})
+            db.commit()
+        tag = uuid.uuid4().hex[:8]
+        named = self._exercise(auth, f"Box Jump {tag}")
+        described = self._exercise(auth, f"Wall Sit {tag}")
+        phrase = f"heels glued {tag}"
+        saved = self.client.put(f"/api/handouts/descriptions/{described['id']}", json={"text": f"Keep your {phrase} to the floor."}, headers=auth)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        # The description is used for matching, and is not sent to the model.
+        res, fake = self._ask(auth, phrase, {"items": [_blank(said=phrase)]})
+        self.assertEqual(res.status_code, 200, res.text)
+        row = res.json()["items"][0]
+        self.assertEqual((row["name"], row["known"], row["matched_by"], row["id"]), (described["name"], True, "description", described["id"]))
+        asked = fake.calls[0]["json"]["messages"][1]["content"]
+        self.assertIn(phrase, asked, "the coach's words are sent")
+        self.assertNotIn("Keep your", asked, "the saved description is not sent")
+        self.assertNotIn("to the floor", asked)
+        # A name match wins, even when a description also holds those words.
+        res, _ = self._ask(auth, named["name"], {"items": [_blank(said=named["name"])]})
+        row = res.json()["items"][0]
+        self.assertEqual((row["name"], row["matched_by"]), (named["name"], "name"))
+
+    def test_handouts_off_does_not_match_a_description(self):
+        auth, _ = self._gym_coach()
+        tag = uuid.uuid4().hex[:8]
+        described = self._exercise(auth, f"Wall Sit {tag}")
+        phrase = f"heels glued {tag}"
+        gym_id = self.client.get("/api/gym/context", headers=auth).json()["gym_id"]
+        with SessionLocal() as db:
+            db.query(Gym).filter(Gym.id == gym_id).update({"handouts_enabled": True})
+            db.commit()
+        self.client.put(f"/api/handouts/descriptions/{described['id']}", json={"text": f"Keep your {phrase}."}, headers=auth)
+        with SessionLocal() as db:
+            db.query(Gym).filter(Gym.id == gym_id).update({"handouts_enabled": False})
+            db.commit()
+        res, _ = self._ask(auth, phrase, {"items": [_blank(said=phrase)]})
+        row = res.json()["items"][0]
+        self.assertEqual((row["known"], row["matched_by"], row["candidates"]), (False, "", []))
+
+    def test_a_chain_name_letter_and_per_set_intensity_come_back(self):
+        auth, _ = self._gym_coach()
+        tag = uuid.uuid4().hex[:8]
+        squat = self._exercise(auth, f"Chain Squat {tag}")
+        chain = self.client.post("/api/chains", json={
+            "name": f"Lower Warm Up {tag}", "kind": "Warm up",
+            "members": [{"exercise_id": squat["id"]}],
+        }, headers=auth)
+        self.assertEqual(chain.status_code, 201, chain.text)
+        intensity = ", , , 7-8, 7-8"
+        res, fake = self._ask(auth, f"lower warm up {tag} then chain squat", {"items": [
+            _blank(said=f"lower warm up {tag}", kind="chain", letter="A"),
+            _blank(said=f"chain squat {tag}", letter="B", sets="5", reps="5", intensity=intensity, intensity_kind="rpe"),
+        ]})
+        self.assertEqual(res.status_code, 200, res.text)
+        first, second = res.json()["items"]
+        self.assertEqual((first["name"], first["known"], first["kind"], first["id"], first["letter"]),
+                         (chain.json()["name"], True, "chain", chain.json()["id"], "A"))
+        self.assertEqual((second["name"], second["known"], second["letter"], second["intensity"], second["intensity_kind"]),
+                         (squat["name"], True, "B", intensity, "rpe"))
+        asked = fake.calls[0]["json"]["messages"][1]["content"]
+        self.assertIn(chain.json()["name"], asked)
+        self.assertIn("Chains:", asked)
+
+
+class MatchSaidTests(unittest.TestCase):
+
+    def test_names_are_tried_before_descriptions(self):
+        exercises = [
+            {"kind": "exercise", "id": 1, "name": "Back Squat"},
+            {"kind": "exercise", "id": 2, "name": "Front Squat"},
+        ]
+        descriptions = {2: "Sit back into a back squat depth."}
+        hit = quick_add.match_said("back squats", "", exercises, [], descriptions)
+        self.assertEqual((hit["name"], hit["known"], hit["matched_by"]), ("Back Squat", True, "name"))
+        miss = quick_add.match_said("squat", "", exercises, [], descriptions)
+        self.assertFalse(miss["known"])
+        self.assertEqual(sorted(row["name"] for row in miss["candidates"]), ["Back Squat", "Front Squat"])
 
 
 if __name__ == "__main__":
