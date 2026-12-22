@@ -64,7 +64,7 @@ globalThis.__lib = {
   state, item, ensureDay, addDays, today: APP_TODAY, handoutsOn, describable, openDescriptions, openDescriptionRow,
   saveDescriptionRow, draftDescriptionRow, askDraftAllDescriptions, descriptionsHtml, descriptionStatus, descriptionsMissing,
   autoDraftDescription, openGymFeatures, setGymHandouts, gymFeaturesHtml, handoutContent, handoutDocument, handoutHtml,
-  setHandoutDates, liftsView, modalHtml
+  setHandoutDates, liftsView, modalHtml, searchPop, libraryPanelHtml, exerciseRows, filterExercisesByQuery
 };
 globalThis.__setApi = (fn) => { api = fn; };
 globalThis.__setCatalog = (rows) => { CATALOG.length = 0; rows.forEach((row) => CATALOG.push(row)); };
@@ -280,6 +280,57 @@ const serve = (extra) => async (method, url, body) => {
   html = lib.handoutHtml(state.modal);
   assert.ok(html.includes("No workouts in those dates.") && /disabled[^>]*onclick="makeHandout\(\)"/.test(html));
   state.modal = null;
+}
+
+// ---- Search looks at names first, then saved descriptions ----
+{
+  state.gymContext.handouts_enabled = true;
+  state.descriptions = {
+    rows: {
+      1: { exercise_id: 1, text: STEPS, draft: "", image_url: "", image_mid_url: "", image_end_url: "" },
+      2: { exercise_id: 2, text: "1. Stand tall and squat down a little.\nKeep in mind: knees stay over the toes.", draft: "", image_url: "", image_mid_url: "", image_end_url: "" },
+      5: { exercise_id: 5, text: "", draft: "1. Lie on your side and lift your hips.", image_url: "", image_mid_url: "", image_end_url: "" }
+    },
+    aiReady: true, used: 0, cap: 3
+  };
+  const visible = state.serverExercises.filter((e) => !e.hidden);
+  assert.deepEqual(lib.filterExercisesByQuery(visible, "squat").rows.map((e) => e.name), ["Goblet Squat"], "a name match keeps description hits out");
+  assert.equal(lib.filterExercisesByQuery(visible, "squat").fromDescriptions, false);
+  assert.deepEqual(lib.filterExercisesByQuery(visible, "heels stay down").rows.map((e) => e.name), ["Goblet Squat"]);
+  assert.equal(lib.filterExercisesByQuery(visible, "heels stay down").fromDescriptions, true);
+  assert.deepEqual(lib.filterExercisesByQuery(visible, "lift your hips").rows.map((e) => e.name), [], "a draft is not searched");
+
+  const D = "2026-12-08";
+  state.searchDay = D;
+  state.searchQ = "squat";
+  let pop = lib.searchPop(D);
+  assert.ok(pop.includes("Goblet Squat") && !pop.includes("Calf Raise"));
+  assert.ok(!pop.includes("No names match"));
+  state.searchQ = "heels stay down";
+  pop = lib.searchPop(D);
+  assert.ok(pop.includes("Goblet Squat") && pop.includes("No names match. Showing exercises whose descriptions match."));
+  assert.ok(!pop.includes("Calf Raise") && !pop.includes("Side Plank"));
+
+  state.panelQ = "heels stay down";
+  const panel = lib.libraryPanelHtml();
+  assert.ok(panel.includes("Goblet Squat") && panel.includes("No names match. Showing exercises whose descriptions match."));
+  state.panelQ = "squat";
+  assert.ok(lib.libraryPanelHtml().includes("Goblet Squat") && !lib.libraryPanelHtml().includes("Calf Raise"));
+
+  state.liftQ = "heels stay down";
+  state.managing = "All";
+  assert.deepEqual(lib.exerciseRows().map((e) => e.name), ["Goblet Squat"]);
+  assert.ok(lib.liftsView().includes("No names match. Showing exercises whose descriptions match."));
+  state.liftQ = "squat";
+  assert.deepEqual(lib.exerciseRows().map((e) => e.name), ["Goblet Squat"]);
+
+  state.gymContext.handouts_enabled = false;
+  assert.deepEqual(lib.filterExercisesByQuery(visible, "heels stay down").rows.map((e) => e.name), [], "descriptions are searched only when handouts are on");
+  state.gymContext.handouts_enabled = true;
+  state.searchDay = null;
+  state.searchQ = "";
+  state.panelQ = "";
+  state.liftQ = "";
 }
 
 console.log("handouts ui tests passed");
