@@ -1669,7 +1669,7 @@ def get_gym_context(db: Session = Depends(get_db), current_user: crud.User = Dep
 # -------------------------------------------------------------
 @app.post("/api/build/quick-add", response_model=QuickAddAnswer)
 def quick_add_exercises(body: QuickAddAsk, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
-    """What a coach said or typed, as exercises to put on a day. Nothing is saved."""
+    """What a coach said or typed, as a change plan for a day. Nothing is saved."""
     return quick_add.understand(db, current_user, body.text)
 
 @app.get("/api/handouts/descriptions", response_model=HandoutDescriptions)

@@ -989,6 +989,7 @@ button.month-cell:hover { border-color: #555; }
 .quick-row { align-items: flex-start; padding: 8px 10px; border: 1px solid var(--nt-line); border-radius: 8px; }
 .quick-row > span { min-width: 0; white-space: normal; }
 .quick-row small { display: block; color: var(--nt-muted, #667085); }
+.quick-row select { display: block; width: 100%; margin-top: 6px; }
 .quick-row.unknown { opacity: .75; border-style: dashed; }
 .quick-dose { font-weight: 400; }
 .quick-live { color: #b42318; border-color: #b42318; }

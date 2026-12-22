@@ -28,7 +28,7 @@ globalThis.__lib = {
   state, item, ensureDay, dayCol, modalHtml, undo, openGymFeatures, setGymFeature,
   pictureSrc, descriptionPictures, keepDescription, openDescriptionRow, saveDescriptionRow, descriptionsHtml,
   handoutContent, handoutHowHtml,
-  quickAddOn, openQuickAdd, readQuickAdd, addQuickItems, quickItem, quickDoseText, toggleQuickListening, closeQuickAdd
+  quickAddOn, openQuickAdd, readQuickAdd, addQuickItems, quickItem, quickDoseText, toggleQuickListening, closeQuickAdd, pickQuickMatch
 };
 globalThis.__setApi = (fn) => { api = fn; };
 `;
@@ -153,7 +153,7 @@ const D = "2027-05-03";
   html = lib.modalHtml();
   assert.ok(html.includes("5 x 5 · load 100 · RPE 8 · rest 90s"), html);
   assert.ok(html.includes("Not in your library"));
-  assert.ok(html.includes("Add 2 exercises"));
+  assert.ok(html.includes("Apply this plan"));
   assert.ok(html.includes("197 of today's 200 quick adds left"));
   assert.deepEqual(state.modal.items.map((row) => row.on), [true, true, false]);
 
@@ -173,11 +173,11 @@ const D = "2027-05-03";
   const push = day.items[2];
   assert.equal(push.sets, 3, "three rep counts make three sets");
   assert.deepEqual(plain(push.reps), ["8", "6", "4"]);
-  assert.equal(push.note, "Chest to floor\nSlow on the way down");
+  assert.equal(push.note, "Slow on the way down", "the approved plan's note is what lands on the day");
   assert.notEqual(squat.letter, "A", "new exercises take the next letters");
   assert.notEqual(push.letter, squat.letter);
   assert.equal(state.undo.length, undoBefore + 1, "one step to undo");
-  assert.ok(state.history[0].text.includes("Added 2 exercises by quick add"));
+  assert.ok(state.history[0].text.includes("Quick add: added 2 items"));
   lib.undo();
   assert.deepEqual(lib.ensureDay(D).items.map((it) => it.name), ["Bridge"]);
 }
@@ -192,7 +192,7 @@ const D = "2027-05-03";
   answer = () => ({ used: 4, cap: 200, items: [Object.assign({ name: "Back Squat", known: true }, blank), Object.assign({ name: "Push Up", known: true }, blank)] });
   await lib.readQuickAdd();
   state.modal.items[1].on = false;
-  assert.ok(lib.modalHtml().includes("Add 1 exercise<"));
+  assert.ok(lib.modalHtml().includes("Apply this plan"));
   lib.addQuickItems();
   assert.deepEqual(day.items.map((it) => [it.name, it.sets, it.reps.join()]), [["Back Squat", 3, "8,8,8"]]);
 
@@ -205,6 +205,44 @@ const D = "2027-05-03";
   assert.equal(state.modal.items, null);
   assert.ok(state.toast.includes("used today's 200 quick adds"));
   lib.closeQuickAdd();
+}
+
+// ---- 4b. Quick add: the change plan can name the workout, set letters, add a chain, and wait for a pick ----
+{
+  const day = lib.ensureDay(D);
+  day.items = [lib.item({ name: "Bridge", letter: "A" })];
+  day.title = "";
+  state.chains = [{ id: 9, name: "Lower Warm Up", kind: "Warm up", hidden: false, members: [
+    { exercise_id: 3, sets: "2", reps: "8", notes: "" }
+  ] }];
+  lib.openQuickAdd(D);
+  state.modal.text = "call it Lower body, A lower warm up, B back squat last two at 7-8, and squat";
+  answer = () => ({ title: "Lower body", used: 5, cap: 200, items: [
+    { name: "Lower Warm Up", known: true, kind: "chain", id: 9, said: "lower warm up", letter: "A", matched_by: "name", candidates: [], sets: "", reps: "", load: "", rest: "", time: "", distance: "", intensity: "", intensity_kind: "", tempo: "", note: "" },
+    { name: "Back Squat", known: true, kind: "exercise", id: 1, said: "back squat", letter: "B", matched_by: "name", candidates: [], sets: "5", reps: "5", load: "100", rest: "", time: "", distance: "", intensity: ", , , 7-8, 7-8", intensity_kind: "rpe", tempo: "", note: "" },
+    { name: "squat", known: false, kind: "exercise", id: 0, said: "squat", letter: "", matched_by: "", candidates: [{ kind: "exercise", id: 1, name: "Back Squat" }, { kind: "exercise", id: 2, name: "Push Up" }], sets: "3", reps: "8", load: "", rest: "", time: "", distance: "", intensity: "", intensity_kind: "", tempo: "", note: "" }
+  ] });
+  await lib.readQuickAdd();
+  let html = lib.modalHtml();
+  assert.ok(html.includes("Workout name") && html.includes("Lower body"));
+  assert.ok(html.includes("Chain") && html.includes("Lower Warm Up"));
+  assert.ok(html.includes("Several library items match"));
+  assert.ok(html.includes("Apply this plan"));
+  assert.deepEqual(state.modal.items.map((row) => row.on), [true, true, false]);
+  lib.pickQuickMatch(2, "exercise:1");
+  assert.equal(state.modal.items[2].known, true);
+  assert.equal(state.modal.items[2].name, "Back Squat");
+  lib.addQuickItems();
+  assert.equal(day.title, "Lower body");
+  assert.deepEqual(day.items.map((it) => it.name), ["Bridge", "Bridge", "Back Squat", "Back Squat"]);
+  const chainRows = day.items.filter((it) => it.chainName === "Lower Warm Up");
+  assert.equal(chainRows.length, 1);
+  assert.equal(chainRows[0].letter, "A");
+  const dosed = day.items.filter((it) => it.name === "Back Squat" && it.letter === "B")[0];
+  assert.deepEqual(plain(dosed.intensities), ["", "", "", "7-8", "7-8"]);
+  assert.equal(dosed.intensityKind, "rpe");
+  const picked = day.items.filter((it) => it.name === "Back Squat" && it.letter !== "B")[0];
+  assert.equal(picked.letter, "C", "an exercise with no letter said takes the next free letter after the named ones");
 }
 
 // ---- 5. Listening: speech lands in the box after what was typed ----

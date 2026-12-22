@@ -588,11 +588,21 @@ class HandoutDescriptionWrite(BaseModel):
 class QuickAddAsk(BaseModel):
     text: str = ""
 
+class QuickAddCandidate(BaseModel):
+    kind: str = "exercise"
+    id: int = 0
+    name: str = ""
+
 class QuickAddItem(BaseModel):
-    # A library exercise's name when known, else the name as the coach said it.
+    # A library exercise or chain name when known, else the name as the coach said it.
     name: str
     known: bool = False
     said: str = ""
+    kind: str = "exercise"
+    id: int = 0
+    matched_by: str = ""
+    candidates: List[QuickAddCandidate] = []
+    letter: str = ""
     sets: str = ""
     reps: str = ""
     load: str = ""
@@ -605,6 +615,7 @@ class QuickAddItem(BaseModel):
     note: str = ""
 
 class QuickAddAnswer(BaseModel):
+    title: str = ""
     items: List[QuickAddItem] = []
     used: int = 0
     cap: int = 0
