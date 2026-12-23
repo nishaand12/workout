@@ -5,6 +5,7 @@ import os
 import logging
 import re
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import List, Optional
 from pydantic import BaseModel
 from fastapi import FastAPI, Depends, HTTPException, Query, Request, status
@@ -29,7 +30,7 @@ from app.schemas import (
     PersonalRecordResponse, PersonalRecordCreate, PersonalRecordUpdate,
     CopyWeekRequest, RescheduleWorkoutRequest, CalendarDayResponse,
     AddWorkoutToDayRequest, SaveProgramTemplateRequest,
-    UserResponse, UserCreate, UserUpdate,
+    UserResponse, UserCreate, UserUpdate, ContactConsent,
     GroupResponse, GroupCreate, GroupUpdate,
     WorkoutAssignmentResponse, WorkoutAssignmentCreate, ProgramAssignmentCreate,
     CoachComplianceReport,
@@ -104,9 +105,12 @@ def ensure_schema_migrations():
             # A patient who opens their workouts from an emailed link, and the last day a
             # workout reminder went to them.
             ("link_sign_in", "BOOLEAN DEFAULT FALSE"),
-            ("reminded_on", "VARCHAR(10) DEFAULT ''"),
+            ("reminded_on", "VARCHAR(32) DEFAULT ''"),
             # An athlete's own reminder time: '' follows their coach's, 'HH:MM', or 'off'.
             ("reminder_time", "VARCHAR(5) DEFAULT ''"),
+            ("hidden_from_coaches", "BOOLEAN DEFAULT FALSE"),
+            ("contact_consent_at", "TIMESTAMP"),
+            ("contact_declined_at", "TIMESTAMP"),
         )
         for name, ddl in additions:
             if name not in cols:
@@ -119,12 +123,16 @@ def ensure_schema_migrations():
             "UPDATE users SET link_sign_in = COALESCE(link_sign_in, FALSE)",
             "UPDATE users SET reminded_on = COALESCE(reminded_on, '')",
             "UPDATE users SET reminder_time = COALESCE(reminder_time, '')",
+            "UPDATE users SET hidden_from_coaches = COALESCE(hidden_from_coaches, FALSE)",
             "UPDATE users SET is_admin = TRUE WHERE LOWER(COALESCE(role, '')) = 'admin' AND is_admin = FALSE",
             "UPDATE users SET is_coach = TRUE WHERE LOWER(COALESCE(role, '')) = 'coach' AND is_coach = FALSE",
             "UPDATE users SET is_athlete = TRUE WHERE LOWER(COALESCE(role, '')) IN ('athlete', 'student') AND is_athlete = FALSE",
             "UPDATE users SET load_unit = 'kg' WHERE load_unit IS NULL OR load_unit = ''",
             "UPDATE users SET distance_unit = 'm' WHERE distance_unit IS NULL OR distance_unit = ''",
         ))
+        # Older databases stored only the date. A slot is "YYYY-MM-DD HH:MM".
+        if not str(engine.url).startswith("sqlite"):
+            statements.append("ALTER TABLE users ALTER COLUMN reminded_on TYPE VARCHAR(32)")
 
     if "gyms" in tables:
         gym_cols = {c["name"] for c in inspector.get_columns("gyms")}
@@ -167,6 +175,12 @@ def ensure_schema_migrations():
         if not str(engine.url).startswith("sqlite"):
             statements.append("DROP INDEX IF EXISTS ix_groups_name")
             statements.append("CREATE INDEX IF NOT EXISTS ix_groups_name ON groups (name)")
+
+    if "calendars" in tables:
+        cal_cols = {c["name"] for c in inspector.get_columns("calendars")}
+        if "hidden_from_coaches" not in cal_cols:
+            statements.append("ALTER TABLE calendars ADD COLUMN hidden_from_coaches BOOLEAN DEFAULT FALSE")
+        statements.append("UPDATE calendars SET hidden_from_coaches = COALESCE(hidden_from_coaches, FALSE)")
 
     if "workouts" in tables:
         wcols = {c["name"] for c in inspector.get_columns("workouts")}
@@ -714,7 +728,7 @@ def _workout_visible(db: Session, viewer: Optional[crud.User], workout) -> bool:
         return True
     if access.is_athlete(viewer) and crud.athlete_can_read_workout(db, viewer, workout.id):
         return True
-    ids = access.athlete_ids_for(db, viewer) or [-1]
+    ids = (access.shared_athlete_ids_for(db, viewer) if not access.is_admin(viewer) else access.athlete_ids_for(db, viewer)) or [-1]
     return db.query(crud.WorkoutAssignment).filter(
         crud.WorkoutAssignment.workout_id == workout.id,
         crud.WorkoutAssignment.user_id.in_(ids),
@@ -885,8 +899,8 @@ def get_active_session(
         if not crud.athlete_can_read_workout(db, viewer, workout_id):
             raise HTTPException(status_code=403, detail="That workout is not on your schedule.")
         user_id = viewer.id
-    elif viewer is not None and user_id and user_id not in access.athlete_ids_for(db, viewer) and user_id != viewer.id:
-        raise HTTPException(status_code=403, detail="That athlete is not on a team you lead.")
+    elif viewer is not None and user_id and user_id != viewer.id and not access.can_see_user(db, viewer, crud.get_user(db, user_id)):
+        raise HTTPException(status_code=403, detail="You cannot open that athlete's workout.")
     if viewer is not None and _staff(viewer):
         workout = crud.get_workout(db, workout_id)
         if workout and workout.gym_id and workout.gym_id != viewer.gym_id:
@@ -1184,6 +1198,20 @@ def login_user(login_in: UserLogin, db: Session = Depends(get_db)):
 
 @app.get("/api/auth/me", response_model=UserResponse)
 def get_my_profile(current_user: crud.User = Depends(require_auth)):
+    return current_user
+
+@app.post("/api/auth/contact-consent", response_model=UserResponse)
+def save_contact_consent(body: ContactConsent, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    """Record whether this person agrees we may contact them. The time is kept for CASL."""
+    now = datetime.utcnow()
+    if body.allowed:
+        current_user.contact_consent_at = now
+        current_user.contact_declined_at = None
+    else:
+        current_user.contact_declined_at = now
+        current_user.contact_consent_at = None
+    db.commit()
+    db.refresh(current_user)
     return current_user
 
 @app.put("/api/auth/me", response_model=UserResponse)
@@ -1525,7 +1553,12 @@ def _guard_assignment_target(db: Session, viewer: Optional[crud.User], user_id: 
     if not _staff(viewer):
         raise HTTPException(status_code=403, detail="Athlete accounts do not have coach tools.")
     if user_id:
-        access.assert_own_athlete(db, viewer, crud.get_user(db, user_id))
+        athlete = crud.get_user(db, user_id)
+        if access.is_admin(viewer):
+            if not athlete or athlete.gym_id != viewer.gym_id:
+                raise HTTPException(status_code=403, detail="That athlete is not in this gym.")
+        elif not access.can_see_user(db, viewer, athlete):
+            raise HTTPException(status_code=403, detail="You cannot program that athlete.")
     if group_id:
         access.assert_leads_team(db, viewer, crud.get_group(db, group_id))
     if calendar_id:
@@ -1809,8 +1842,8 @@ def add_coach(body: GymMemberCreate, db: Session = Depends(get_db), current_user
     }
 
 @app.delete("/api/gym/coaches/{user_id}")
-def remove_coach(user_id: int, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
-    result = crud.remove_gym_coach(db, current_user, user_id)
+def remove_coach(user_id: int, transfer_to: Optional[int] = Query(None), db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    result = crud.remove_gym_coach(db, current_user, user_id, transfer_to)
     return {"message": "Coach removed" if result == "deleted" else "Coach role removed"}
 
 @app.post("/api/gym/athletes", response_model=GymMemberCreated, status_code=status.HTTP_201_CREATED)
@@ -1858,6 +1891,10 @@ def turn_off_program_links(user_id: int, db: Session = Depends(get_db), current_
     athlete.link_sign_in = False
     db.commit()
     return {"message": "Links turned off.", "revoked": count}
+
+@app.put("/api/gym/athletes/{user_id}/sharing")
+def set_athlete_sharing(user_id: int, body: UserUpdate, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return crud.set_athlete_hidden(db, current_user, user_id, bool(body.hidden_from_coaches))
 
 @app.put("/api/gym/athletes/{user_id}/reminder")
 def set_athlete_reminder(user_id: int, body: AthleteReminderUpdate, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
@@ -1965,6 +2002,11 @@ def list_calendars(db: Session = Depends(get_db), current_user: crud.User = Depe
 @app.post("/api/calendars", response_model=CalendarResponse, status_code=status.HTTP_201_CREATED)
 def create_calendar(body: CalendarCreate, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
     calendar = crud.create_calendar(db, current_user, body.name)
+    return crud.calendar_payload(db, calendar)
+
+@app.put("/api/calendars/{calendar_id}/sharing", response_model=CalendarResponse)
+def set_calendar_sharing(calendar_id: int, body: CalendarUpdate, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    calendar = crud.set_calendar_hidden(db, current_user, calendar_id, bool(body.hidden_from_coaches))
     return crud.calendar_payload(db, calendar)
 
 @app.put("/api/calendars/{calendar_id}", response_model=CalendarResponse)

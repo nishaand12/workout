@@ -11,7 +11,7 @@ else, so a link never opens coach tools.
 
 Reminders: a coach may have an email sent to their athletes on each day that has a workout, at
 a time of day the coach chooses (9:00 unless they change it). A scheduler calls run_reminders
-every few minutes; each athlete gets at most one a day. A patient's reminder carries a fresh
+every few minutes; each athlete gets at most one email per reminder time. A patient's reminder carries a fresh
 link. Every reminder says how to stop them.
 """
 import hashlib
@@ -397,9 +397,26 @@ def _due_today(now: datetime, zone_name: str, clock: str) -> Optional[str]:
     return local.date().isoformat()
 
 
+def _already_sent(reminded_on: str, today: str, clock: str) -> bool:
+    """True when this slot already went out. A bare date is an older reminder for that whole day."""
+    value = (reminded_on or "").strip()
+    if value == today:
+        return True
+    return value == f"{today} {clock}"
+
+
+def _due_slot(now: datetime, zone_name: str, times: list, reminded_on: str) -> Optional[tuple]:
+    """The earliest reminder time that is due now and has not been sent, or None."""
+    for clock in times:
+        today = _due_today(now, zone_name, clock)
+        if today and not _already_sent(reminded_on, today, clock):
+            return today, clock
+    return None
+
+
 def run_reminders(db: Session, now: Optional[datetime] = None) -> dict:
     """Send today's reminder to every athlete who is due one. Safe to call as often as wanted:
-    each athlete is marked before their email goes, so nobody gets two in a day."""
+    each athlete is marked with the slot before their email goes, so nobody gets the same slot twice."""
     result = {"sent": 0, "coaches": 0}
     base = settings.APP_URL
     if not notify.email_ready() or not base:
@@ -414,18 +431,19 @@ def run_reminders(db: Session, now: Optional[datetime] = None) -> dict:
         choice = notify.get_prefs(db, coach)["reminder"]
         if not choice["on"]:
             continue
-        today = _due_today(now, choice["tz"], choice["time"])
-        if not today:
+        times = choice.get("times") or [choice["time"]]
+        if not any(_due_today(now, choice["tz"], clock) for clock in times):
             continue
         result["coaches"] += 1
         # Athletes with a time of their own, or switched off, are not sent the coach's.
         athletes = db.query(User).filter(
             User.gym_id == coach.gym_id, User.is_athlete.is_(True), User.is_active.is_(True),
-            User.reminded_on != today, func.coalesce(User.reminder_time, "") == "",
+            func.coalesce(User.reminder_time, "") == "",
         ).all()
         for athlete in athletes:
             try:
-                if _remind(db, athlete, coach, choice, today, base):
+                slot = _due_slot(now, choice["tz"], times, athlete.reminded_on)
+                if slot and _remind(db, athlete, coach, choice, slot[0], base, slot[1]):
                     result["sent"] += 1
             except Exception as exc:  # one person's failure must not stop the rest
                 db.rollback()
@@ -443,10 +461,10 @@ def run_reminders(db: Session, now: Optional[datetime] = None) -> dict:
                 continue
             if coach.id not in zones:
                 zones[coach.id] = notify.get_prefs(db, coach)["reminder"]["tz"]
-            today = _due_today(now, zones[coach.id], athlete.reminder_time)
-            if not today or athlete.reminded_on == today:
+            slot = _due_slot(now, zones[coach.id], [athlete.reminder_time], athlete.reminded_on)
+            if not slot:
                 continue
-            if _remind(db, athlete, coach, {"scope": "all"}, today, base):
+            if _remind(db, athlete, coach, {"scope": "all"}, slot[0], base, slot[1]):
                 result["sent"] += 1
         except Exception as exc:
             db.rollback()
@@ -454,11 +472,13 @@ def run_reminders(db: Session, now: Optional[datetime] = None) -> dict:
     return result
 
 
-def _remind(db: Session, athlete: User, coach: User, choice: dict, today: str, base: str) -> bool:
+def _remind(db: Session, athlete: User, coach: User, choice: dict, today: str, base: str, clock: str = "") -> bool:
     if crud.is_placeholder_email(athlete.email) or not notify._in_scope(choice, athlete):
         return False
     told = notify.recipient_for(db, athlete)
     if not told or told.id != coach.id:
+        return False
+    if not athlete.contact_consent_at:
         return False
     if not notify.get_prefs(db, athlete)["reminders"]["email"]:
         return False
@@ -468,7 +488,7 @@ def _remind(db: Session, athlete: User, coach: User, choice: dict, today: str, b
     day = days[0]
     if day.get("items_total") and day.get("items_done", 0) >= day["items_total"]:
         return False
-    athlete.reminded_on = today
+    athlete.reminded_on = f"{today} {clock}" if clock else today
     db.commit()
     text = _reminder_text(db, athlete, coach, day, base)
     return notify.send_email(athlete.email, f"Today's {_day_kind(day.get('workout'))}: {day.get('title') or 'Workout'}", text, footer=False)

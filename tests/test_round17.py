@@ -17,7 +17,7 @@ from app import crud, questionnaires  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.database import SessionLocal  # noqa: E402
 from app.models import (  # noqa: E402
-    Exercise, Group, Gym, NotificationSetting, Question, QuestionnaireItem, SetLog, User, Workout, WorkoutExercise, WorkoutSession,
+    Calendar, Exercise, Group, Gym, NotificationSetting, Question, QuestionnaireItem, SetLog, User, Workout, WorkoutExercise, WorkoutSession,
 )
 
 
@@ -214,10 +214,12 @@ class PermissionTests(_Base):
             db.commit()
             token = self._auth(crud.create_access_token(second.id, "coach"))
             url = f"/api/workouts/{self.workout['id']}"
-            self._all("put", url, 403, {"second": token}, json=self.day)
-            db.query(Group).filter_by(id=self.team).one().coach_id = second.id
-            db.commit()
+            # Coaches in the gym share calendars, so the second coach can change the day.
             self._all("put", url, 200, {"second": token}, json=self.day)
+            calendar = db.query(Calendar).filter(Calendar.id == self.ada["calendar_id"]).one()
+            calendar.hidden_from_coaches = True
+            db.commit()
+            self._all("put", url, 403, {"second": token}, json={"title": "Hidden"})
         finally:
             db.close()
 

@@ -396,6 +396,7 @@ class UserUpdate(BaseModel):
     distance_unit: Optional[str] = None
     is_active: Optional[bool] = None
     calendar_id: Optional[int] = None
+    hidden_from_coaches: Optional[bool] = None
 
 class UserBrief(BaseModel):
     id: int
@@ -480,7 +481,12 @@ class UserResponse(UserBase):
     team_name: Optional[str] = None
     roles: List[str] = []
     needs_onboarding: bool = False
+    needs_contact_consent: bool = False
+    contact_consent_at: Optional[datetime] = None
     model_config = ConfigDict(from_attributes=True)
+
+class ContactConsent(BaseModel):
+    allowed: bool
 
 # Authentication Schemas
 class UserRegister(BaseModel):
@@ -770,6 +776,7 @@ class CalendarCreate(BaseModel):
 class CalendarUpdate(BaseModel):
     name: Optional[str] = None
     athlete_ids: Optional[List[int]] = None  # replaces who follows the calendar
+    hidden_from_coaches: Optional[bool] = None
 
 class RecurringWrite(BaseModel):
     exercise_id: int
@@ -803,6 +810,7 @@ class CalendarResponse(BaseModel):
     athlete_names: List[str] = []
     athlete_count: int = 0
     programmed_days: int = 0
+    hidden_from_coaches: bool = False
     recurring: List[RecurringResponse] = []
 
 class GymTeam(BaseModel):

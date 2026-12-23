@@ -2513,7 +2513,13 @@ def get_coach_compliance_report(db: Session, date_str: str, viewer: Optional[Use
     if viewer is None:
         students = db.query(User).filter(User.role == "student").order_by(User.name.asc()).all()
     else:
-        students = access.athletes_for(db, viewer)
+        if access.is_admin(viewer):
+            students = [
+                u for u in db.query(User).filter(User.gym_id == viewer.gym_id).order_by(User.name.asc()).all()
+                if u.team_id or "athlete" in u.roles
+            ]
+        else:
+            students = access.shared_athletes_for(db, viewer)
     athletes_data = []
 
     completed_count = 0
@@ -3119,7 +3125,16 @@ def add_gym_coach(db: Session, admin: User, name: str, email: str) -> tuple:
     return user, password
 
 
-def remove_gym_coach(db: Session, admin: User, user_id: int) -> str:
+def transfer_coach_work(db: Session, leaving: User, receiving: User) -> None:
+    """Move a leaving coach's teams and calendars to another coach in the same gym."""
+    if receiving.id == leaving.id or receiving.gym_id != leaving.gym_id or not access.is_coach(receiving):
+        raise HTTPException(status_code=400, detail="Choose another coach in this gym to take their athletes and calendars.")
+    db.query(Group).filter(Group.coach_id == leaving.id).update({Group.coach_id: receiving.id}, synchronize_session=False)
+    db.query(Calendar).filter(Calendar.coach_id == leaving.id).update({Calendar.coach_id: receiving.id}, synchronize_session=False)
+    db.flush()
+
+
+def remove_gym_coach(db: Session, admin: User, user_id: int, transfer_to: Optional[int] = None) -> str:
     access.require_admin(admin)
     user = get_user(db, user_id)
     if not user or user.gym_id != admin.gym_id:
@@ -3128,9 +3143,19 @@ def remove_gym_coach(db: Session, admin: User, user_id: int) -> str:
         raise HTTPException(status_code=400, detail="You cannot remove yourself.")
     if "coach" not in user.roles and (user.role or "") != "coach":
         raise HTTPException(status_code=400, detail="That person is not a coach.")
+    owns_calendars = db.query(Calendar.id).filter(Calendar.coach_id == user.id).first() is not None
     block = access.coach_removal_block(db, user)
-    if block:
-        raise HTTPException(status_code=409, detail=block)
+    if block or owns_calendars:
+        if not transfer_to:
+            raise HTTPException(status_code=409, detail="Choose a coach to take their athletes and calendars, then remove them.")
+        receiving = get_user(db, transfer_to)
+        if not receiving or receiving.gym_id != admin.gym_id:
+            raise HTTPException(status_code=404, detail="That coach is not in this gym.")
+        transfer_coach_work(db, user, receiving)
+        db.flush()
+        block = access.coach_removal_block(db, user)
+        if block:
+            raise HTTPException(status_code=409, detail=block)
     if user.is_admin or user.is_athlete or user.team_id:
         user.is_coach = False
         if user.role == "coach":
@@ -3504,11 +3529,10 @@ def calendar_visible(
         return True
     if not access.is_coach(viewer):
         return False
-    if athlete_ids is None:
-        athlete_ids = set(access.athlete_ids_for(db, viewer))
-    if followers is None:
-        followers = calendar_athletes(db, calendar.id)
-    return any(u.id in athlete_ids for u in followers)
+    # Coaches in the gym share calendars unless the owner hid this one.
+    if not calendar.hidden_from_coaches:
+        return True
+    return False
 
 
 def require_calendar(db: Session, viewer: User, calendar_id: int) -> Calendar:
@@ -3547,6 +3571,7 @@ def calendar_payload(
         "athlete_names": [u.name for u in athletes],
         "athlete_count": len(athletes),
         "programmed_days": days,
+        "hidden_from_coaches": bool(calendar.hidden_from_coaches),
         "recurring": repeats,
     }
 
@@ -3571,11 +3596,17 @@ def list_calendars(db: Session, viewer: User) -> List[dict]:
             WorkoutAssignment.workout_id.notin_(recurring.questions_only_ids()),
         ).group_by(WorkoutAssignment.calendar_id).all())
     repeats = recurring.for_calendars(db, ids)
-    return [
-        calendar_payload(db, c, followers.get(c.id, []), days.get(c.id, 0), repeats.get(c.id, []))
-        for c in rows
-        if calendar_visible(db, viewer, c, athlete_ids, followers.get(c.id, []))
-    ]
+    listed = []
+    for calendar in rows:
+        if not calendar_visible(db, viewer, calendar, athlete_ids, followers.get(calendar.id, [])):
+            continue
+        shown = []
+        for person in followers.get(calendar.id, []):
+            # A hidden athlete stays off another coach's calendar list. The owner and admins still see them.
+            if access.is_admin(viewer) or calendar.coach_id == viewer.id or access.can_see_user(db, viewer, person):
+                shown.append(person)
+        listed.append(calendar_payload(db, calendar, shown, days.get(calendar.id, 0), repeats.get(calendar.id, [])))
+    return listed
 
 
 def create_calendar(db: Session, viewer: User, name: str) -> Calendar:
@@ -3596,8 +3627,8 @@ def _calendar_athlete(db: Session, viewer: User, user_id: int) -> User:
     user = get_user(db, user_id)
     if not user or user.gym_id != viewer.gym_id:
         raise HTTPException(status_code=404, detail="Athlete not found in this gym.")
-    if not access.is_admin(viewer):
-        access.assert_own_athlete(db, viewer, user)
+    if not access.is_admin(viewer) and not access.can_see_user(db, viewer, user):
+        raise HTTPException(status_code=403, detail="You cannot see that athlete.")
     return user
 
 
@@ -3626,10 +3657,36 @@ def update_calendar(db: Session, viewer: User, calendar_id: int, name: Optional[
     return calendar
 
 
+def set_athlete_hidden(db: Session, viewer: User, athlete_id: int, hidden: bool) -> dict:
+    """Hide an athlete from the gym's other coaches, or show them again. Admins always see them."""
+    access.require_gym(viewer)
+    athlete = get_user(db, athlete_id)
+    if not athlete or athlete.gym_id != viewer.gym_id or not athlete.is_athlete:
+        raise HTTPException(status_code=404, detail="Athlete not found in this gym.")
+    if not access.is_admin(viewer):
+        access.assert_own_athlete(db, viewer, athlete)
+    athlete.hidden_from_coaches = bool(hidden)
+    db.commit()
+    return {"id": athlete.id, "hidden_from_coaches": bool(athlete.hidden_from_coaches)}
+
+
+def set_calendar_hidden(db: Session, viewer: User, calendar_id: int, hidden: bool) -> Calendar:
+    """Hide a calendar from the gym's other coaches, or show it again. Admins always see it."""
+    calendar = require_calendar(db, viewer, calendar_id)
+    if not access.is_admin(viewer) and calendar.coach_id != viewer.id:
+        raise HTTPException(status_code=403, detail="Only the coach who owns this calendar, or a gym admin, can hide it.")
+    calendar.hidden_from_coaches = bool(hidden)
+    db.commit()
+    db.refresh(calendar)
+    return calendar
+
+
 def delete_calendar(db: Session, viewer: User, calendar_id: int) -> None:
     calendar = require_calendar(db, viewer, calendar_id)
     if not _staff_user(viewer):
         raise HTTPException(status_code=403, detail="Only a coach can delete a calendar.")
+    if not access.is_admin(viewer) and calendar.coach_id != viewer.id:
+        raise HTTPException(status_code=403, detail="Only the coach who owns this calendar, or a gym admin, can delete it.")
     # Anyone on it is left with no calendar until a coach gives them one. Their accounts and logs stay.
     for follower in calendar_athletes(db, calendar.id):
         follower.calendar_id = None
@@ -4522,7 +4579,7 @@ def get_gym_activity(db: Session, viewer: User) -> dict:
         athletes = [u for u in db.query(User).filter(User.gym_id == viewer.gym_id).all() if u.team_id or "athlete" in u.roles]
         team_ids = [t.id for t in db.query(Group).filter(Group.gym_id == viewer.gym_id).all()]
     elif access.is_coach(viewer):
-        by_id = {u.id: u for u in access.athletes_for(db, viewer)}
+        by_id = {u.id: u for u in access.shared_athletes_for(db, viewer)}
         if access.is_athlete(viewer):
             by_id[viewer.id] = viewer
         athletes = list(by_id.values())
@@ -4705,6 +4762,7 @@ def person_payloads(db: Session, people: List[User]) -> List[dict]:
         "calendar_name": calendar_names.get(user.calendar_id),
         "link_sign_in": bool(getattr(user, "link_sign_in", False)),
         "reminder_time": getattr(user, "reminder_time", "") or "",
+        "hidden_from_coaches": bool(getattr(user, "hidden_from_coaches", False)),
     } for user in people]
 
 
@@ -4755,18 +4813,19 @@ def gym_context(db: Session, user: User) -> dict:
         teams = db.query(Group).filter(Group.gym_id == user.gym_id).order_by(Group.name.asc()).all()
     elif access.is_coach(user):
         coaches = [user]
-        by_id = {p.id: p for p in access.athletes_for(db, user)}
+        by_id = {p.id: p for p in access.shared_athletes_for(db, user)}
         unassigned = db.query(User).filter(
             User.gym_id == user.gym_id,
             User.team_id.is_(None),
             or_(User.is_athlete.is_(True), User.role.in_(("athlete", "student"))),
         ).all()
         for person in unassigned:
-            by_id[person.id] = person
+            if person.id in access.athlete_ids_for(db, user) or not person.hidden_from_coaches:
+                by_id[person.id] = person
         if access.is_athlete(user):
             by_id[user.id] = user
         athletes = sorted(by_id.values(), key=lambda person: (person.name or "").lower())
-        teams = access.leads_teams(db, user)
+        teams = db.query(Group).filter(Group.gym_id == user.gym_id).order_by(Group.name.asc()).all()
     else:
         raise HTTPException(status_code=403, detail="Athlete accounts do not have coach tools.")
     codes = list_join_codes(db, user)
@@ -4804,7 +4863,8 @@ def gym_context(db: Session, user: User) -> dict:
 
 def assign_workout_to_athlete(db: Session, coach: User, athlete_id: int, title: str, scheduled_date: str, exercise_name: str, sets: int, reps: str, weight: str, notes: str):
     athlete = get_user(db, athlete_id)
-    access.assert_own_athlete(db, coach, athlete)
+    if not access.is_admin(coach) and not access.can_see_user(db, coach, athlete):
+        raise HTTPException(status_code=403, detail="You cannot program that athlete.")
     exercise = library.find_by_name(db, coach.gym_id, exercise_name)
     if not exercise:
         exercise = Exercise(name=exercise_name, category="Strength", gym_id=library.gym_for_new(coach, "Strength"))
@@ -5028,7 +5088,7 @@ def scope_assignments(db: Session, viewer: Optional[User], rows: List[WorkoutAss
             or (viewer.team_id and row.group_id == viewer.team_id)
             or (viewer.calendar_id and row.calendar_id == viewer.calendar_id)
         ]
-    ids = set(access.athlete_ids_for(db, viewer))
+    ids = set(access.shared_athlete_ids_for(db, viewer) if not access.is_admin(viewer) else access.athlete_ids_for(db, viewer))
     team_ids = {t.id for t in access.leads_teams(db, viewer)}
     if own_athlete:
         ids.add(viewer.id)
