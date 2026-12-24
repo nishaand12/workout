@@ -785,7 +785,7 @@ table.data tr:hover td { background: #fafafa; }
 .bp-bar { flex: 1; height: 4px; background: #2c2c2c; border-radius: 4px; overflow: hidden; }
 .bp-bar i { display: block; height: 100%; background: var(--red); }
 .bp-bar.hit i { background: var(--green); }
-.bp-hist { padding: 7px 6px; border-bottom: 1px solid #222; color: #ddd; }
+.bp-hist { display: block; width: 100%; text-align: left; background: none; border: 0; border-bottom: 1px solid #222; padding: 7px 6px; color: #ddd; cursor: pointer; }
 .bp-hist span { display: block; color: #777; font-size: 11px; }
 .bp-empty { color: #8d8d8d; padding: 16px 8px; text-align: center; }
 .bp-foot { padding: 10px 12px; border-top: 1px solid #262626; }

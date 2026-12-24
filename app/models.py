@@ -74,13 +74,23 @@ class User(Base):
     # A patient or client who opens their workouts from a link in an email, not with a password.
     # They are an athlete in every other way.
     link_sign_in = Column(Boolean, default=False, nullable=False)
-    # The last day (YYYY-MM-DD, in their coach's time zone) a workout reminder went to them.
-    reminded_on = Column(String(10), default="", nullable=False)
+    # The last reminder slot sent, "YYYY-MM-DD HH:MM" in their coach's time zone. A bare
+    # date is an older row: that person was already reminded that day.
+    reminded_on = Column(String(32), default="", nullable=False)
     # When their workout reminder goes out, set by their coach in Manage Users: "" follows the
     # coach's reminder settings, "HH:MM" is a time of their own (in the coach's time zone, and
     # sent whether or not the coach's general reminders are on), "off" is never.
     reminder_time = Column(String(5), default="", nullable=False)
+    # Hidden from other coaches in the gym. The athlete's own coach and every gym admin still see them.
+    hidden_from_coaches = Column(Boolean, default=False, nullable=False)
+    # When this person agreed we may contact them, or declined. Both empty means they have not been asked.
+    contact_consent_at = Column(DateTime, nullable=True)
+    contact_declined_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+    @property
+    def needs_contact_consent(self) -> bool:
+        return self.contact_consent_at is None and self.contact_declined_at is None
 
     gym = relationship("Gym", back_populates="users")
     team = relationship(
@@ -160,6 +170,8 @@ class Calendar(Base):
     gym_id = Column(Integer, ForeignKey("gyms.id", ondelete="CASCADE"), nullable=True, index=True)
     coach_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     name = Column(String(255), nullable=False, index=True)
+    # Hidden from other coaches in the gym. The coach who owns it and every gym admin still see it.
+    hidden_from_coaches = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     coach = relationship("User", foreign_keys=[coach_id])

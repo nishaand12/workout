@@ -227,6 +227,7 @@
 .modal .modal-foot { border-top-color: #3a3a3a; padding: 12px 0 0; flex-shrink: 0; }
 .modal .modal-foot .full { width: auto; margin: 0; padding: 8px 16px; }
 #app.light .modal .modal-foot { padding: 14px 22px; }
+#app.light .modal:not(.edit-modal) > label.edit-field { padding: 10px 22px 0; }
 #app.light .modal:not(.edit-modal) > .full { display: block; margin: 8px 22px 0; width: calc(100% - 44px); }
 #app.light .modal:not(.edit-modal) > .full:last-child { margin-bottom: 18px; }
 #app.light .modal:not(.edit-modal) > h3 + .full { margin-top: 16px; }

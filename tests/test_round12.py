@@ -231,12 +231,16 @@ class Round12Tests(_Helpers, unittest.TestCase):
     # ---- email: on unless turned off, for the athlete too --------------------------------
 
     def test_email_is_the_default_and_an_athlete_can_turn_their_reply_email_off(self):
-        self.assertTrue(all(notify.default_prefs()[kind]["email"] for kind in ("note", "questionnaire", "pr")))
-        self.assertEqual(notify.default_prefs()["reply"], {"email": True})
+        self.assertTrue(all(not notify.default_prefs()[kind]["email"] for kind in ("note", "questionnaire", "pr")))
+        self.assertEqual(notify.default_prefs()["reply"], {"email": False})
         ctx = self._setup(days=("2026-11-02",))
         workout = ctx["workouts"][0]
         self.client.post("/api/my/note", json={"workout_id": workout["id"], "note": "Hello"}, headers=ctx["ana_auth"])
         session = self._session(ctx["ana_auth"], workout)
+        self.client.post("/api/auth/contact-consent", json={"allowed": True}, headers=ctx["ana_auth"])
+        mine = self.client.get("/api/notifications/settings", headers=ctx["ana_auth"]).json()["prefs"]
+        mine["reply"]["email"] = True
+        self.client.put("/api/notifications/settings", json={"prefs": mine}, headers=ctx["ana_auth"])
         sent = []
         with mock.patch.multiple(settings, RESEND_API_KEY="key", NOTIFY_FROM_EMAIL="wourkout <n@example.com>"), \
                 mock.patch("app.notify.send_email", side_effect=lambda to, subject, text: sent.append((to, subject)) or True):

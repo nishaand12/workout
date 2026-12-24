@@ -568,8 +568,43 @@ function snapshot() {
   state.redo = [];
 }
 function noteHist(text) {
-  state.history.unshift({ t: new Date().toLocaleTimeString(), text });
+  state.history.unshift({ t: new Date().toLocaleTimeString(), text, calendars: JSON.stringify(state.calendars) });
   state.history = state.history.slice(0, HISTORY_ROWS);
+}
+function askHistoryRestore(index) {
+  const row = state.history[index];
+  if (!row || !row.calendars) return;
+  if (row.calendars === JSON.stringify(state.calendars)) {
+    toast("The calendar is already at that action");
+    return;
+  }
+  state.modal = {
+    type: "confirm",
+    title: "Discard later changes?",
+    body: "Changes made after \"" + row.text + "\" will be discarded.",
+    confirmLabel: "Discard and go back",
+    onConfirm: () => restoreHistory(index)
+  };
+  render();
+}
+function restoreHistory(index) {
+  const row = state.history[index];
+  if (!row || !row.calendars) return;
+  let restored;
+  try { restored = JSON.parse(row.calendars); } catch (err) { return; }
+  snapshot();
+  const before = state.calendars;
+  state.calendars = restored;
+  state.editor = null;
+  state.chainBox = null;
+  state.modal = null;
+  // Later rows are the changes being discarded, so they leave the list with the restore.
+  state.history = state.history.slice(index);
+  const days = Array.from(new Set(markCalendarDiff(before, restored)));
+  const where = !days.length ? "" : days.length <= 3 ? " on " + days.map(fmtDayShort).join(", ") : " on " + days.length + " days";
+  noteHist("Went back to an earlier change" + where);
+  toast("Later changes discarded");
+  render();
 }
 function toast(msg) {
   state.toast = msg;
@@ -973,6 +1008,12 @@ function render() {
     root.className = "light";
     drawPage.page = "";
     root.innerHTML = renderCodeGate() + (state.toast ? `<div class="toast">${esc(state.toast)}</div>` : "") + modalHtml();
+    return;
+  }
+  if (state.auth.user && state.auth.user.needs_contact_consent) {
+    root.className = "light";
+    drawPage.page = "";
+    root.innerHTML = renderContactGate() + (state.toast ? `<div class="toast">${esc(state.toast)}</div>` : "") + modalHtml();
     return;
   }
   const light = state.view !== "build" && state.view !== "mine";
@@ -2263,6 +2304,7 @@ function syncFromGymContext() {
       calendar_id: u.calendar_id || null,
       linkSignIn: !!u.link_sign_in,
       reminderTime: u.reminder_time || "",
+      hiddenFromCoaches: !!u.hidden_from_coaches,
       role: "athlete"
     });
     if (!state.calendars[id]) state.calendars[id] = {};
@@ -3015,7 +3057,7 @@ function prsPanelHtml() {
     <div class="bp-foot"><button type="button" class="ghost" onclick="goTool('goals')">Open Goals &amp; PRs →</button></div>`;
 }
 function historyPanelHtml() {
-  const rows = state.history.map((h) => `<div class="bp-hist"><span>${esc(h.t)}</span>${esc(h.text)}</div>`).join("");
+  const rows = state.history.map((h, i) => `<button type="button" class="bp-hist" onclick="askHistoryRestore(${i})"><span>${esc(h.t)}</span>${esc(h.text)}</button>`).join("");
   const redos = (state.redo || []).length;
   return `<div class="bp-tools"><button type="button" class="ghost" ${state.undo.length ? "" : "disabled"} onclick="undo()">↺ Undo last change</button>
       <button type="button" class="ghost" ${redos ? "" : "disabled"} onclick="redo()">↻ Redo</button>
@@ -3914,6 +3956,8 @@ function buildAthletes() {
         name: c.name,
         email: only ? (only.email || "") : "",
         calendarId: c.id,
+        hiddenFromCoaches: !!c.hidden_from_coaches,
+        coachId: c.coach_id,
         isCalendar: true,
         athleteIds: ids,
         athleteNames: (c.athlete_names || []).slice(),
@@ -9110,7 +9154,7 @@ function usersView() {
         <td class="row-actions">${r.role === "athlete" && r.serverId && ctx && r.email && !/\.wourkout\.app$/i.test(r.email) ? `<button class="btn btn-ghost btn-sm" type="button" title="Email ${esc(r.email)} a link to set a password and sign in" onclick="sendAthleteInvite(${r.serverId})">Send invite</button>` : ""}${r.role === "athlete" && r.serverId && ctx ? `<button class="btn btn-ghost btn-sm" type="button" title="A link that opens their workouts with no password. It works for 72 hours." onclick="openProgramLink(${r.serverId})">Send program link</button>` : ""}<button class="btn btn-ghost btn-sm" type="button" onclick="editUser('${r.id}')">Edit</button><button class="btn btn-ghost btn-sm btn-danger" type="button" onclick="removeUser('${r.id}')">Remove</button></td>
       </tr>`;
     }).join("");
-    main = `${uiHead("", coaches ? "Coaches" : "Athletes", coaches ? "Coaches in this gym." : "Athletes on teams you lead, plus anyone without a group.", "")}
+    main = `${uiHead("", coaches ? "Coaches" : "Athletes", coaches ? "Coaches in this gym." : "Athletes in this gym, unless another coach has hidden them.", "")}
       <section class="ui-card">
         ${uiCardHead("Add " + (selectedRole === "coach" ? "a coach" : "an athlete"))}
         <form class="ui-card-body ui-form-row" onsubmit="addUserRecord(event); return false;">
@@ -10093,6 +10137,21 @@ function calendarChoices() {
   calendars.forEach((c) => { counts[c.name] = (counts[c.name] || 0) + 1; });
   return calendars.map((c) => ({ id: c.id, label: counts[c.name] > 1 ? c.name + " (#" + c.id + ")" : c.name }));
 }
+function signedInAdmin() {
+  const user = state.auth && state.auth.user;
+  return !!(user && ((user.roles || []).indexOf("admin") >= 0 || user.role === "admin" || state.role === "admin"));
+}
+function canHideAthlete(row) {
+  if (signedInAdmin()) return true;
+  const me = state.auth && state.auth.user;
+  const team = ((state.gymContext && state.gymContext.teams) || []).find((t) => t.id === row.team_id);
+  return !!(me && team && team.coach_id === me.id);
+}
+function canOwnCalendar(row) {
+  if (signedInAdmin()) return true;
+  const me = state.auth && state.auth.user;
+  return !!(me && row && row.coachId === me.id);
+}
 function editUser(id) {
   const row = state.coaches.concat(state.athletes).find((r) => r.id === id);
   if (!row) return;
@@ -10120,6 +10179,14 @@ function editUser(id) {
       key: "reminder_time", label: "Their own time", type: "time", value: own ? row.reminderTime : "",
       hint: "Used when the reminder is set to their own time. Reminders are checked every 15 minutes."
     });
+    if (canHideAthlete(row)) {
+      fields.push({
+        key: "hidden", label: "Other coaches",
+        value: row.hiddenFromCoaches ? "Hidden from other coaches" : "Shared with coaches in this gym",
+        options: ["Shared with coaches in this gym", "Hidden from other coaches"],
+        hint: "A gym admin still sees a hidden athlete."
+      });
+    }
   }
   openEdit({
     title: "Edit user",
@@ -10411,6 +10478,15 @@ async function saveUserEdit(row, values) {
         const saved = await api("PUT", "/api/gym/athletes/" + row.serverId + "/reminder", { time: reminder, tz: deviceTimeZone() });
         row.reminderTime = (saved && saved.reminder_time) || "";
       } catch (err) { toast(err.message || "Could not save the reminder time"); console.error(err); return; }
+    }
+    if (values.hidden) {
+      const hidden = values.hidden === "Hidden from other coaches";
+      if (hidden !== !!row.hiddenFromCoaches) {
+        try {
+          const saved = await api("PUT", "/api/gym/athletes/" + row.serverId + "/sharing", { hidden_from_coaches: hidden });
+          row.hiddenFromCoaches = !!(saved && saved.hidden_from_coaches);
+        } catch (err) { toast(err.message || "Could not change who sees this athlete"); console.error(err); return; }
+      }
     }
   }
   if (calendarChanged) {
@@ -11282,7 +11358,7 @@ function questionEditorHtml(m) {
     <h3>${m.questionId ? "Edit question" : "New question"}</h3>
     <div class="sub">${esc(about)}</div>
     <label class="edit-field"><span>Question</span><input class="field" data-focus="question-text" maxlength="500" placeholder="How did you sleep last night?" value="${esc(m.text || "")}" oninput="state.modal.text=this.value" onkeydown="if(event.key==='Enter'){event.preventDefault();saveQuestion()}"></label>
-    <label class="edit-field"><span>Note under the question (optional)</span><input class="field" data-focus="question-note" maxlength="500" placeholder="Count naps too" value="${esc(m.note || "")}" oninput="state.modal.note=this.value"></label>
+    <label class="edit-field"><span>Note under the question (optional)</span><input class="field" data-focus="question-note" maxlength="500" placeholder="Optional detail for the athlete" value="${esc(m.note || "")}" oninput="state.modal.note=this.value"></label>
     <label class="edit-field"><span>Answer</span><select class="field" aria-label="Answer type" onchange="state.modal.answer_type=this.value;render()">${ANSWER_TYPES.map(([value, label]) => `<option value="${value}" ${m.answer_type === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
     ${scale}${required}
     ${m.prefsReady ? `<div class="edit-field q-flag-field"><span>⚑ Red flag</span><div class="q-flag">${notifFlagControl({ id: m.questionId || 0, text: m.text || "this question", answer_type: m.answer_type, scale_min: range[0], scale_max: range[1] }, flagFitsAnswer((m.flags || {})[m.questionId || 0], m.answer_type) ? m.flags[m.questionId || 0] : null)}</div>
@@ -12060,7 +12136,7 @@ function calendarsView() {
       <td><span class="ui-person">${uiAvatar(a.name)}<span class="who"><b>${esc(a.name)}</b>${a.email ? `<small>${esc(a.email)}</small>` : ""}</span></span></td>
       <td>${a.athleteNames.length ? a.athleteNames.map((n) => `<span class="ui-badge blue">${esc(n)}</span>`).join(" ") : `<span class="ui-badge amber"><span class="ui-dot"></span>Nobody yet</span>`}</td>
       <td class="num">${programmedDayCount(a)}</td>
-      <td class="row-actions"><button class="btn btn-ghost btn-sm" type="button" onclick="editCalendar('${a.id}')">Edit</button><button class="btn btn-ghost btn-sm" type="button" onclick="openRecurring('${a.id}')">Questionnaires${calendarRepeats(a.calendarId).length ? ` (${calendarRepeats(a.calendarId).length})` : ""}</button><button class="btn btn-ghost btn-sm btn-danger" type="button" onclick="askDeleteCalendar('${a.id}')">Delete</button><button class="btn btn-secondary btn-sm" type="button" onclick="switchAthlete('${esc(a.id)}');state.view='build';render()">Open calendar</button></td>
+      <td class="row-actions"><button class="btn btn-ghost btn-sm" type="button" onclick="editCalendar('${a.id}')">Edit</button>${canOwnCalendar(a) ? `<button class="btn btn-ghost btn-sm" type="button" onclick="toggleCalendarHidden(${a.calendarId})">${a.hiddenFromCoaches ? "Show to coaches" : "Hide from coaches"}</button>` : ""}<button class="btn btn-ghost btn-sm" type="button" onclick="openRecurring('${a.id}')">Questionnaires${calendarRepeats(a.calendarId).length ? ` (${calendarRepeats(a.calendarId).length})` : ""}</button>${canOwnCalendar(a) ? `<button class="btn btn-ghost btn-sm btn-danger" type="button" onclick="askDeleteCalendar('${a.id}')">Delete</button>` : ""}<button class="btn btn-secondary btn-sm" type="button" onclick="switchAthlete('${esc(a.id)}');state.view='build';render()">Open calendar</button></td>
     </tr>`).join("");
   return uiPage(`
     ${uiHead("Coach tools", "Calendars", "Every calendar you program. An athlete follows one calendar at a time and sees it live.", "")}
@@ -14007,6 +14083,10 @@ function modalHtml() {
   if (m.type === "editor-name") {
     return `<div class="modal-back"><div class="modal" onclick="event.stopPropagation()"><h3>Name this exercise</h3><input class="field" data-focus="editor-name" aria-label="Exercise name" value="${esc(m.name || "")}" oninput="state.modal.name=this.value"><button class="full save" type="button" onclick="acceptEditorName()">Save</button><button class="full" type="button" onclick="dismissEditorName()">Cancel</button></div></div>`;
   }
+  if (m.type === "remove-coach") {
+    const coaches = ((state.gymContext && state.gymContext.coaches) || []).filter((c) => c.id !== m.coachId);
+    return `<div class="modal-back" onclick="state.modal=null;render()"><div class="modal" onclick="event.stopPropagation()"><h3>Remove this coach?</h3><div class="sub">Their athletes and calendars move to the coach you pick. A gym admin can still see anything a coach has hidden.</div><label class="edit-field"><span>Move their work to</span><select class="field" onchange="state.modal.transferTo=Number(this.value)">${coaches.map((c) => `<option value="${c.id}" ${c.id === m.transferTo ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></label><button class="full red" type="button" onclick="removeCoach(${m.coachId}, state.modal.transferTo)">Remove and transfer</button><button class="full" type="button" onclick="state.modal=null;render()">Cancel</button></div></div>`;
+  }
   if (m.type === "confirm") {
     return `<div class="modal-back" onclick="state.modal=(state.modal&&state.modal.parent)||null;render()"><div class="modal" onclick="event.stopPropagation()"><h3>${esc(m.title)}</h3>${m.body ? `<div class="sub">${esc(m.body)}</div>` : ""}<button class="full red" type="button" onclick="state.modal.onConfirm()">${esc(m.confirmLabel || "Confirm")}</button><button class="full" type="button" onclick="state.modal=(state.modal&&state.modal.parent)||null;render()">Cancel</button></div></div>`;
   }
@@ -14192,6 +14272,13 @@ window.shiftWeek = shiftWeek;
 window.loadEarlierWeeks = loadEarlierWeeks;
 window.jumpToday = jumpToday;
 window.undo = undo;
+window.askHistoryRestore = askHistoryRestore;
+window.restoreHistory = restoreHistory;
+window.answerContactConsent = answerContactConsent;
+window.setReminderTime = setReminderTime;
+window.addReminderTime = addReminderTime;
+window.removeReminderTime = removeReminderTime;
+window.toggleCalendarHidden = toggleCalendarHidden;
 window.redo = redo;
 window.tryPicture = tryPicture;
 window.setGymFeature = setGymFeature;
@@ -14325,7 +14412,7 @@ function adminView() {
       <td class="row-actions"><button class="btn btn-ghost btn-sm btn-danger" type="button" onclick="removeCoach(${c.id})">Remove</button></td>
     </tr>`).join("");
   return `<section class="stage ui-page" id="admin-coaches"><div class="ui-wrap">
-    ${uiHead("Admin", "Coaches in " + esc(ctx.gym_name || "this gym"), "Add and remove coaches. A coach who still leads a team or has an athlete cannot be removed.", "")}
+    ${uiHead("Admin", "Coaches in " + esc(ctx.gym_name || "this gym"), "Add and remove coaches. Removing a coach moves their athletes and calendars to another coach.", "")}
     ${state.roleError ? `<div class="ui-banner warn">${esc(state.roleError)}</div>` : ""}
     <div class="ui-grid side">
       <div class="ui-stack">
@@ -14467,7 +14554,7 @@ function squadView() {
     : `<tr><td colspan="5"><div class="ui-empty"><b>No athletes yet</b>Share a team join code, or upload athletes in Manage Users.</div></td></tr>`;
   const unassigned = athletes.filter((a) => !a.team_id).length;
   return `<section class="stage ui-page" id="coach-assign"><div class="ui-wrap">
-    ${uiHead("Coach", "Athletes", `${athletes.length} athlete${athletes.length === 1 ? "" : "s"} on ${esc(teams)}${unassigned ? ` · ${unassigned} without a group` : ""}. Other coaches' athletes stay hidden.`,
+    ${uiHead("Coach", "Athletes", `${athletes.length} athlete${athletes.length === 1 ? "" : "s"} on ${esc(teams)}${unassigned ? ` · ${unassigned} without a group` : ""}. Coaches in this gym share athletes unless one is hidden.`,
       `<button class="btn btn-secondary" type="button" onclick="goTool('users');state.userTab='groups';render()">Groups &amp; join codes</button>
        <button class="btn btn-primary" type="button" onclick="openAthleteInBuild()">Build a workout</button>`)}
     ${state.assignResult ? `<div class="ui-banner ok">${esc(state.assignResult)}</div>` : ""}
@@ -14528,6 +14615,32 @@ function openAthleteInBuild() {
   render();
 }
 
+function renderContactGate() {
+  const err = state.auth.error ? `<div class="auth-error-banner">${esc(state.auth.error)}</div>` : "";
+  return `<div class="auth-gate"><div class="auth-card">
+    <h2>Can we contact you?</h2>
+    <p>wourkout can email you about workouts, replies, and reminders. We keep the date and time of your answer. Email notifications stay off until you turn them on in Notification settings.</p>
+    <p>Sign-in links, invites, and invoices your gym sends are separate from those notifications.</p>
+    ${err}
+    <button class="auth-submit-btn" type="button" onclick="answerContactConsent(true)">Yes, you may contact me</button>
+    <button class="auth-submit-btn" type="button" onclick="answerContactConsent(false)">No, do not contact me</button>
+  </div></div>`;
+}
+async function answerContactConsent(allowed) {
+  state.auth.error = "";
+  try {
+    const user = await api("POST", "/api/auth/contact-consent", { allowed: !!allowed });
+    state.auth.user = user;
+    land(user);
+    if (state.role === "athlete") {
+      await loadMySchedule();
+      await loadOwnJournal();
+    } else await loadGymContext();
+  } catch (err) {
+    state.auth.error = err.message || "Could not save that answer";
+  }
+  render();
+}
 function renderCodeGate() {
   const err = state.auth.error ? `<div class="auth-error-banner">${esc(state.auth.error)}</div>` : "";
   const user = state.auth.user;
@@ -14583,15 +14696,35 @@ async function addCoach(e) {
   }
   render();
 }
-async function removeCoach(id) {
+async function removeCoach(id, transferTo) {
   state.roleError = "";
+  const coaches = ((state.gymContext && state.gymContext.coaches) || []).filter((c) => c.id !== id);
+  if (!transferTo && coaches.length) {
+    state.modal = { type: "remove-coach", coachId: id, transferTo: coaches[0].id };
+    render();
+    return;
+  }
   try {
-    await api("DELETE", "/api/gym/coaches/" + id);
+    const query = transferTo ? "?transfer_to=" + encodeURIComponent(transferTo) : "";
+    await api("DELETE", "/api/gym/coaches/" + id + query);
+    state.modal = null;
     await loadGymContext();
     toast("Coach removed");
   } catch (err) {
     state.roleError = err.message || "Could not remove that coach";
     toast("Removal blocked");
+  }
+  render();
+}
+async function toggleCalendarHidden(calendarId) {
+  const calendar = ((state.gymContext && state.gymContext.calendars) || []).find((c) => c.id === calendarId);
+  if (!calendar) return;
+  try {
+    await api("PUT", "/api/calendars/" + calendarId + "/sharing", { hidden_from_coaches: !calendar.hidden_from_coaches });
+    await loadGymContext();
+    toast(calendar.hidden_from_coaches ? "Calendar shared with coaches" : "Calendar hidden from other coaches");
+  } catch (err) {
+    toast(err.message || "Could not change who sees this calendar");
   }
   render();
 }
@@ -16008,6 +16141,32 @@ function deviceTimeZone() {
   try { return Intl.DateTimeFormat().resolvedOptions().timeZone || FALLBACK_TIME_ZONE; } catch (err) { return FALLBACK_TIME_ZONE; }
 }
 // Turning reminders on sets their clock to where the coach is.
+function reminderTimes() {
+  const rem = state.modal && state.modal.prefs && state.modal.prefs.reminder;
+  if (!rem) return ["09:00"];
+  if (!Array.isArray(rem.times) || !rem.times.length) rem.times = [rem.time || "09:00"];
+  return rem.times;
+}
+function setReminderTime(index, value) {
+  const times = reminderTimes().slice();
+  times[index] = value;
+  state.modal.prefs.reminder.times = times;
+  state.modal.prefs.reminder.time = times[0];
+  render();
+}
+function addReminderTime() {
+  const times = reminderTimes().slice();
+  if (times.length >= 6) return;
+  times.push("14:00");
+  state.modal.prefs.reminder.times = times;
+  render();
+}
+function removeReminderTime(index) {
+  const times = reminderTimes().filter((_, i) => i !== index);
+  state.modal.prefs.reminder.times = times.length ? times : ["09:00"];
+  state.modal.prefs.reminder.time = state.modal.prefs.reminder.times[0];
+  render();
+}
 function setReminderOn(on) {
   const m = state.modal;
   if (!m || m.type !== "notif-settings" || !m.prefs) return;
@@ -16169,7 +16328,8 @@ function notificationSettingsHtml(m) {
     </section>`;
   }).join("");
   // Workout reminders: an email to the coach's athletes on each day that has a workout.
-  const rem = m.prefs.reminder || { on: false, time: "09:00", tz: deviceTimeZone(), scope: "all", athlete_ids: [], group_ids: [] };
+  const rem = m.prefs.reminder || { on: false, time: "09:00", times: ["09:00"], tz: deviceTimeZone(), scope: "all", athlete_ids: [], group_ids: [] };
+  const remTimes = (rem.times && rem.times.length ? rem.times : [rem.time || "09:00"]);
   const remSome = rem.scope === "some";
   const remNobody = remSome && !rem.group_ids.length && !rem.athlete_ids.length;
   const here = deviceTimeZone();
@@ -16183,29 +16343,30 @@ function notificationSettingsHtml(m) {
         ${check(rem.on, "setReminderOn(this.checked)", "Send reminders")}
       </div>
       ${rem.on ? `<div class="ns-row"><span class="ns-label">Send at</span>
-          <input type="time" class="ns-time" step="900" aria-label="Time of day reminders are sent" value="${esc(rem.time || "09:00")}" onchange="setNotifPref('reminder','time',this.value||'09:00')">
           <span class="ns-hint ns-inline">${esc(String(rem.tz || here).replace(/_/g, " "))} time${rem.tz && rem.tz !== here ? ` <button type="button" class="auth-link" onclick="setNotifPref('reminder','tz',deviceTimeZone())">Use ${esc(here.replace(/_/g, " "))}</button>` : ""}</span>
         </div>
+        ${remTimes.map((clock, i) => `<div class="ns-row"><input type="time" class="ns-time" step="900" aria-label="Reminder time ${i + 1}" value="${esc(clock)}" onchange="setReminderTime(${i}, this.value||'09:00')">${remTimes.length > 1 ? `<button type="button" class="auth-link" onclick="removeReminderTime(${i})">Remove</button>` : ""}</div>`).join("")}
+        ${remTimes.length < 6 ? `<div class="ns-row"><button type="button" class="auth-link" onclick="addReminderTime()">Add another time</button></div>` : ""}
         <div class="ns-row"><span class="ns-label">To</span>
           <label class="ns-radio"><input type="radio" name="ns-scope-reminder" ${remSome ? "" : "checked"} onchange="setNotifPref('reminder','scope','all')"> All my athletes</label>
           <label class="ns-radio"><input type="radio" name="ns-scope-reminder" ${remSome ? "checked" : ""} onchange="setNotifPref('reminder','scope','some')"> Only the groups and athletes I pick</label>
         </div>${remPick}
-        <p class="ns-hint">Each person gets at most one a day, and every reminder has a link to stop them. To give one athlete a different time, or none, use Edit beside their name in Manage Users.${m.remindersReady ? "" : " Reminders are not being sent yet: the server's reminder schedule is not set up."}</p>` : ""}
+        <p class="ns-hint">A reminder goes out at each time, unless that person has already finished the day's workout. Every reminder has a link to stop them. To give one athlete a different time, or none, use Edit beside their name in Manage Users.${m.remindersReady ? "" : " Reminders are not being sent yet: the server's reminder schedule is not set up."}</p>` : ""}
     </section>`;
   const emailNote = !m.emailReady
     ? `<div class="ns-banner">Email is not set up on the server yet, so nothing is emailed. Notifications still show in the app.</div>`
     : (m.email ? `<div class="ns-banner ok">Emails go to ${esc(m.email)}.</div>` : `<div class="ns-banner">Your account has no real email address, so nothing can be emailed to you.</div>`);
   // As an athlete there is one thing to be told about: a reply from the coach.
-  const reply = m.prefs.reply || { email: true };
+  const reply = m.prefs.reply || { email: false };
   const athleteSide = state.role === "athlete";
-  const reminders = m.prefs.reminders || { email: true };
+  const reminders = m.prefs.reminders || { email: false };
   const mine = `<section class="ns-kind">
       <div class="ns-kind-h"><div><b>Replies from your coach</b><p>Your coach answers your feedback or a message. It always shows under the bell.</p></div></div>
-      <div class="ns-row">${check(reply.email !== false, "state.modal.prefs.reply={email:this.checked};render()", "Also email me")}</div>
+      <div class="ns-row">${check(reply.email === true, "state.modal.prefs.reply={email:this.checked};render()", "Also email me")}</div>
     </section>
     <section class="ns-kind">
       <div class="ns-kind-h"><div><b>Workout reminders</b><p>If your coach sends reminders, you get an email on each day that has a workout.</p></div></div>
-      <div class="ns-row">${check(reminders.email !== false, "state.modal.prefs.reminders={email:this.checked};render()", "Email me reminders")}</div>
+      <div class="ns-row">${check(reminders.email === true, "state.modal.prefs.reminders={email:this.checked};render()", "Email me reminders")}</div>
     </section>`;
   return `<div class="modal-back"><div class="modal ns-modal" role="dialog" aria-label="Notification settings" onclick="event.stopPropagation()">
     <h3>Notification settings</h3>
