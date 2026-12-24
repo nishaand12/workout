@@ -148,7 +148,7 @@ const D = "2027-05-03";
     { name: "Zercher carry", known: false, said: "zercher carry", sets: "3", reps: "", load: "", rest: "", time: "", distance: "20 m", intensity: "", intensity_kind: "", tempo: "", note: "" }
   ] });
   await lib.readQuickAdd();
-  assert.deepEqual(plain(calls[calls.length - 1].body), { text: state.modal.text });
+  assert.equal(calls[calls.length - 1].body.text, state.modal.text);
   assert.deepEqual(day.items.map((it) => it.name), ["Bridge"], "reading adds nothing");
   html = lib.modalHtml();
   assert.ok(html.includes("5 x 5 · load 100 · RPE 8 · rest 90s"), html);

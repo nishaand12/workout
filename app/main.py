@@ -58,7 +58,7 @@ from app import quick_add
 from app import teambuildr
 from app import invoices
 from app.schemas import InvoiceSettingsWrite, InvoicePlanWrite, InvoiceSendWrite, InvoiceStatusWrite
-from app.schemas import HandoutDescription, HandoutDescriptions, HandoutDescriptionWrite, HandoutDraft, GymFeatures, GymFeaturesWrite, QuickAddAsk, QuickAddAnswer
+from app.schemas import HandoutDescription, HandoutDescriptions, HandoutDescriptionWrite, HandoutDraft, GymFeatures, GymFeaturesWrite, QuickAddAsk, QuickAddAnswer, DayProgress
 from app.schemas import GymBrand, GymBrandWrite, AthleteReminderUpdate, LinkSignIn, ProgramLinkRequest, ProgramLinkResponse, SavedProgramWrite, SavedProgramUpdate, SavedProgramResponse
 from app.schemas import RecurringWrite, RecurringResponse
 from app.schemas import ExerciseNoteWrite, SessionMessageWrite, NotificationsRead, NotificationSettingsWrite, QuestionFlagWrite, QuestionnaireNotifyWrite
@@ -231,10 +231,12 @@ def ensure_schema_migrations():
             ("intensity_value", "VARCHAR(20) DEFAULT ''"),
             ("default_stations", "TEXT DEFAULT ''"),
             ("completion_only", "BOOLEAN DEFAULT FALSE"),
-            # Who added it: only they, or the app owner, rename it or change its category.
+            # Who added it.
             ("created_by", "INTEGER REFERENCES users(id) ON DELETE SET NULL"),
             # The one gym that has it. Empty means the shared list.
             ("gym_id", "INTEGER REFERENCES gyms(id) ON DELETE CASCADE"),
+            # The shared exercise a gym's own version stands in for.
+            ("replaces_id", "INTEGER REFERENCES exercises(id) ON DELETE SET NULL"),
         )
         added_sets = "default_sets" not in ecols
         for name, ddl in exercise_additions:
@@ -252,6 +254,7 @@ def ensure_schema_migrations():
         statements.append("CREATE UNIQUE INDEX IF NOT EXISTS uq_exercises_shared_name ON exercises (name) WHERE gym_id IS NULL")
         statements.append("CREATE UNIQUE INDEX IF NOT EXISTS uq_exercises_gym_name ON exercises (gym_id, name)")
         statements.append("CREATE INDEX IF NOT EXISTS ix_exercises_gym_id ON exercises (gym_id)")
+        statements.append("CREATE INDEX IF NOT EXISTS ix_exercises_replaces_id ON exercises (replaces_id)")
         constraints = {c["name"] for c in inspector.get_unique_constraints("exercises") if c["column_names"] == ["name"] and c["name"]}
         for name in constraints:
             statements.append(f'ALTER TABLE exercises DROP CONSTRAINT IF EXISTS "{name}"')
@@ -1673,7 +1676,7 @@ def get_gym_context(db: Session = Depends(get_db), current_user: crud.User = Dep
 @app.post("/api/build/quick-add", response_model=QuickAddAnswer)
 def quick_add_exercises(body: QuickAddAsk, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
     """What a coach said or typed, as a change plan for a day. Nothing is saved."""
-    return quick_add.understand(db, current_user, body.text)
+    return quick_add.understand(db, current_user, body)
 
 @app.get("/api/handouts/descriptions", response_model=HandoutDescriptions)
 def handout_descriptions(db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
@@ -2066,6 +2069,16 @@ def my_schedule(
     current_user: crud.User = Depends(require_auth),
 ):
     return crud.schedule_for_athlete(db, current_user, start=start, end=end, with_workouts=workouts)
+
+@app.get("/api/athletes/{user_id}/progress", response_model=List[DayProgress])
+def athlete_progress(
+    user_id: int,
+    start: str = Query(..., pattern=DATE_PATTERN, description="First day, YYYY-MM-DD"),
+    end: str = Query(..., pattern=DATE_PATTERN, description="Last day, YYYY-MM-DD"),
+    db: Session = Depends(get_db),
+    current_user: crud.User = Depends(require_auth),
+):
+    return crud.athlete_progress(db, current_user, user_id, start, end)
 
 @app.post("/api/my/note", response_model=ScheduleItem)
 def my_note(body: AthleteNoteRequest, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):

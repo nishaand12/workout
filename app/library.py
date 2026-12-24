@@ -6,8 +6,9 @@ value is worked out on its own: the coach's own value, else their gym's (set by 
 the shared list's. So a coach who changes only reps keeps following the gym's rest, and an admin's
 later change to rest still reaches them.
 
-The name and the category live only on the shared row. The coach who added the exercise, or the
-app owner (SUPER_ADMIN_EMAILS), changes them.
+Every coach can rename any exercise or change its category. The coach who added a shared one, or the
+app owner (SUPER_ADMIN_EMAILS), changes the shared row itself. For any other coach the change stays
+in their gym: the gym gets its own version, which takes the shared one's place there (gym_version).
 
 Chains belong to a gym. Its coaches all use them. The coach who made a chain and the gym's admins
 change it; anyone else can save a copy under a new name.
@@ -15,19 +16,23 @@ change it; anyone else can save a copy under a new name.
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from fastapi import HTTPException
-from sqlalchemy import func, or_
-from sqlalchemy.orm import Session, object_session
+from sqlalchemy import and_, func, or_, select
+from sqlalchemy.orm import Session, aliased, object_session
 
 from app import access
 from app.config import settings
 from app.models import (
     CoachExerciseDefault,
     CoachHiddenChain,
+    CoachHiddenExercise,
     Exercise,
     ExerciseChain,
     ExerciseChainMember,
+    ExerciseDescription,
+    ExerciseNote,
     Gym,
     GymExerciseDefault,
+    PersonalRecord,
     User,
     Workout,
     WorkoutExercise,
@@ -74,18 +79,26 @@ def require_library_coach(user: User) -> None:
 
 
 def can_edit_identity(user: Optional[User], exercise: Exercise) -> bool:
-    """The name and category: the coach who added the exercise, or the app owner. One that is a
-    gym's own also takes its admins, and any of its coaches when nobody is down as adding it."""
+    """The name and category: any coach, for any exercise in their library. A questionnaire is
+    changed by whoever made it, its gym's admins, or any coach when nobody is down as making it."""
     if not user:
         return False
-    mine = exercise.created_by is not None and exercise.created_by == user.id
-    if exercise.gym_id is not None:
-        if exercise.gym_id != user.gym_id:
-            return False
+    if exercise.gym_id is not None and exercise.gym_id != user.gym_id:
+        return False
+    if is_questionnaire(exercise.category):
+        mine = exercise.created_by is not None and exercise.created_by == user.id
+        if exercise.gym_id is None:
+            return is_super_admin(user) or (mine and settings.SHARED_LIBRARY_OPEN)
         return mine or access.is_admin(user) or (exercise.created_by is None and _staff(user))
-    if is_super_admin(user):
-        return True
-    return mine and settings.SHARED_LIBRARY_OPEN
+    return is_super_admin(user) or bool(user.gym_id and _staff(user))
+
+
+def edits_shared_row(user: User, exercise: Exercise) -> bool:
+    """Whether a rename by this person changes the shared row, for every gym."""
+    if exercise.gym_id is not None:
+        return False
+    mine = exercise.created_by is not None and exercise.created_by == user.id
+    return is_super_admin(user) or (mine and settings.SHARED_LIBRARY_OPEN)
 
 
 # --------------------------------------------------------------------------- whose library it is in
@@ -95,21 +108,76 @@ def is_questionnaire(category: Optional[str]) -> bool:
 
 
 def visible_to(gym_id: Optional[int]):
-    """The rows a gym's library holds: the shared list and its own."""
+    """The rows a gym's library holds: its own, and the shared list less any its own stand in for."""
     if not gym_id:
         return Exercise.gym_id.is_(None)
-    return or_(Exercise.gym_id.is_(None), Exercise.gym_id == gym_id)
+    own = aliased(Exercise)
+    replaced = select(own.replaces_id).where(own.gym_id == gym_id, own.replaces_id.isnot(None))
+    return or_(Exercise.gym_id == gym_id, and_(Exercise.gym_id.is_(None), Exercise.id.notin_(replaced)))
 
 
-def gym_for_new(user: Optional[User], category: Optional[str]) -> Optional[int]:
+def gym_for_new(db: Session, user: Optional[User], category: Optional[str], name: str) -> Optional[int]:
     """Where a new entry goes: a gym's id, or None for the shared list."""
     if user is None:
         return None
     if is_questionnaire(category):
         return user.gym_id
     if settings.SHARED_LIBRARY_OPEN or is_super_admin(user):
+        # The shared list may still hold this name, when the gym renamed its version of that one.
+        if user.gym_id and find_by_name(db, None, name) is not None:
+            return user.gym_id
         return None
     return user.gym_id
+
+
+def own_version(db: Session, gym_id: Optional[int], exercise_id: int) -> Optional[Exercise]:
+    """The gym's own version of a shared exercise, if it has one."""
+    if not gym_id:
+        return None
+    return db.query(Exercise).filter(Exercise.gym_id == gym_id, Exercise.replaces_id == exercise_id).order_by(Exercise.id).first()
+
+
+def gym_version(db: Session, user: User, exercise: Exercise, name: str, category: str) -> Exercise:
+    """Give this gym its own version of a shared exercise, under the name and category given.
+
+    Everything the gym has on the shared one moves to it: days, records, notes, chains, defaults,
+    hidden marks and handout descriptions. So its history stays in one place, and no other gym
+    sees any change. The caller commits.
+    """
+    # One at a time per gym, so two coaches renaming the same exercise do not make two versions.
+    db.query(Gym.id).filter(Gym.id == user.gym_id).with_for_update().first()
+    made = own_version(db, user.gym_id, exercise.id)
+    if made is not None:
+        made.name, made.category = name, category
+        return made
+    copied = {column.name: getattr(exercise, column.name) for column in Exercise.__table__.columns
+              if column.name not in ("id", "name", "category", "gym_id", "replaces_id", "created_by", "created_at")}
+    made = Exercise(**copied, name=name, category=category, gym_id=user.gym_id, replaces_id=exercise.id, created_by=user.id)
+    db.add(made)
+    db.flush()
+    people = select(User.id).where(User.gym_id == user.gym_id)
+    # A workout from before workouts carried a gym belongs to the gym of the coach who made it.
+    workouts = select(Workout.id).where(or_(
+        Workout.gym_id == user.gym_id,
+        and_(Workout.gym_id.is_(None), Workout.created_by_coach_id.in_(people)),
+    ))
+    chains = select(ExerciseChain.id).where(ExerciseChain.gym_id == user.gym_id)
+    for model, scope in (
+        (WorkoutExercise, WorkoutExercise.workout_id.in_(workouts)),
+        (ExerciseNote, ExerciseNote.user_id.in_(people)),
+        (PersonalRecord, PersonalRecord.user_id.in_(people)),
+        (ExerciseChainMember, ExerciseChainMember.chain_id.in_(chains)),
+        (GymExerciseDefault, GymExerciseDefault.gym_id == user.gym_id),
+        (CoachExerciseDefault, CoachExerciseDefault.user_id.in_(people)),
+        (CoachHiddenExercise, CoachHiddenExercise.user_id.in_(people)),
+        (ExerciseDescription, ExerciseDescription.gym_id == user.gym_id),
+    ):
+        db.query(model).filter(model.exercise_id == exercise.id, scope).update(
+            {model.exercise_id: made.id}, synchronize_session=False)
+    # Rows read before the move still hold the old id.
+    db.expire_all()
+    _forget_videos(db)
+    return made
 
 
 def find_by_name(db: Session, gym_id: Optional[int], name: str, ignore_id: Optional[int] = None) -> Optional[Exercise]:
@@ -121,19 +189,26 @@ def find_by_name(db: Session, gym_id: Optional[int], name: str, ignore_id: Optio
 
 
 def find_visible(db: Session, user: User, exercise_id: int) -> Optional[Exercise]:
-    """An entry by id, or None when it is another gym's."""
-    return db.query(Exercise).filter(Exercise.id == exercise_id, visible_to(user.gym_id)).first()
+    """An entry by id, or None when it is another gym's. A page opened before the gym made its own
+    version of a shared exercise still asks for the shared one, and is given the gym's."""
+    found = db.query(Exercise).filter(Exercise.id == exercise_id, visible_to(user.gym_id)).first()
+    return found or own_version(db, user.gym_id, exercise_id)
 
 
 def check_placeable(db: Session, user: User, items, workout: Optional[Workout] = None) -> None:
     """A day takes only what is in the coach's library. What the day already holds may stay. A
     page opened before questionnaires were split by gym still names the old row, so one of
-    another gym's is swapped for this gym's of the same name."""
+    another gym's is swapped for this gym's of the same name. So is a shared exercise the gym has
+    its own version of."""
     ids = {item.exercise_id for item in items or []}
     if not ids:
         return
     rows = db.query(Exercise.id, Exercise.name, Exercise.gym_id).filter(Exercise.id.in_(ids)).all()
     held = {we.exercise_id for we in workout.exercises} if workout is not None else set()
+    versions = dict(db.query(Exercise.replaces_id, Exercise.id).filter(
+        Exercise.gym_id == user.gym_id, Exercise.replaces_id.in_(ids)).all()) if user.gym_id else {}
+    for item in items:
+        item.exercise_id = versions.get(item.exercise_id, item.exercise_id)
     for row in rows:
         if row.gym_id in (None, user.gym_id) or row.id in held:
             continue
@@ -149,7 +224,7 @@ def require_identity_edit(user: User, exercise: Exercise) -> None:
     if not can_edit_identity(user, exercise):
         raise HTTPException(
             status_code=403,
-            detail=f"Only the coach who added {exercise.name} can rename it or change its category.",
+            detail=f"Only the coach who made {exercise.name}, or a gym admin, can rename it or change its category.",
         )
 
 
