@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from fastapi import FastAPI, Depends, HTTPException, Query, Request, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from sqlalchemy.orm import Session
@@ -393,6 +393,9 @@ PUBLIC_ROUTES = {
     ("GET", "/apple-touch-icon.png"),
     ("GET", "/apple-touch-icon-precomposed.png"),
     ("GET", "/favicon.ico"),
+    ("GET", "/apple-touch-icon-{size}.png"),
+    ("GET", "/favicon.png"),
+    ("GET", "/robots.txt"),
     ("GET", "/api/auth/config"),
     ("POST", "/api/auth/register"),
     ("POST", "/api/auth/login"),
@@ -2227,6 +2230,18 @@ def serve_manifest():
 def serve_touch_icon():
     return FileResponse(os.path.join(static_path, "icons", "apple-touch-icon.png"), media_type="image/png")
 
+@app.get("/apple-touch-icon-{size}.png", include_in_schema=False)
+def serve_sized_touch_icon(size: str):
+    # Older iPhones ask for a sized icon (apple-touch-icon-240x240-precomposed.png) first.
+    if not re.fullmatch(r"\d{2,3}x\d{2,3}(-precomposed)?", size):
+        raise HTTPException(status_code=404)
+    return serve_touch_icon()
+
+@app.get("/robots.txt", include_in_schema=False)
+def serve_robots():
+    return PlainTextResponse("User-agent: *\nDisallow: /api/\n")
+
+@app.get("/favicon.png", include_in_schema=False)
 @app.get("/favicon.ico", include_in_schema=False)
 def serve_favicon():
     return FileResponse(os.path.join(static_path, "icons", "icon-192.png"), media_type="image/png")

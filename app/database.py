@@ -1,5 +1,6 @@
 import logging
 from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import declarative_base, sessionmaker
 from app.config import settings
 
@@ -18,6 +19,15 @@ if db_url.startswith("postgres://"):
 elif db_url.startswith("postgresql://") and not db_url.startswith("postgresql+"):
     db_url = db_url.replace("postgresql://", "postgresql+psycopg://", 1)
 
+def uses_transaction_pooler(url: str) -> bool:
+    """Supabase's transaction pooler listens on 6543; its session pooler and Postgres on 5432.
+    prepare_threshold is a psycopg 3 option, so only that driver is matched."""
+    try:
+        parsed = make_url(url)
+        return parsed.port == 6543 and parsed.get_driver_name() == "psycopg"
+    except Exception:
+        return False
+
 def build_engine(url: str):
     if url.startswith("sqlite"):
         return create_engine(
@@ -29,16 +39,24 @@ def build_engine(url: str):
         # One Cloud Run instance runs many requests at once, and each request
         # holds a connection until its session is closed. pool_size 5 +
         # max_overflow 5 is 10, so the next checkout waits the default 30s
-        # and raises QueuePool TimeoutError. That is the outage.
+        # and raises QueuePool TimeoutError. That was the November outage.
         #
-        # Supabase's session pooler keeps one Postgres backend per client
-        # connection. Small computes default that pool to 15 backends, shared
-        # with the rest of the project, so this process may burst to 15 and
-        # no higher. Overflow connections are closed when returned; an idle
-        # instance keeps only pool_size. pool_pre_ping and pool_recycle drop
+        # Supabase's session pooler (port 5432) keeps one Postgres backend per
+        # client connection and caps clients at 15 on small computes. Cloud
+        # Run scales to more than one instance, and two instances holding up
+        # to 15 each ran it out on 20 Dec (EMAXCONNSESSION, 500s). So
+        # production uses the transaction pooler (port 6543): it accepts many
+        # more clients and hands a backend out only for each transaction.
+        # It cannot keep prepared statements between transactions, so psycopg
+        # must not prepare them (prepare_threshold=None). Nothing here relies
+        # on session state; the one advisory lock is transaction scoped.
+        # Overflow connections are closed when returned; an idle instance
+        # keeps only pool_size. pool_pre_ping and pool_recycle drop
         # connections the pooler has already closed.
+        connect_args = {"prepare_threshold": None} if uses_transaction_pooler(url) else {}
         return create_engine(
             url,
+            connect_args=connect_args,
             pool_size=5,
             max_overflow=10,
             pool_timeout=30,
