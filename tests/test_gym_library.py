@@ -2,8 +2,8 @@
 
 One shared list of exercises. Each default value is worked out on its own: the coach's own, else
 their gym's (set by a gym admin), else the shared list's. A coach's change never reaches another
-coach or another gym. Name and category belong to the coach who added the exercise, or the app
-owner. Chains belong to one gym.
+coach or another gym. Any coach renames any exercise: for one another coach shared, the new name
+stays in their gym. Chains belong to one gym.
 """
 import os
 import tempfile
@@ -209,7 +209,7 @@ class GymLibraryTests(unittest.TestCase):
 
     # ------------------------------------------------------------------ name and category
 
-    def test_only_the_creator_or_app_owner_renames(self):
+    def test_the_creator_and_app_owner_rename_for_every_gym(self):
         north, south = self._gym("North"), self._gym("South")
         sam = self._person(north, "Sam")
         boss = self._person(north, "Boss", admin=True)
@@ -218,9 +218,8 @@ class GymLibraryTests(unittest.TestCase):
         squat = self._exercise(sam)
 
         self.assertTrue(self._seen(sam, squat["id"])["can_edit_name"])
-        self.assertFalse(self._seen(lee, squat["id"])["can_edit_name"])
-        self._save(lee, self._seen(lee, squat["id"]), status=403, name="Lee's squat")
-        self._save(boss, self._seen(boss, squat["id"]), status=403, category="Circuit")
+        self.assertTrue(self._seen(lee, squat["id"])["can_edit_name"])
+        self.assertTrue(self._seen(boss, squat["id"])["can_edit_name"])
         # Sending the name and category it already has is fine: the editor always sends them.
         self.assertEqual(self._save(lee, self._seen(lee, squat["id"]), default_reps="6")["default_reps"], "6")
         self.assertEqual(self._save(lee, self._seen(lee, squat["id"]), video_url="https://youtu.be/lee")["video_url"], "https://youtu.be/lee")
@@ -238,7 +237,6 @@ class GymLibraryTests(unittest.TestCase):
             legacy_id = legacy.id
         finally:
             db.close()
-        self._save(sam, self._seen(sam, legacy_id), status=403, name=f"Older lift {self.stamp}")
         with mock.patch.object(settings, "SUPER_ADMIN_EMAILS", frozenset({owner["email"]})):
             self.assertTrue(self._seen(owner, legacy_id)["can_edit_name"])
             self._save(owner, self._seen(owner, legacy_id), category="Warm up")
@@ -263,10 +261,13 @@ class GymLibraryTests(unittest.TestCase):
         ]}, headers=kim["auth"])
         self.assertEqual(res.status_code, 200, res.text)
         self.assertEqual(res.json()["updated"], 1)
-        self.assertIn("category not changed", res.json()["errors"][0]["message"])
-        self.assertEqual(self._seen(kim, squat["id"])["default_reps"], "12")
-        self.assertEqual(self._seen(sam, squat["id"])["default_reps"], "10")
-        self.assertEqual(self._seen(sam, squat["id"])["category"], "Strength")
+        self.assertEqual(res.json()["errors"], [])
+        # The defaults are Kim's own. The category is the gym's, on its own version of the exercise.
+        seen = {who["id"]: next(row for row in self.client.get("/api/exercises", headers=who["auth"]).json() if row["name"] == squat["name"]) for who in (kim, sam)}
+        self.assertEqual((seen[kim["id"]]["default_reps"], seen[sam["id"]]["default_reps"]), ("12", "10"))
+        self.assertEqual((seen[kim["id"]]["category"], seen[sam["id"]]["category"]), ("Circuit", "Circuit"))
+        with SessionLocal() as db:
+            self.assertEqual(db.get(Exercise, squat["id"]).category, "Strength", "other gyms see no change")
 
     # ------------------------------------------------------------------ videos athletes see
 

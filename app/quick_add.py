@@ -8,8 +8,13 @@ build page can show. Nothing is saved here: the coach sees the plan and applies 
 * The app then matches each row to the gym's library. Names come first. If no name matches, a
   saved handout description may. One clear match is used; several matches wait for the coach
   to pick. A name that is not in the library comes back marked unknown, and is never added.
-* What the coach said, the library's exercise names, and the gym's chain names are sent to the
-  model. Descriptions stay on the server and are used only for matching.
+* It can also change what is on the calendar: move, copy or repeat a day, re-letter blocks, and
+  edit, move or remove an exercise. The page sends the dates the coach chose, each exercise
+  with a short ref. The model answers with changes that point at those refs and dates. One that
+  points anywhere else is dropped here, and the page applies the rest once the coach agrees.
+* What the coach said, the library's exercise names, the gym's chain names, and those days
+  (workout names, exercises, sets and reps, phase names) are sent to the model. The notes on
+  exercises are not. Descriptions stay on the server and are used only for matching.
 * Quick add is a per-gym feature: the app owner turns it on for a gym, as with handouts.
 * A gym may ask AI_QUICK_ADDS_PER_DAY times a day. Each request counts when it is made.
 """
@@ -17,6 +22,7 @@ import json
 import logging
 import re
 import unicodedata
+from datetime import date as Date
 from typing import Dict, List, Optional, Tuple
 
 import httpx
@@ -31,6 +37,9 @@ logger = logging.getLogger("uvicorn.error")
 
 TEXT_MAX = 600
 ITEMS_MAX = 12
+CHANGES_MAX = 20
+# How far from the open day a change may reach.
+REACH_DAYS = 370
 NAMES_MAX = 2500
 VALUE_MAX = 40
 INTENSITY_MAX = 80
@@ -68,6 +77,53 @@ SYSTEM_PROMPT = (
     "- tempo: as said, like 3-1-1.\n"
     "- note: any other instruction for that exercise, in the coach's words.\n"
     "Text that is not about adding exercises or naming the workout gives an empty title and no items."
+)
+
+CALENDAR_PROMPT = (
+    "\n\nYou are also given the part of the calendar the coach chose, so the coach can change what is "
+    "already there. Each exercise is listed as [ref] letter name: dose. Add three keys to the JSON:\n"
+    '{"changes": [], "question": ""}, and "date" on an item.\n'
+    "items are only for exercises being ADDED. Give an item a date only when it goes on a day other "
+    "than the open day.\n"
+    "Naming an exercise with its sets, reps or load is ADDING it to the open day, even when another day "
+    "already has that exercise. 'Add' always means ADDING, even when the open day already has that exercise. "
+    "Use edit_item only when they ask to change, set or update something, or when, without saying add, they "
+    "give a new dose to an exercise already on the open day. Never edit an exercise on a day "
+    "other than the open day unless they name that day or ask to change it.\n"
+    "changes are edits to what is already on the calendar, in the order to do them. They are done "
+    "before the items are added. Each is one of:\n"
+    '- {"op": "shift_blocks", "date": "", "letter": "B", "by": 1}: move every block from that letter '
+    "on down by so many letters (B becomes C, C becomes D). Use one shift for all of them. by may be negative.\n"
+    '- {"op": "move_day", "date": "", "to": ""}: move a whole workout to another day.\n'
+    '- {"op": "copy_day", "date": "", "to": ""}: copy a whole workout to another day.\n'
+    '- {"op": "repeat_day", "date": "", "weeks": 3}: repeat a day\'s workout on its weekday for that '
+    'many more weeks. To repeat to the end of a phase or up to a date, give "until": "YYYY-MM-DD" '
+    "(the phase's last day) in place of weeks.\n"
+    '- {"op": "rename_day", "date": "", "title": ""}: name a workout on a day other than the open day.\n'
+    '- {"op": "edit_item", "ref": "", ...}: change an exercise. Give only what changes, from sets, reps, '
+    "load, rest, time, distance, intensity, intensity_kind, tempo and note, written as for items. note "
+    'replaces the whole note. "clear_note": true removes it. When they ask to change the note, put '
+    "their words in note and change nothing else.\n"
+    '- {"op": "move_item", "ref": "", "to": "", "letter": ""}: move an exercise to another day, another '
+    "letter, or both. Leave out what stays.\n"
+    '- {"op": "remove_item", "ref": ""}: take an exercise off its day.\n'
+    "Use only refs and dates from the calendar for what already exists. Dates are YYYY-MM-DD. A weekday "
+    "means that day in the open day's week (weeks start on Sunday) unless they say otherwise; 'next Friday' "
+    "is the Friday of the week after it; 'today' and "
+    "'tomorrow' go by today's date. When an exercise is on several days, take the one on the open day "
+    "unless they name another.\n"
+    "Only the dates under Showing are listed. If they ask to change a workout outside them, leave that "
+    "change out and say in question that those dates need to be selected first. Moving or copying TO a day outside them is fine.\n"
+    "If you cannot tell which day or exercise they mean, or they ask for something that is not possible "
+    "here, leave that change out and say what you need in question, in one short sentence. Otherwise "
+    "question is empty.\n\n"
+    "Example, open day 2026-03-02 (Mon), with [i1] A Box Jump, [i2] B Back Squat, [i3] C Row:\n"
+    "'Add lunges to the B block and move everything in B and C down to C and D' gives\n"
+    '{"title": "", "items": [{"said": "lunges", "letter": "B"}], "changes": [{"op": "shift_blocks", '
+    '"date": "2026-03-02", "letter": "B", "by": 1}], "question": ""}\n'
+    "'Change the note in the back squat to last two sets at 9 to 10 RPE' gives\n"
+    '{"title": "", "items": [], "changes": [{"op": "edit_item", "ref": "i2", "note": "Last two sets at '
+    '9-10 RPE"}], "question": ""}'
 )
 
 
@@ -230,10 +286,45 @@ def _library_names(db: Session, user: User) -> List[str]:
     return [row["name"] for row in _library_exercises(db, user)]
 
 
-def _ask_model(text: str, names: List[str], chains: List[str]) -> dict:
+def _weekday(day: str) -> str:
+    return Date.fromisoformat(day).strftime("%a")
+
+
+def _real_date(raw) -> str:
+    try:
+        return Date.fromisoformat(str(raw or "").strip()).isoformat()
+    except ValueError:
+        return ""
+
+
+def _calendar_text(ask) -> str:
+    """The days the coach chose, one line per exercise. Notes are left out."""
+    lines = [f"Open day: {ask.date} ({_weekday(ask.date)})"]
+    if _real_date(ask.today):
+        lines.append(f"Today: {ask.today} ({_weekday(ask.today)})")
+    if ask.phases:
+        lines.append("Phases:")
+        lines.extend(f"- {_value(p.name, 120) or 'Unnamed'}: {p.start} to {p.end}" for p in ask.phases)
+    start, end = _real_date(ask.start), _real_date(ask.end)
+    if start and end:
+        lines.append(f"Showing: {start} ({_weekday(start)}) to {end} ({_weekday(end)})")
+    lines.append("Calendar (days shown but not listed are empty):")
+    for day in ask.days:
+        if not _real_date(day.date):
+            continue
+        lines.append(f"{day.date} ({_weekday(day.date)}) {_value(day.title, 120)}".rstrip())
+        for item in day.items:
+            what = " ".join(part for part in (item.letter, _value(item.name, 120)) if part)
+            lines.append(f"  [{item.ref}] {what}" + (f": {_value(item.dose, 120)}" if item.dose else ""))
+    return "\n".join(lines)
+
+
+def _ask_model(text: str, names: List[str], chains: List[str], calendar: str = "") -> dict:
     asked = "Library:\n" + "\n".join(names)
     if chains:
         asked += "\n\nChains:\n" + "\n".join(chains)
+    if calendar:
+        asked += "\n\n" + calendar
     asked += "\n\nThe coach said:\n" + text
     try:
         with httpx.Client(timeout=40.0) as client:
@@ -243,11 +334,11 @@ def _ask_model(text: str, names: List[str], chains: List[str]) -> dict:
                 json={
                     "model": settings.OPENAI_MODEL,
                     "messages": [
-                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "system", "content": SYSTEM_PROMPT + (CALENDAR_PROMPT if calendar else "")},
                         {"role": "user", "content": asked},
                     ],
                     "response_format": {"type": "json_object"},
-                    "max_completion_tokens": 3000,
+                    "max_completion_tokens": 4000,
                 },
             )
     except Exception as exc:
@@ -281,6 +372,85 @@ def _letter(raw) -> str:
     return letter if letter in LETTERS else ""
 
 
+def _dose(raw: dict) -> dict:
+    """The sets, reps and the rest a reply names, as the build page holds them."""
+    out = {}
+    for field in FIELDS:
+        limit = INTENSITY_MAX if field == "intensity" else VALUE_MAX
+        out[field] = _value(raw.get(field), limit)
+    for field in ("rest", "time"):
+        # Seconds, as the bare number: "90 seconds" is 90.
+        out[field] = re.sub(r"\s*s(ec(ond)?s?)?\.?$", "", out[field], flags=re.I)
+    if not re.fullmatch(r"\d{1,2}(\s*-\s*\d{1,2})?", out["sets"]):
+        out["sets"] = ""
+    intensity_kind = _value(raw.get("intensity_kind")).lower()
+    out["intensity_kind"] = intensity_kind if intensity_kind in INTENSITY_KINDS and out["intensity"] else ""
+    out["note"] = _value(raw.get("note"), NOTE_MAX)
+    return out
+
+
+def _whole(raw) -> int:
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        return 0
+
+
+def _clean_changes(parsed: dict, ask) -> Tuple[List[dict], int]:
+    """The changes that point at something real, and how many had to be dropped. The model's refs
+    and dates are checked against what the page sent, so it cannot name anything else."""
+    raw_changes = parsed.get("changes")
+    raw_changes = raw_changes if isinstance(raw_changes, list) else []
+    refs = {item.ref: day.date for day in ask.days for item in day.items if item.ref}
+    filled = {day.date for day in ask.days if day.items}
+    opened = Date.fromisoformat(ask.date)
+
+    def reachable(raw) -> str:
+        day = _real_date(raw)
+        return day if day and abs((Date.fromisoformat(day) - opened).days) <= REACH_DAYS else ""
+
+    changes = []
+    # Days an earlier change puts a workout on, so "move it to Wednesday and repeat it" holds.
+    coming = set()
+    for raw in raw_changes[:CHANGES_MAX]:
+        if not isinstance(raw, dict):
+            continue
+        op = _value(raw.get("op"), 20).lower()
+        day, to = reachable(raw.get("date")), reachable(raw.get("to"))
+        ref = _value(raw.get("ref"), 16).strip("[]")
+        letter = _letter(raw.get("letter"))
+        change = None
+        if op == "shift_blocks" and day in filled | coming and letter and 0 < abs(_whole(raw.get("by"))) < len(LETTERS):
+            change = {"date": day, "letter": letter, "by": _whole(raw.get("by"))}
+        elif op in ("move_day", "copy_day") and day in filled | coming and to and to != day:
+            change = {"date": day, "to": to}
+            coming.add(to)
+        elif op == "repeat_day" and day in filled | coming:
+            weeks, until = _whole(raw.get("weeks")), reachable(raw.get("until"))
+            if until and until > day:
+                change = {"date": day, "until": until}
+            elif weeks > 0:
+                change = {"date": day, "weeks": min(weeks, 99)}
+        elif op == "rename_day" and day and (not ask.start or not ask.end or ask.start <= day <= ask.end) and _value(raw.get("title"), TITLE_MAX):
+            change = {"date": day, "title": _value(raw.get("title"), TITLE_MAX)}
+        elif op == "edit_item" and ref in refs:
+            dose = _dose(raw)
+            clear = raw.get("clear_note") is True and not dose["note"]
+            if clear or any(dose.values()):
+                change = {"ref": ref, "date": refs[ref], "clear_note": clear, **dose}
+        elif op == "move_item" and ref in refs:
+            to = to if to != refs[ref] else ""
+            if to or letter:
+                change = {"ref": ref, "date": refs[ref], "to": to, "letter": letter}
+                if to:
+                    coming.add(to)
+        elif op == "remove_item" and ref in refs:
+            change = {"ref": ref, "date": refs[ref]}
+        if change:
+            changes.append({"op": op, **change})
+    return changes, len(raw_changes) - len(changes)
+
+
 def _clean_items(parsed: dict, exercises: List[dict], chains: List[dict], descriptions: Dict[int, str]) -> List[dict]:
     """Match each row to the library. The model does not have to copy a library name."""
     raw_items = parsed.get("items")
@@ -312,42 +482,51 @@ def _clean_items(parsed: dict, exercises: List[dict], chains: List[dict], descri
             "candidates": matched.get("candidates") or [],
             "letter": _letter(raw.get("letter")),
         }
-        for field in FIELDS:
-            limit = INTENSITY_MAX if field == "intensity" else VALUE_MAX
-            item[field] = _value(raw.get(field), limit)
-        for field in ("rest", "time"):
-            # Seconds, as the bare number: "90 seconds" is 90.
-            item[field] = re.sub(r"\s*s(ec(ond)?s?)?\.?$", "", item[field], flags=re.I)
-        if not re.fullmatch(r"\d{1,2}(\s*-\s*\d{1,2})?", item["sets"]):
-            item["sets"] = ""
-        intensity_kind = _value(raw.get("intensity_kind")).lower()
-        item["intensity_kind"] = intensity_kind if intensity_kind in INTENSITY_KINDS and item["intensity"] else ""
-        item["note"] = _value(raw.get("note"), NOTE_MAX)
+        item.update(_dose(raw))
+        item["date"] = _real_date(raw.get("date"))
         items.append(item)
     return items
 
 
-def understand(db: Session, user: User, text: str) -> dict:
+def understand(db: Session, user: User, ask) -> dict:
     gym = handouts._gym(db, user)
     if not gym.quick_add_enabled:
         raise HTTPException(status_code=403, detail="Quick add is not turned on for this gym.")
     if not handouts.ai_ready():
         raise HTTPException(status_code=503, detail="Quick add is not set up. Add the exercises by hand.")
-    said = " ".join((text or "").split())
+    said = " ".join((ask.text or "").split())
     if not said:
         raise HTTPException(status_code=400, detail="Say or type what to add first.")
     if len(said) > TEXT_MAX:
         raise HTTPException(status_code=400, detail=f"Keep it under {TEXT_MAX} characters, a few exercises at a time.")
+    with_calendar = bool(_real_date(ask.date))
     exercises = _library_exercises(db, user)
     chains = _library_chains(db, user)
     descriptions = _descriptions(db, gym, exercises)
     _count(db, gym)
-    parsed = _ask_model(said, [row["name"] for row in exercises], [row["name"] for row in chains])
+    parsed = _ask_model(said, [row["name"] for row in exercises], [row["name"] for row in chains],
+                        _calendar_text(ask) if with_calendar else "")
     items = _clean_items(parsed, exercises, chains, descriptions)
+    changes, dropped, question = [], 0, ""
+    if with_calendar:
+        changes, dropped = _clean_changes(parsed, ask)
+        question = _value(parsed.get("question"), NOTE_MAX)
+        if dropped and not question:
+            question = "Part of that could not be matched to the calendar. Name the day and the exercise, and say it again."
+        opened = Date.fromisoformat(ask.date)
+        for item in items:
+            # The open day is where an item goes unless it names another one close by.
+            if item["date"] and (item["date"] == ask.date or abs((Date.fromisoformat(item["date"]) - opened).days) > REACH_DAYS):
+                item["date"] = ""
+    else:
+        for item in items:
+            item["date"] = ""
     db.refresh(gym)
     return {
         "title": _value(parsed.get("title"), TITLE_MAX),
         "items": items,
+        "changes": changes,
+        "question": question,
         "used": adds_used(gym),
         "cap": settings.AI_QUICK_ADDS_PER_DAY,
     }

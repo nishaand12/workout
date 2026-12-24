@@ -105,7 +105,7 @@ function field(key) {
   assert.equal(field("default_sets").layer, "gym");
   assert.equal(field("default_sets").resettable, false);
   assert.equal(field("default_tempo").layer, "");
-  // Only the coach who added it renames it or changes its category.
+  // A name the server says is locked (someone else's questionnaire) stays locked.
   assert.equal(field("name").disabled, true);
   assert.equal(field("category").disabled, true);
   let html = lib.editModalHtml(state.modal);
@@ -114,7 +114,7 @@ function field(key) {
   assert.ok(html.includes("resetEditField('default_reps')"));
   assert.ok(!html.includes("resetEditField('default_sets')"));
   assert.ok(/data-edit-key="name"[^>]*disabled/.test(html));
-  assert.ok(html.includes("Only the coach who added it"));
+  assert.ok(html.includes("Only the coach who made it"));
   assert.ok(html.includes("Other coaches and other gyms are not affected"));
 
   // Saving sends only what changed, so untouched values keep following the gym.

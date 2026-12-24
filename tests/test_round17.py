@@ -119,10 +119,16 @@ class SharedLibrarySwitchTests(_Base):
         self.assertIn(shared, self._names(other))
 
         with mock.patch.object(settings, "SHARED_LIBRARY_OPEN", False):
-            # What is already shared stays, with each coach's own defaults, but its name is settled.
+            # What is already shared stays, with each coach's own defaults. A new name stays in the gym that gives it.
             self.assertIn(shared, self._names(other))
             self.assertEqual(self.client.put(f"/api/exercises/{made['id']}", json={"default_reps": "8"}, headers=auth).status_code, 200)
-            self.assertEqual(self.client.put(f"/api/exercises/{made['id']}", json={"name": shared + " b"}, headers=auth).status_code, 403)
+            renamed = self.client.put(f"/api/exercises/{made['id']}", json={"name": shared + " b"}, headers=auth)
+            self.assertEqual(renamed.status_code, 200, renamed.text)
+            self.assertIsNotNone(renamed.json()["gym_id"])
+            self.assertIn(shared + " b", self._names(auth))
+            self.assertNotIn(shared, self._names(auth))
+            self.assertIn(shared, self._names(other))
+            self.assertNotIn(shared + " b", self._names(other))
             self.assertEqual(self.client.post("/api/exercises", json={"name": shared}, headers=other).status_code, 400)
 
             own = f"Gym lift {self.stamp}"

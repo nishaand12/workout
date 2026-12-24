@@ -253,11 +253,33 @@
 .entry-day b { font-size: 16px; font-weight: 600; }
 .entry-day:hover { background: var(--ui-hover); }
 .entry-day.today b { color: var(--ui-accent); }
-.entry-day.has::after { content: ""; position: absolute; bottom: 4px; width: 5px; height: 5px; border-radius: 50%; background: var(--ui-accent); }
 .entry-day.on { background: var(--ui-text); border-color: var(--ui-text); color: #fff; }
 .entry-day.on span { color: rgba(255,255,255,.7); }
 .entry-day.on b { color: #fff; }
-.entry-day.on.has::after { background: #fff; }
+/* A day's progress: green done, orange started, red missed, hollow still to do. */
+.entry-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; box-sizing: border-box; flex-shrink: 0; }
+.entry-dot.done { background: #16a34a; }
+.entry-dot.partial { background: #f59e0b; }
+.entry-dot.missed { background: #dc2626; }
+.entry-dot.todo { border: 1.5px solid var(--ui-subtle); }
+.entry-day .entry-dot { position: absolute; bottom: 3px; }
+.entry-day.on .entry-dot, .entry-cal-day.on .entry-dot { box-shadow: 0 0 0 1.5px #fff; }
+.entry-day.on .entry-dot.todo, .entry-cal-day.on .entry-dot.todo { border-color: #fff; box-shadow: none; }
+
+/* The month beside the session summary. */
+.entry-cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 2px; }
+.entry-cal-grid .dow { padding: 2px 0 4px; color: var(--ui-muted); font-size: 12px; text-align: center; }
+.entry-cal-day {
+  position: relative; height: 40px; padding: 4px 0 0; display: flex; justify-content: center; align-items: flex-start;
+  border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--ui-text-2); font: inherit; font-size: 13px; cursor: pointer;
+}
+.entry-cal-day:hover { background: var(--ui-hover); }
+.entry-cal-day.out { opacity: .45; }
+.entry-cal-day.today { color: var(--ui-accent); font-weight: 700; }
+.entry-cal-day.on { background: var(--ui-text); color: #fff; opacity: 1; }
+.entry-cal-day .entry-dot { position: absolute; bottom: 5px; }
+.entry-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 10px; color: var(--ui-muted); font-size: 12px; }
+.entry-legend span { display: inline-flex; align-items: center; gap: 6px; }
 
 .entry-list { padding: 8px; display: flex; flex-direction: column; gap: 6px; }
 /* Saved sets still on the way: dimmed and closed to input until they arrive. */
@@ -985,6 +1007,11 @@ button.month-cell:hover { border-color: #555; }
 
 /* Quick add: what was said, then what was understood, one row per exercise. */
 .quick-modal textarea { width: 100%; resize: vertical; font: inherit; line-height: 1.45; }
+.quick-scope { display: flex; flex-wrap: wrap; gap: 8px 12px; margin: 0 0 10px; }
+.quick-scope label { flex: 1 1 140px; min-width: 0; font-size: 12px; }
+.quick-scope .field { display: block; width: 100%; margin-top: 4px; }
+.quick-scope input[type="date"] { color-scheme: dark; }
+.quick-scope small { flex: 1 0 100%; color: var(--nt-muted, #667085); }
 .quick-list { display: flex; flex-direction: column; gap: 6px; margin: 10px 0 4px; }
 .quick-row { align-items: flex-start; padding: 8px 10px; border: 1px solid var(--nt-line); border-radius: 8px; }
 .quick-row > span { min-width: 0; white-space: normal; }
@@ -992,4 +1019,6 @@ button.month-cell:hover { border-color: #555; }
 .quick-row select { display: block; width: 100%; margin-top: 6px; }
 .quick-row.unknown { opacity: .75; border-style: dashed; }
 .quick-dose { font-weight: 400; }
+.quick-row .quick-warn { color: #fbbf24; }
+.quick-ask { margin: 10px 0 0; padding: 8px 10px; border: 1px solid #f59e0b; border-radius: 8px; }
 .quick-live { color: #b42318; border-color: #b42318; }

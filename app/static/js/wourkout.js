@@ -161,7 +161,9 @@ function itemQuestions(it) {
 }
 function exerciseRecord(name) {
   const key = String(name || "").toLowerCase();
-  return state.serverExercises.find((e) => String(e.name || "").toLowerCase() === key) || null;
+  return state.serverExercises.find((e) => String(e.name || "").toLowerCase() === key)
+    // A saved program or an open day may still say the name an exercise had before this gym changed it.
+    || (key && state.serverExercises.find((e) => String(e.renamed_from || "").toLowerCase() === key)) || null;
 }
 function libraryDefaultsFrom(record) {
   if (!record) return null;
@@ -4099,7 +4101,7 @@ function dayCol(date) {
   return `<div class="day ${focused}${daySelected ? " day-selected" : ""}${dayHot ? " clip-hot" : ""}${edge ? " in-phase" : ""}" data-day="${date}" style="border-left:3px solid ${edge || day.color || "#3b82f6"}${edge ? ";--day-accent:" + edge : ""}" onmouseenter="state.hoverDay='${date}'" onclick="state.focusDay='${date}';render()" ondragover="dragOver(event)" ondrop="dropOn(event,'${date}',null)">
     <div class="day-top"><button type="button" class="day-date" onclick="selectDay('${date}', event)">${fmtDay(date)}</button>
       <span class="tools">
-        ${quickAddOn() ? `<button class="iconbtn" title="Quick add: say or type the day's plan" aria-label="Quick add: say or type the day's plan" onclick="openQuickAdd('${date}', event)">🎤</button>` : ""}
+        ${quickAddOn() ? `<button class="iconbtn" title="Quick add or change: say or type it" aria-label="Quick add or change: say or type it" onclick="openQuickAdd('${date}', event)">🎤</button>` : ""}
         <button class="iconbtn" title="Copy Workout" onclick="openCopy('${date}','workout')">⧉</button>
         <button class="iconbtn" title="Workout menu" onclick="openDayMenu('${date}', event)">⋯</button>
       </span>
@@ -6939,10 +6941,23 @@ function openQuickAdd(date, ev) {
   if (state.editor && !closeEditor()) return;
   state.searchDay = state.dayMenu = null;
   state.focusDay = date;
-  state.modal = { type: "quick", date, text: "", title: "", applyTitle: false, items: null, busy: false, listening: false, used: null, cap: null };
+  state.modal = { type: "quick", date, scope: "week", from: "", to: "", text: "", title: "", applyTitle: false, items: null, changes: null, refs: {}, question: "", busy: false, listening: false, used: null, cap: null };
   if (!state.chains) loadChains();
   state.pendingFocus = "quick-text";
   render();
+}
+// What was understood goes with the words it came from.
+function forgetQuickPlan(m) {
+  m.items = null;
+  m.changes = null;
+  m.title = "";
+  m.question = "";
+}
+function typeQuickText(text) {
+  const m = state.modal;
+  if (!m || m.type !== "quick") return;
+  m.text = text;
+  if (m.items) { forgetQuickPlan(m); render(); }
 }
 function stopQuickListening() {
   const ear = quickEar;
@@ -6970,8 +6985,7 @@ function toggleQuickListening() {
   ear.interimResults = true;
   const show = (text) => {
     m.text = [before, text.trim()].filter(Boolean).join(" ");
-    m.items = null;
-    m.title = "";
+    forgetQuickPlan(m);
     const box = document.getElementById("quick-text");
     if (box) box.value = m.text;
   };
@@ -7005,17 +7019,314 @@ function toggleQuickListening() {
   m.listening = true;
   render();
 }
+// ---- Quick add: changing what is already on the calendar ----
+// The dates the coach chose (the open day's week, unless they pick more) go with what was said, each exercise with a short ref. The server
+// answers with changes that point back at those refs and dates; they are listed in plain words,
+// and applied together as one step to undo.
+const QUICK_MAX_DAYS = 182;
+// The dates a plan may change, and what is wrong with them if they cannot be used.
+function quickSpan(m) {
+  const week = sundayOf(m.date);
+  let span = { start: week, end: addDays(week, m.scope === "two" ? 13 : 6) };
+  if (m.scope === "custom") span = { start: m.from, end: m.to };
+  else if (String(m.scope).indexOf("phase:") === 0) {
+    const phase = phasesFor().find((p) => "phase:" + p.id === m.scope);
+    if (phase) span = { start: phase.start_date, end: phase.end_date };
+    else span.problem = "That phase is no longer on this calendar.";
+  }
+  if (!span.start || !span.end) span.problem = "Choose both dates.";
+  else if (span.start > span.end) span.problem = "The first date is after the last one.";
+  else if (daysBetween(span.start, span.end) >= QUICK_MAX_DAYS) span.problem = "That is more than 26 weeks. Choose custom dates for part of it.";
+  return span;
+}
+function setQuickScope(key, value) {
+  const m = state.modal;
+  if (!m || m.type !== "quick" || m.busy) return;
+  // Custom dates start from what was selected.
+  if (key === "scope" && value === "custom") {
+    const span = quickSpan(m);
+    m.from = span.start;
+    m.to = span.end;
+  }
+  m[key] = value;
+  // What was understood came from the other dates.
+  forgetQuickPlan(m);
+  render();
+}
+function quickScopeHtml(m) {
+  const span = quickSpan(m);
+  const off = m.busy ? "disabled" : "";
+  const option = (value, label) => `<option value="${esc(value)}" ${m.scope === value ? "selected" : ""}>${esc(label)}</option>`;
+  const phases = phasesFor().slice().sort((a, b) => (a.start_date < b.start_date ? -1 : 1));
+  return `<div class="quick-scope">
+    <label>Dates to work in
+      <select class="field" ${off} onchange="setQuickScope('scope', this.value)">
+        ${option("week", "This day's week")}${option("two", "This day's week and the next")}
+        ${phases.map((p) => option("phase:" + p.id, "Phase: " + (p.name || "Unnamed"))).join("")}
+        ${option("custom", "Custom dates")}
+      </select></label>
+    ${m.scope === "custom" ? `<label>From <input class="field" type="date" ${off} value="${esc(m.from || "")}" onchange="setQuickScope('from', this.value)"></label>
+    <label>To <input class="field" type="date" ${off} value="${esc(m.to || "")}" onchange="setQuickScope('to', this.value)"></label>` : ""}
+    <small${span.problem ? ` class="quick-miss" role="alert"` : ""}>${span.problem ? esc(span.problem) : esc(fmtDayShort(span.start) + " to " + fmtDayShort(span.end)) + ". Only workouts on these dates are sent and can be changed."}</small>
+  </div>`;
+}
+// Sets, reps and load as the day shows them. The exercise's note stays out: it can be personal.
+function quickItemDose(it) {
+  if ((it.type || "lift") !== "lift" || isTextOnlyItem(it)) return "";
+  const kind = (it.props || []).indexOf("intensity") >= 0 && (it.intensities || []).some((v) => v !== "" && v != null)
+    ? " · " + ({ rpe: "RPE", rir: "RIR", pct1rm: "% of max" }[it.intensityKind] || "intensity") + " " + it.intensities.slice(0, it.sets || 1).map((v) => v || "-").join("/")
+    : "";
+  return (scriptLine(Object.assign({}, it, { note: "" }), { plain: true }) + kind).slice(0, 200);
+}
+function quickCalendar(m) {
+  const date = m.date;
+  const span = quickSpan(m);
+  const refs = {};
+  const days = [];
+  let n = 0;
+  for (let d = span.start; d <= span.end; d = addDays(d, 1)) {
+    const day = cal()[d];
+    const items = ((day && day.items) || []).filter((it) => it.name && it.type !== "break").slice(0, 60);
+    if (!items.length) continue;
+    days.push({
+      date: d, title: String(day.title || "").slice(0, 255),
+      items: items.map((it) => {
+        n += 1;
+        refs["i" + n] = { date: d, id: it.id };
+        return { ref: "i" + n, letter: it.letter || "", name: String(it.name).slice(0, 255), kind: it.type || "lift", dose: quickItemDose(it) };
+      })
+    });
+  }
+  const phases = phasesFor().filter((p) => p.start_date <= span.end && p.end_date >= span.start).slice(0, 60).map((p) => ({ name: String(p.name || "").slice(0, 255), start: p.start_date, end: p.end_date }));
+  return { refs, body: { date, today: APP_TODAY, start: span.start, end: span.end, days, phases } };
+}
+function quickRefItem(m, change) {
+  const at = (m.refs || {})[change.ref];
+  const day = at && cal()[at.date];
+  return (day && (day.items || []).find((it) => it.id === at.id)) || null;
+}
+// What moves with an exercise: a chain moves as one block.
+function quickBlock(date, it) {
+  if (!it || !it.chainInstance) return it ? [it] : [];
+  return ((cal()[date] || {}).items || []).filter((row) => row.chainInstance === it.chainInstance);
+}
+function quickRepeatWeeks(change) {
+  if (!change.until) return change.weeks || 0;
+  return Math.max(0, Math.floor(daysBetween(seriesSource(change.date), change.until) / 7));
+}
+function quickLetterShift(items, change) {
+  const from = LETTERS.indexOf(change.letter);
+  const used = LETTERS.filter((L, i) => i >= from && (items || []).some((it) => it.letter === L));
+  return used.map((L) => [L, LETTERS[LETTERS.indexOf(L) + change.by] || ""]);
+}
+// One change in words: what it does, anything to know first, and why it cannot be done if it cannot.
+function quickChangeInfo(m, change, index) {
+  const day = cal()[change.date] || { items: [] };
+  const items = day.items || [];
+  const on = (date) => (date === m.date ? "" : " on " + fmtDayShort(date));
+  // An earlier change may put a workout on this day, so an empty one now is not a dead end.
+  const coming = (m.changes || []).some((row, i) => i < index && row.on && row.to === change.date);
+  const held = (date) => ((cal()[date] || {}).items || []).length;
+  const it = change.ref ? quickRefItem(m, change) : null;
+  const block = quickBlock(change.date, it);
+  const what = it ? (it.chainInstance && change.op === "move_item" ? (it.chainName || "Chain") : it.name) : "";
+  const out = { text: "", warn: [], problem: "" };
+  if (change.ref && !it) { out.text = "An exercise"; out.problem = "It is no longer on that day."; return out; }
+  if (change.op === "shift_blocks") {
+    const moves = quickLetterShift(items, change);
+    out.text = moves.length ? "Move blocks" + on(change.date) + ": " + moves.map(([a, b]) => a + " → " + (b || "?")).join(", ") : "Move blocks from " + change.letter + on(change.date);
+    if (!moves.length && !coming) out.problem = "There is no block " + change.letter + " or later on that day.";
+    else if (moves.some(([, b]) => !b)) out.problem = "Blocks only run from A to J.";
+    else if (moves.some(([, b]) => LETTERS.indexOf(b) < LETTERS.indexOf(change.letter) && items.some((row) => row.letter === b))) out.warn.push("They join the block already there.");
+  } else if (change.op === "move_day" || change.op === "copy_day") {
+    const name = day.title && day.title !== "Rest" ? "“" + day.title + "”" : "the workout";
+    out.text = (change.op === "move_day" ? "Move " : "Copy ") + name + " from " + fmtDayShort(change.date) + " to " + fmtDayShort(change.to);
+    if (!items.length && !coming) out.problem = "That day has no workout.";
+    if (held(change.to)) out.warn.push(fmtDayShort(change.to) + " already has a workout. This goes below it.");
+    if (change.op === "move_day" && day.recurWeeks) out.warn.push("Only this day moves. Its weekly copies stay where they are.");
+  } else if (change.op === "repeat_day") {
+    const asked = quickRepeatWeeks(change);
+    const weeks = Math.min(RECUR_MAX_WEEKS, asked);
+    const source = seriesSource(change.date);
+    const weekday = new Date(change.date + "T12:00:00").toLocaleDateString("en-US", { weekday: "long" });
+    out.text = "Repeat " + fmtDayShort(change.date) + " every " + weekday + " for " + weeks + " week" + (weeks === 1 ? "" : "s") + (weeks ? ", through " + fmtDayShort(addDays(source, weeks * 7)) : "");
+    if (!items.length && !coming) out.problem = "That day has no workout.";
+    else if (!weeks) out.problem = "There is no later " + weekday + " before " + fmtDayShort(change.until) + ".";
+    if (asked > weeks) out.warn.push("A workout repeats for " + RECUR_MAX_WEEKS + " weeks at most, so this stops before the end you asked for.");
+    const lost = [];
+    for (let i = 1; i <= weeks; i++) {
+      const d = addDays(source, i * 7);
+      if (d > APP_TODAY && held(d) && cal()[d].recurFrom !== source) lost.push(fmtDayShort(d));
+    }
+    if (lost.length) out.warn.push("This replaces the workout" + (lost.length === 1 ? "" : "s") + " already on " + lost.join(", ") + ".");
+  } else if (change.op === "rename_day") {
+    out.text = "Name the workout" + (on(change.date) || " on " + fmtDayShort(change.date)) + " “" + change.title + "”";
+  } else if (change.op === "edit_item") {
+    const lift = (it.type || "lift") === "lift" && !isTextOnlyItem(it);
+    const dose = quickDoseText(change);
+    const bits = [];
+    if (dose && lift) bits.push(dose);
+    if (change.note) bits.push("note “" + change.note + "”" + (String(it.note || "").trim() ? ", in place of “" + String(it.note).trim().slice(0, 120) + "”" : ""));
+    if (change.clear_note) bits.push("remove its note");
+    out.text = "Change " + what + on(change.date) + (bits.length ? ": " + bits.join("; ") : "");
+    if (!bits.length) out.problem = "It has no sets to change.";
+    else if (dose && !lift) out.warn.push("It has no sets, so only the note changes.");
+  } else if (change.op === "move_item") {
+    out.text = "Move " + what + on(change.date) + (change.to ? " to " + fmtDayShort(change.to) : "") + (change.letter ? " to block " + change.letter : "");
+    if (block.length > 1) out.warn.push("The whole chain moves together.");
+  } else if (change.op === "remove_item") {
+    out.text = "Remove " + what + on(change.date);
+  } else out.problem = "This cannot be done here.";
+  if (change.logged) out.warn.push(change.logged);
+  return out;
+}
+// Moving or removing an exercise erases the sets already logged on it, so say so before.
+async function checkQuickLogged(m) {
+  await Promise.all((m.changes || []).map(async (change) => {
+    const it = change.ref ? quickRefItem(m, change) : null;
+    const rows = change.op === "move_day" ? ((cal()[change.date] || {}).items || [])
+      : change.op === "remove_item" ? [it]
+        : change.op === "move_item" && change.to ? quickBlock(change.date, it) : [];
+    const ids = rows.filter((row) => row && row.weId).map((row) => row.weId);
+    if (!ids.length) return;
+    try {
+      const uses = await Promise.all(ids.map((id) => api("GET", "/api/workout-exercises/" + id + "/logged-sets")));
+      const sets = uses.reduce((sum, use) => sum + ((use && use.logged_sets) || 0), 0);
+      if (sets) change.logged = sets + " set" + (sets === 1 ? "" : "s") + " already logged there will be erased.";
+    } catch (err) {
+      change.logged = "Could not check for logged sets. Any logged there will be erased.";
+    }
+    // Losing what an athlete logged is never ticked for the coach.
+    if (change.logged) change.on = false;
+  }));
+}
+// Put an exercise or a chain (already on the day) in a block: at the end of that block, or, when
+// it is the block's first, ahead of the blocks that come after it.
+function placeInBlock(items, ids, letter) {
+  const moving = items.filter((it) => ids.indexOf(it.id) >= 0);
+  const rest = items.filter((it) => ids.indexOf(it.id) < 0);
+  moving.forEach((it) => { it.letter = letter; });
+  let at = -1;
+  rest.forEach((it, i) => { if (it.letter === letter) at = i + 1; });
+  if (at < 0) at = rest.findIndex((it) => it.letter && LETTERS.indexOf(it.letter) > LETTERS.indexOf(letter));
+  if (at < 0) at = rest.length;
+  rest.splice(at, 0, ...moving);
+  items.splice(0, items.length, ...rest);
+}
+function quickClones(items) {
+  return freshenChainInstances(items.map((it) => Object.assign(JSON.parse(JSON.stringify(it)), { id: uid(), weId: null, selected: false })));
+}
+function quickPasteDay(source, date) {
+  const day = ensureDay(date);
+  const fresh = !(day.items || []).length;
+  const asked = (day.items || []).filter((it) => it.type === "questionnaire").map((it) => it.name);
+  day.items = (day.items || []).concat(quickClones(source.items.filter((it) => it.type !== "questionnaire" || asked.indexOf(it.name) < 0)));
+  if (fresh) { day.title = source.title; day.color = source.color; }
+}
+// "Only the last two at 9-10" leaves the other sets as they are.
+function quickEditItem(it, change) {
+  if (change.clear_note) it.note = "";
+  if (change.note) it.note = change.note;
+  if ((it.type || "lift") !== "lift" || isTextOnlyItem(it)) return;
+  const sets = change.sets ? readSets(change.sets) : null;
+  const count = sets ? sets.sets : (it.sets || 1);
+  const values = QUICK_FIELDS.map((key) => {
+    const text = String(change[key] || "").trim();
+    if (text.indexOf(",") < 0) return [key, text];
+    const now = it[SET_ARRAY[key]] || [];
+    const parts = text.split(",").map((part) => part.trim());
+    return [key, Array.from({ length: count }, (_, i) => (i < parts.length ? parts[i] : parts[parts.length - 1]) || (now[i] == null ? "" : now[i])).join(",")];
+  }).filter(([, text]) => text);
+  if (sets || values.length) writeDose(it, sets, values, values.some(([key]) => key === "intensity") ? intensityKindCode(change.intensity_kind) : "");
+}
+// Do one change to the page's calendar. Returns the days it touched. Repeats are done last, by setRecur.
+function applyQuickChange(m, planned) {
+  // An exercise an earlier change moved is on its new day by now.
+  const at = planned.ref && (m.refs || {})[planned.ref];
+  const change = at ? Object.assign({}, planned, { date: at.date }) : planned;
+  const day = ensureDay(change.date);
+  if (change.op === "shift_blocks") {
+    const moves = quickLetterShift(day.items, change).reduce((map, [a, b]) => Object.assign(map, { [a]: b }), {});
+    day.items.forEach((it) => { if (moves[it.letter]) it.letter = moves[it.letter]; });
+    return [change.date];
+  }
+  if (change.op === "copy_day" || change.op === "move_day") {
+    if (!(day.items || []).length) return [];
+    quickPasteDay(day, change.to);
+    if (change.op === "copy_day") return [change.to];
+    day.items = [];
+    day.title = "Rest";
+    // It was only this day that moved: its copies stay, and an empty day must not be copied onto them.
+    if (day.recurWeeks && (!day.recurFrom || day.recurFrom === change.date)) { day.recurring = 0; day.recurWeeks = 0; day.recurFrom = null; }
+    return [change.date, change.to];
+  }
+  if (change.op === "rename_day") { day.title = change.title; return [change.date]; }
+  const it = quickRefItem(m, change);
+  if (!it) return [];
+  if (change.op === "edit_item") { quickEditItem(it, change); return [change.date]; }
+  if (change.op === "remove_item") {
+    day.items = day.items.filter((row) => row.id !== it.id);
+    renumberChainOrder(day.items);
+    return [change.date];
+  }
+  if (change.op !== "move_item") return [];
+  const block = quickBlock(change.date, it);
+  const ids = block.map((row) => row.id);
+  const letter = change.letter || it.letter || "";
+  if (!change.to) { placeInBlock(day.items, ids, letter); return [change.date]; }
+  const clones = quickClones(block);
+  day.items = day.items.filter((row) => ids.indexOf(row.id) < 0);
+  const dest = ensureDay(change.to);
+  dest.items = (dest.items || []).concat(clones);
+  if (letter) placeInBlock(dest.items, clones.map((row) => row.id), letter);
+  // A later change in the same plan still finds it.
+  Object.keys(m.refs).forEach((ref) => {
+    const n = ids.indexOf(m.refs[ref].id);
+    if (n >= 0) m.refs[ref] = { date: change.to, id: clones[n].id };
+  });
+  return [change.date, change.to];
+}
+function quickChangeReady(m, change, index) {
+  return !!change.on && !quickChangeInfo(m, change, index).problem;
+}
+// The days a plan reads or writes, first to last, so they are loaded before anything changes.
+function quickReach(m) {
+  const dates = [m.date];
+  (m.items || []).forEach((row) => { if (row.date) dates.push(row.date); });
+  (m.changes || []).forEach((change) => {
+    dates.push(change.date);
+    if (change.to) dates.push(change.to);
+    if (change.op === "repeat_day") dates.push(addDays(seriesSource(change.date), 7 * RECUR_MAX_WEEKS));
+  });
+  dates.sort();
+  return { start: dates[0], end: dates[dates.length - 1] };
+}
+async function loadQuickReach(m) {
+  const span = quickReach(m);
+  return !calendarNeedsLoad(state.athleteId, span.start, span.end) || ensureCalendarRange(state.athleteId, span.start, span.end);
+}
 async function readQuickAdd() {
   const m = state.modal;
   if (!m || m.type !== "quick" || m.busy) return;
   stopQuickListening();
   const text = (m.text || "").trim();
   if (!text) { toast("Say or type what to add first"); render(); return; }
+  const span = quickSpan(m);
+  if (span.problem) { toast(span.problem); render(); return; }
   m.busy = true;
   render();
   try {
-    const got = await api("POST", "/api/build/quick-add", { text });
+    // The calendar as it stands on this page goes along, so what is there can be changed.
+    // Dates that did not load would look empty to it, so stop there.
+    if (calendarNeedsLoad(state.athleteId, span.start, span.end) && !(await ensureCalendarRange(state.athleteId, span.start, span.end))) {
+      throw new Error("Could not load those dates. Try again.");
+    }
     if (state.modal !== m) return;
+    const around = quickCalendar(m);
+    const got = await api("POST", "/api/build/quick-add", Object.assign({ text }, around.body));
+    if (state.modal !== m) return;
+    const changes = (got.changes || []).map((row) => Object.assign({}, row, { on: true, logged: "" }));
+    m.refs = around.refs;
     const needsChains = (got.items || []).some((row) => row.kind === "chain" || (row.candidates || []).some((cand) => cand.kind === "chain"));
     if (needsChains) {
       const missing = (got.items || []).some((row) => {
@@ -7033,9 +7344,19 @@ async function readQuickAdd() {
       rest: seconds(row.rest), time: seconds(row.time),
       on: quickRowReady(row)
     }));
+    m.changes = changes;
+    m.question = String(got.question || "").trim();
+    // Warnings about what a change lands on need those days, and the sets logged on them.
+    if (changes.length) {
+      const ready = await loadQuickReach(m);
+      if (state.modal !== m) return;
+      if (!ready) { forgetQuickPlan(m); throw new Error("Could not load those days. Try again."); }
+      await checkQuickLogged(m);
+      if (state.modal !== m) return;
+    }
     m.used = got.used;
     m.cap = got.cap;
-    if (!m.items.length && !m.title) toast("No exercises were found in that. Try saying it another way.");
+    if (!m.items.length && !m.title && !changes.length && !m.question) toast("Nothing to add or change was found in that. Try saying it another way.");
   } catch (err) {
     toast(err.message || "Could not read that");
   }
@@ -7120,41 +7441,67 @@ function addQuickChain(day, row) {
   chain.members.forEach((member, index) => {
     day.items.push(chainMemberItem(chain, member, index, instance, day));
   });
-  if (row.letter) reorderChainForLetter(day.items, instance, row.letter);
+  if (row.letter) placeInBlock(day.items, day.items.filter((it) => it.chainInstance === instance).map((it) => it.id), row.letter);
 }
-function addQuickItems() {
+async function addQuickItems() {
   const m = state.modal;
   if (!m || m.type !== "quick" || m.busy) return;
   const rows = (m.items || []).filter((row) => row.on && quickRowReady(row));
+  const changes = (m.changes || []).filter((change, i) => quickChangeReady(m, change, i));
   const title = m.applyTitle ? String(m.title || "").trim() : "";
-  if (!rows.length && !title) { toast("Nothing to add"); return; }
+  if (!rows.length && !title && !changes.length) { toast("Nothing to add"); return; }
+  const span = quickReach(m);
+  if (calendarNeedsLoad(state.athleteId, span.start, span.end)) {
+    m.busy = true;
+    render();
+    const ready = await loadQuickReach(m);
+    m.busy = false;
+    if (state.modal !== m) return;
+    if (!ready) { toast("Could not load those days. Try again."); render(); return; }
+  }
   const date = m.date;
   stopQuickListening();
   snapshot();
-  const day = ensureDay(date);
-  if (title) day.title = title;
+  const touched = {};
+  const repeats = changes.filter((change) => change.op === "repeat_day");
+  // How long "to the end of the phase" is, worked out before anything moves.
+  const repeatWeeks = repeats.map((change) => Math.min(RECUR_MAX_WEEKS, quickRepeatWeeks(change)));
+  changes.forEach((change) => {
+    if (change.op !== "repeat_day") applyQuickChange(m, change).forEach((d) => { touched[d] = true; });
+  });
+  if (title) { ensureDay(date).title = title; touched[date] = true; }
   const unnamed = [];
   rows.forEach((row) => {
+    const on = row.date || date;
+    const day = ensureDay(on);
+    touched[on] = true;
     if (row.kind === "chain") { addQuickChain(day, row); return; }
     const it = quickItem(row);
     day.items.push(it);
-    if (row.letter) reorderForLetter(day.items, it.id, row.letter);
-    else unnamed.push(it);
+    if (row.letter) placeInBlock(day.items, [it.id], row.letter);
+    else unnamed.push([day, it]);
   });
   // Named letters go on first, so an exercise with no letter said takes the next free one.
-  unnamed.forEach((it) => {
+  unnamed.forEach(([day, it]) => {
     if (it.letter) it.letter = letterForNewItem(day.items.filter((other) => other.id !== it.id), it, LETTERS);
   });
   state.modal = null;
   state.focusDay = date;
-  refreshFutureCopies(date);
-  noteDayEdit(date);
+  Object.keys(touched).sort().forEach((d) => {
+    refreshFutureCopies(d);
+    noteDayEdit(d);
+  });
   const bits = [];
   if (title) bits.push("named the workout");
   if (rows.length) bits.push(rows.length === 1 ? "added " + rows[0].name : "added " + rows.length + " items");
+  if (changes.length) bits.push("made " + changes.length + " change" + (changes.length === 1 ? "" : "s"));
   noteHist("Quick add: " + bits.join(", "));
-  toast(title && !rows.length ? "Workout name saved" : (rows.length === 1 ? rows[0].name + " added" : rows.length + " items added"));
+  const said = changes.length ? (rows.length || title ? "Plan applied" : changes.length + " change" + (changes.length === 1 ? "" : "s") + " made")
+    : (title && !rows.length ? "Workout name saved" : (rows.length === 1 ? rows[0].name + " added" : rows.length + " items added"));
+  toast(said);
   render();
+  // Last, so the copies hold everything else in the plan. The one snapshot above undoes it all.
+  for (let i = 0; i < repeats.length; i++) await setRecur(repeats[i].date, repeatWeeks[i], { quiet: true, noSnapshot: true });
 }
 function quickAddHtml(m) {
   const canListen = !!speechMaker();
@@ -7170,28 +7517,36 @@ function quickAddHtml(m) {
       : `<small class="quick-miss">Not in your library, so it will not be added. Add it with “+ Add Exercise”, or say it the way the library names it.</small>`);
     return `<div class="ns-check quick-row${known ? "" : " unknown"}">
       <input type="checkbox" ${row.on && known ? "checked" : ""} ${known ? "" : "disabled"} aria-label="Add ${esc(row.name)}" onchange="state.modal.items[${i}].on=this.checked;render()">
-      <span>${row.letter ? `<b>${esc(row.letter)}</b> · ` : ""}${row.kind === "chain" ? `<span class="chain-mark">Chain</span> ` : ""}<b>${esc(row.name)}</b>${dose ? ` <span class="quick-dose">${esc(dose)}</span>` : ""}
+      <span>${row.date && row.date !== m.date ? `<b>${esc(fmtDayShort(row.date))}</b> · ` : ""}${row.letter ? `<b>${esc(row.letter)}</b> · ` : ""}${row.kind === "chain" ? `<span class="chain-mark">Chain</span> ` : ""}<b>${esc(row.name)}</b>${dose ? ` <span class="quick-dose">${esc(dose)}</span>` : ""}
         ${row.matched_by === "description" ? `<small>Matched from the handout description.</small>` : ""}
         ${row.note ? `<small>${esc(row.note)}</small>` : ""}
         ${pick}
         ${known ? (dose || row.kind === "chain" ? "" : `<small>Nothing else was said, so it gets the library's usual sets and reps.</small>`) : miss}
       </span></div>`;
   }).join("");
-  const count = (m.items || []).filter((row) => row.on && quickRowReady(row)).length;
+  const changeRows = (m.changes || []).map((change, i) => {
+    const info = quickChangeInfo(m, change, i);
+    return `<label class="ns-check quick-row${info.problem ? " unknown" : ""}">
+      <input type="checkbox" ${change.on && !info.problem ? "checked" : ""} ${info.problem ? "disabled" : ""} onchange="state.modal.changes[${i}].on=this.checked;render()">
+      <span>${esc(info.text)}${info.warn.map((line) => `<small class="quick-warn">${esc(line)}</small>`).join("")}${info.problem ? `<small class="quick-miss">${esc(info.problem)}</small>` : ""}</span></label>`;
+  }).join("");
+  const count = (m.items || []).filter((row) => row.on && quickRowReady(row)).length + (m.changes || []).filter((change, i) => quickChangeReady(m, change, i)).length;
   const titleRow = m.title ? `<label class="ns-check quick-row"><input type="checkbox" ${m.applyTitle ? "checked" : ""} onchange="state.modal.applyTitle=this.checked;render()"><span><b>Workout name</b> ${esc(m.title)}</span></label>` : "";
-  const plan = (m.items && m.items.length) || m.title;
-  const applyLabel = count || (m.applyTitle && m.title) ? "Apply this plan" : "Nothing to add";
-  return `<div class="modal-back"><div class="modal ns-modal quick-modal" role="dialog" aria-label="Quick add" onclick="event.stopPropagation()">
-    <h3>Quick add · ${esc(fmtDay(m.date))}</h3>
+  const plan = (m.items && m.items.length) || m.title || (m.changes && m.changes.length);
+  const applyLabel = count || (m.applyTitle && m.title) ? "Apply this plan" : "Nothing to apply";
+  return `<div class="modal-back"><div class="modal ns-modal quick-modal" role="dialog" aria-label="Quick add or change" onclick="event.stopPropagation()">
+    <h3>Quick add or change · ${esc(fmtDay(m.date))}</h3>
     <div class="modal-body">
-      <p class="ns-hint">Say or type the plan for this day, like “call it Lower body, then B: back squats, 5 sets of 5 at 100, last two sets at 7-8 RPE”. You see the change plan before anything is added.</p>
-      <textarea class="field" id="quick-text" data-focus="quick-text" rows="3" maxlength="600" placeholder="${canListen ? "Press the microphone and speak, or type here" : "Type here, or use your keyboard's microphone"}" oninput="state.modal.text=this.value;if(state.modal.items){state.modal.items=null;state.modal.title='';render()}">${esc(m.text || "")}</textarea>
+      <p class="ns-hint">Say or type the plan for this day, like “call it Lower body, then B: back squats, 5 sets of 5 at 100, last two sets at 7-8 RPE”. Or change what is on the calendar: “move Tuesday’s workout to Wednesday”, “add lunges to the B block and move B and C down”, “repeat Monday for three weeks”. You see the change plan before anything changes.</p>
+      ${quickScopeHtml(m)}
+      <textarea class="field" id="quick-text" data-focus="quick-text" rows="3" maxlength="600" placeholder="${canListen ? "Press the microphone and speak, or type here" : "Type here, or use your keyboard's microphone"}" oninput="typeQuickText(this.value)">${esc(m.text || "")}</textarea>
       <div class="ns-row">
         ${canListen ? `<button type="button" class="btn btn-secondary btn-sm${m.listening ? " quick-live" : ""}" aria-pressed="${!!m.listening}" ${m.busy ? "disabled" : ""} onclick="toggleQuickListening()">${m.listening ? "■ Stop listening" : "🎤 Speak"}</button>` : ""}
         <button type="button" class="btn btn-primary btn-sm" ${m.busy ? "disabled" : ""} onclick="readQuickAdd()">${m.busy ? "Reading…" : (m.items ? "Read it again" : "Read it")}</button>
       </div>
-      ${plan ? `<div class="quick-list">${titleRow}${rows}</div>` : ""}
-      <p class="ns-hint">What you say or type here, your library's exercise names, and your chain names are sent to the AI service, so leave out athletes' names. Matching to the library happens here, after that.${canListen ? " Your browser may use its maker's speech service to hear you." : ""}${m.cap != null ? ` ${Math.max(0, m.cap - m.used)} of today's ${m.cap} quick adds left for this gym.` : ""}</p>
+      ${m.question ? `<p class="quick-ask" role="status">${esc(m.question)}</p>` : ""}
+      ${plan ? `<div class="quick-list">${titleRow}${changeRows}${rows}</div>` : ""}
+      <p class="ns-hint">What you say or type here, your library's exercise and chain names, and the dates chosen above (workout and phase names, exercises, sets and reps, not notes) are sent to the AI service, so leave out athletes' names. Matching to the library happens here, after that.${canListen ? " Your browser may use its maker's speech service to hear you." : ""}${m.cap != null ? ` ${Math.max(0, m.cap - m.used)} of today's ${m.cap} quick adds left for this gym.` : ""}</p>
     </div>
     ${plan ? `<button class="full primary" type="button" ${count || (m.applyTitle && m.title) ? "" : "disabled"} onclick="addQuickItems()">${applyLabel}</button>` : ""}
     <button class="full" type="button" onclick="closeQuickAdd()">Cancel</button>
@@ -8117,6 +8472,90 @@ function entryHasWorkout(aid, date) {
   const day = (state.calendars[aid] || {})[date];
   return !!(day && day.items && day.items.length);
 }
+// ---- How far along each day is: the dots on the week strip and the month beside it ----
+// done: all of it is ticked off. partial: some of it. missed: a past workout with nothing ticked.
+// todo: nothing ticked, and nothing missed (today, a day to come, or only a questionnaire).
+const ENTRY_DOT_WORD = { done: "completed", partial: "started", missed: "missed", todo: "scheduled" };
+const ENTRY_PROGRESS_MS = 60000;
+function entryPersonId(aid) {
+  const me = state.auth && state.auth.user;
+  if (state.role === "athlete") return state.serverUserId || (me && me.id) || null;
+  const person = buildAthletes().find((a) => a.id === aid && !a.isGroup) || ATHLETES.find((a) => a.id === aid);
+  return (person && person.serverId) || null;
+}
+// The month grid runs in whole weeks, so it holds the week strip of any day in the month.
+function entryMonthSpan(month) {
+  const start = sundayOf(month + "-01");
+  return { start, end: addDays(sundayOf(addDays(shiftMonth(month, 1) + "-01", -1)), 6) };
+}
+function entryMonthShown() {
+  const own = state.entryDate.slice(0, 7);
+  return state.entryMonth && state.entryMonth.at === state.entryDate ? state.entryMonth.month : own;
+}
+function shiftEntryMonth(n) {
+  // Picking a day brings the calendar back to that day's month.
+  state.entryMonth = { at: state.entryDate, month: shiftMonth(entryMonthShown(), n) };
+  render();
+}
+function wantEntryProgress(aid, month) {
+  const userId = entryPersonId(aid);
+  if (!userId) return;
+  if (!state.entryProgress || state.entryProgress.userId !== userId) state.entryProgress = { userId, asked: {}, read: {}, days: {}, live: {} };
+  const book = state.entryProgress;
+  // Read again after a minute, so a coach watching a session sees it move.
+  if (book.asked[month] && Date.now() - book.asked[month] < ENTRY_PROGRESS_MS) return;
+  book.asked[month] = Date.now();
+  const span = entryMonthSpan(month);
+  api("GET", "/api/athletes/" + userId + "/progress?start=" + span.start + "&end=" + span.end).then((rows) => {
+    if (state.entryProgress !== book) return;
+    Object.keys(book.days).forEach((date) => { if (date >= span.start && date <= span.end) delete book.days[date]; });
+    (rows || []).forEach((row) => { book.days[row.date] = row; });
+    // What was just read is newer than what this page last saw of a day it has since left.
+    Object.keys(book.live).forEach((date) => { if (date !== state.entryDate && date >= span.start && date <= span.end) delete book.live[date]; });
+    book.read[month] = true;
+    renderQuiet();
+  }).catch((err) => console.error(err));
+}
+// The open day is counted from what is on the page, so its dot moves with each tick.
+function noteEntryProgress(aid, date, items, statuses, workoutId) {
+  const book = state.entryProgress;
+  const session = state.openSession;
+  if (!book || !session || !workoutId || session.workout_id !== workoutId || !items.length) return;
+  book.live[date] = {
+    items_total: statuses.length,
+    items_done: statuses.filter((st) => st.done >= st.total).length,
+    started: statuses.some((st) => st.done > 0),
+    questions_only: items.some((it) => it.type === "questionnaire") && items.every((it) => ["questionnaire", "note", "break"].indexOf(it.type) >= 0)
+  };
+}
+function entryDayState(aid, date) {
+  const book = state.entryProgress;
+  const row = book && book.userId === entryPersonId(aid) ? (book.live[date] || book.days[date]) : null;
+  if (!row) return entryHasWorkout(aid, date) ? "todo" : "none";
+  if (row.items_total > 0 && row.items_done >= row.items_total) return "done";
+  if (row.started || row.items_done > 0) return "partial";
+  return date < APP_TODAY && row.items_total > 0 && !row.questions_only ? "missed" : "todo";
+}
+function entryDot(st) {
+  return st === "none" ? "" : `<i class="entry-dot ${st}" aria-hidden="true"></i>`;
+}
+function entryMonthCard(aid, pick) {
+  const month = entryMonthShown();
+  const span = entryMonthSpan(month);
+  const cells = [];
+  for (let d = span.start; d <= span.end; d = addDays(d, 1)) {
+    const st = entryDayState(aid, d);
+    const cls = ["entry-cal-day", d.slice(0, 7) === month ? "" : "out", d === APP_TODAY ? "today" : "", d === state.entryDate ? "on" : ""].filter(Boolean).join(" ");
+    cells.push(`<button type="button" class="${cls}" aria-label="${esc(fmtShort(d) + (st === "none" ? "" : ", workout " + ENTRY_DOT_WORD[st]))}"${d === state.entryDate ? ' aria-current="date"' : ""} onclick="${pick.replace("$D", d)}">${+d.slice(8)}${entryDot(st)}</button>`);
+  }
+  return `<section class="ui-card entry-cal"><div class="ui-card-head plain">
+      <h2 class="ui-card-title">${MINI_CAL_MONTHS[+month.slice(5) - 1]} ${month.slice(0, 4)}</h2>
+      <div class="ui-inline"><button class="btn btn-ghost btn-icon" type="button" aria-label="Previous month" onclick="shiftEntryMonth(-1)">‹</button><button class="btn btn-ghost btn-icon" type="button" aria-label="Next month" onclick="shiftEntryMonth(1)">›</button></div>
+    </div><div class="ui-card-body">
+      <div class="entry-cal-grid">${["S", "M", "T", "W", "T", "F", "S"].map((d) => `<span class="dow" aria-hidden="true">${d}</span>`).join("")}${cells.join("")}</div>
+      <div class="entry-legend">${[["done", "Completed"], ["partial", "Started"], ["missed", "Missed"], ["todo", "Scheduled"]].map(([st, word]) => `<span>${entryDot(st)}${word}</span>`).join("")}</div>
+    </div></section>`;
+}
 function entryWeekStrip(aid, pick) {
   const days = Array.from({ length: 7 }, (_, i) => addDays(sundayOf(state.entryDate), i));
   const go = (d) => pick.replace("$D", d);
@@ -8124,8 +8563,9 @@ function entryWeekStrip(aid, pick) {
     <button class="btn btn-ghost btn-icon" type="button" aria-label="Previous week" onclick="${go(addDays(state.entryDate, -7))}">‹</button>
     <div class="entry-days">${days.map((d) => {
       const dt = new Date(d + "T12:00:00");
-      const cls = ["entry-day", d === state.entryDate ? "on" : "", d === APP_TODAY ? "today" : "", entryHasWorkout(aid, d) ? "has" : ""].filter(Boolean).join(" ");
-      return `<button class="${cls}" type="button" onclick="${go(d)}"><span>${dt.toLocaleDateString("en-US", { weekday: "short" })}</span><b>${dt.getDate()}</b></button>`;
+      const st = entryDayState(aid, d);
+      const cls = ["entry-day", d === state.entryDate ? "on" : "", d === APP_TODAY ? "today" : ""].filter(Boolean).join(" ");
+      return `<button class="${cls}" type="button" aria-label="${esc(fmtShort(d) + (st === "none" ? "" : ", workout " + ENTRY_DOT_WORD[st]))}" onclick="${go(d)}"><span>${dt.toLocaleDateString("en-US", { weekday: "short" })}</span><b>${dt.getDate()}</b>${entryDot(st)}</button>`;
     }).join("")}</div>
     <button class="btn btn-ghost btn-icon" type="button" aria-label="Next week" onclick="${go(addDays(state.entryDate, 7))}">›</button>
   </div>`;
@@ -8134,6 +8574,9 @@ function entryPageHtml(o) {
   const items = o.items || [];
   const statuses = items.map((it) => entryItemStatus(o.aid, state.entryDate, it)).filter(Boolean);
   const finished = statuses.filter((st) => st.done >= st.total).length;
+  wantEntryProgress(o.aid, state.entryDate.slice(0, 7));
+  wantEntryProgress(o.aid, entryMonthShown());
+  if (!o.loading) noteEntryProgress(o.aid, state.entryDate, items, statuses, o.workoutId);
   const summary = o.summary;
   const unit = o.unit || "kg";
   // Until the saved sets arrive, the list would read as not started, so it says it is loading
@@ -8172,6 +8615,7 @@ function entryPageHtml(o) {
             <div class="ui-stat"><label class="label" for="session-minutes">Duration</label>${durationField(items)}</div>
           </div></div>
         </section>
+        ${entryMonthCard(o.aid, o.pick)}
         ${entryPrPanel(o.aid, items)}
         ${o.extra || ""}
       </div>
@@ -8247,6 +8691,7 @@ function entryView() {
     name: athleteObj.name,
     title: day.title || (day.items.length ? "Workout" : "Rest"),
     items: day.items,
+    workoutId: day.savedWorkoutId,
     listHtml: entryListHtml(activeWho, state.entryDate, day.items),
     pick: "state.entryDate='$D';render()",
     actions,
@@ -8272,6 +8717,7 @@ function athleteEntryView() {
     name: who.name,
     title: day.items.length ? (day.title || "Workout") : "Rest",
     items: day.items,
+    workoutId: day.workoutId,
     listHtml: entryListHtml(who.id, state.entryDate, day.items, "athlete"),
     pick: "selectEntryDate('$D')",
     actions: `${unitSelect(who.id)}
@@ -10688,7 +11134,8 @@ const LAYER_HINTS = {
   gym: "Changes reach every coach in your gym who has not set their own value. Days already built do not change.",
   shared: "Changes are the starting point for every gym. Gyms and coaches with their own values keep them."
 };
-const NAME_LOCK_HINT = "Only the coach who added it can rename it or change its category.";
+const NAME_LOCK_HINT = "Only the coach who made it, or a gym admin, can rename it or change its category.";
+const NAME_SCOPE_HINT = "A new name or category is for every coach in your gym.";
 function layerSourceKey(key) {
   return key === "add_intensity" || key === "remove_intensity" || key === "intensity_value" ? "intensity_kind" : key;
 }
@@ -10698,7 +11145,7 @@ function annotateLayerFields(m) {
   (m.fields || []).forEach((f) => {
     if (f.key === "name" || f.key === "category") {
       f.disabled = !!m.lockName;
-      if (m.lockName && f.key === "name") f.hint = NAME_LOCK_HINT;
+      if (f.key === "name") f.hint = m.lockName ? NAME_LOCK_HINT : NAME_SCOPE_HINT;
       return;
     }
     if (f.key === "intensity_value" || f.key === "remove_intensity") return;
@@ -10792,6 +11239,26 @@ function changedLibraryValues(payload, baseline, reset) {
   }
   return out;
 }
+// Days, chains and handout descriptions already on the page keep pointing at an exercise that was
+// renamed. Renaming a shared one gives the gym its own version, which has a new id.
+function followExercise(oldId, saved, oldName) {
+  const was = String(oldName || "").toLowerCase();
+  Object.keys(state.calendars || {}).forEach((who) => Object.keys(state.calendars[who] || {}).forEach((date) => {
+    ((state.calendars[who][date] || {}).items || []).forEach((it) => {
+      if (it.exerciseId === oldId) it.exerciseId = saved.id;
+      if (was && it.type !== "note" && String(it.name || "").toLowerCase() === was) it.name = saved.name;
+    });
+  }));
+  if (oldId === saved.id) return;
+  (state.chains || []).forEach((chain) => (chain.members || []).forEach((member) => {
+    if (member.exercise_id === oldId) member.exercise_id = saved.id;
+  }));
+  const rows = state.descriptions && state.descriptions.rows;
+  if (rows && rows[oldId]) {
+    rows[saved.id] = Object.assign({}, rows[oldId], { exercise_id: saved.id });
+    delete rows[oldId];
+  }
+}
 async function saveLibraryEdit(id, values) {
   const m = state.modal;
   const row = state.serverExercises.find((e) => e.id === id);
@@ -10807,6 +11274,7 @@ async function saveLibraryEdit(id, values) {
     const updated = await api("PUT", "/api/exercises/" + id, body);
     Object.assign(row, updated);
     syncCatalogExercise(updated, previous || updated.name);
+    followExercise(id, updated, previous);
     toast(body.scope === "gym" ? "Gym defaults saved" : body.scope === "shared" ? "Shared defaults saved" : "Exercise saved");
   } catch (err) {
     toast(err.message || "Could not save exercise");
@@ -14200,6 +14668,8 @@ window.closeQuickAdd = closeQuickAdd;
 window.toggleQuickListening = toggleQuickListening;
 window.readQuickAdd = readQuickAdd;
 window.addQuickItems = addQuickItems;
+window.typeQuickText = typeQuickText;
+window.setQuickScope = setQuickScope;
 window.openSearch = openSearch;
 window.addFromCatalog = addFromCatalog;
 window.createExercise = createExercise;
@@ -15360,6 +15830,7 @@ function stayInSignInSheet() {
 window.saveInfo = saveInfo;
 window.openInstallHelp = openInstallHelp;
 window.shiftMine = shiftMine;
+window.shiftEntryMonth = shiftEntryMonth;
 window.setMineMode = setMineMode;
 window.mineToday = mineToday;
 window.dismissInstallBanner = dismissInstallBanner;

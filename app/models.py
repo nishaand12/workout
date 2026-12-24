@@ -259,9 +259,13 @@ class Exercise(Base):
     default_stations = Column(Text, default="")
     # Athletes just tick this off. No weight or rep entry.
     completion_only = Column(Boolean, default=False, nullable=False)
-    # The coach who added it. Only they, or the app owner, rename it or change its category.
     created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    # Set on a gym's own version of a shared exercise: the shared one it stands in for, which that
+    # gym no longer sees. Made when a coach renames a shared exercise (library.gym_version).
+    replaces_id = Column(Integer, ForeignKey("exercises.id", ondelete="SET NULL"), nullable=True, index=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+    replaces = relationship("Exercise", remote_side=[id], foreign_keys=[replaces_id], lazy="selectin")
 
     workout_links = relationship("WorkoutExercise", back_populates="exercise", cascade="all, delete-orphan")
     records = relationship("PersonalRecord", back_populates="exercise", cascade="all, delete-orphan")
@@ -276,6 +280,12 @@ class Exercise(Base):
     @property
     def questions(self):
         return [item.question for item in self.question_items if item.question is not None]
+
+    @property
+    def renamed_from(self):
+        """The shared list's name for it, when this is a gym's own version under another name."""
+        shared = self.replaces if self.replaces_id else None
+        return shared.name if shared is not None and shared.name != self.name else ""
 
 
 class Question(Base):

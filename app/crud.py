@@ -666,7 +666,7 @@ def create_exercise(db: Session, exercise_in: ExerciseCreate, user: Optional[Use
     payload = prepare_exercise_write(exercise_in.model_dump())
     exercise = Exercise(**payload)
     exercise.created_by = user.id if user is not None else None
-    exercise.gym_id = library.gym_for_new(user, exercise.category)
+    exercise.gym_id = library.gym_for_new(db, user, exercise.category, exercise.name)
     db.add(exercise)
     db.flush()
     if "question" in (exercise.category or "").lower():
@@ -679,9 +679,11 @@ def _exercise_name_taken(db: Session, name: str, ex: Exercise, gym_id: Optional[
     return library.find_by_name(db, gym_id, name, ignore_id=ex.id) is not None
 
 
-def _write_identity(db: Session, user: User, ex: Exercise, raw: dict) -> None:
-    """Rename or recategorise the shared row. Sending the name and category it already has is not
-    a change, so the editor can always send them."""
+def _write_identity(db: Session, user: User, ex: Exercise, raw: dict) -> Exercise:
+    """Rename or recategorise an exercise, and return the row that now holds it: the same one, or
+    the gym's own version when a coach changes a shared exercise they did not add. Sending the
+    name and category it already has is not a change, so the editor can always send them."""
+    new_name, new_category = ex.name, ex.category
     if "name" in raw and raw["name"] is not None:
         name = str(raw["name"]).strip()[:255]
         if not name:
@@ -690,18 +692,26 @@ def _write_identity(db: Session, user: User, ex: Exercise, raw: dict) -> None:
             library.require_identity_edit(user, ex)
             if _exercise_name_taken(db, name, ex, user.gym_id):
                 raise HTTPException(status_code=400, detail="Exercise with this name already exists")
-            ex.name = name
+            new_name = name
     if "category" in raw and raw["category"] is not None:
         category = canonical_category(raw["category"])
         if category != canonical_category(ex.category):
             library.require_identity_edit(user, ex)
             if library.is_questionnaire(category) != library.is_questionnaire(ex.category):
                 raise HTTPException(status_code=400, detail="An exercise cannot become a questionnaire, or the other way round. Make a new one instead.")
-            ex.category = category
-            if category == "Notes":
-                ex.default_sets = 0
-                ex.intensity_kind = ""
-                ex.intensity_value = ""
+            new_category = category
+    if (new_name, new_category) == (ex.name, ex.category):
+        return ex
+    if ex.gym_id is None and not library.edits_shared_row(user, ex):
+        ex = library.gym_version(db, user, ex, new_name, new_category)
+    ex.name = new_name
+    if new_category != ex.category or canonical_category(new_category) == "Notes":
+        ex.category = new_category
+        if canonical_category(new_category) == "Notes":
+            ex.default_sets = 0
+            ex.intensity_kind = ""
+            ex.intensity_value = ""
+    return ex
 
 
 def _layered_write(raw: dict, view) -> dict:
@@ -717,16 +727,17 @@ def _layered_write(raw: dict, view) -> dict:
 
 
 def update_exercise(db: Session, user: User, exercise_id: int, exercise_in: ExerciseUpdate):
-    """Save an exercise from the editor. The name and category go to the shared row (its creator
-    or the app owner only). Defaults go to the layer `scope` names: the coach's own (the
-    default), their gym's (gym admins), or the shared list's (the app owner)."""
+    """Save an exercise from the editor. A new name or category goes to the shared row when its
+    creator or the app owner makes it, else to the gym's own version. Defaults go to the layer
+    `scope` names: the coach's own (the default), their gym's (gym admins), or the shared list's
+    (the app owner)."""
     ex = library.find_visible(db, user, exercise_id)
     if not ex:
         return None
     raw = exercise_in.model_dump(exclude_unset=True)
     scope = library.require_scope(user, raw.pop("scope", None) or "coach")
     reset = raw.pop("reset_fields", None) or []
-    _write_identity(db, user, ex, raw)
+    ex = _write_identity(db, user, ex, raw)
     db.flush()
     view = library.resolve_at(db, user, ex, scope)
     library.write_defaults(db, user, ex, _layered_write(raw, view), scope, reset)
@@ -774,7 +785,7 @@ def bulk_import_exercises(db: Session, user: User, rows: list, on_existing: str 
                 payload["name"] = name[:255]
                 exercise = Exercise(**payload)
                 exercise.created_by = user.id
-                exercise.gym_id = library.gym_for_new(user, exercise.category)
+                exercise.gym_id = library.gym_for_new(db, user, exercise.category, exercise.name)
                 db.add(exercise)
                 db.flush()
                 if "question" in (exercise.category or "").lower():
@@ -791,14 +802,14 @@ def bulk_import_exercises(db: Session, user: User, rows: list, on_existing: str 
             if not update or not filled:
                 skipped += 1
                 continue
-            # The file's values become this coach's own defaults. A new category changes the
-            # shared row, so only the exercise's creator (or the app owner) can do that.
+            # The file's values become this coach's own defaults. A new category is saved the way
+            # the editor saves one.
             if "category" in filled and canonical_category(filled["category"]) != canonical_category(existing.category):
                 if library.can_edit_identity(user, existing):
-                    _write_identity(db, user, existing, {"category": filled["category"]})
+                    existing = _write_identity(db, user, existing, {"category": filled["category"]})
                     db.flush()
                 else:
-                    errors.append({"row": index, "message": f"{name}: category not changed. Only the coach who added it can change that."})
+                    errors.append({"row": index, "message": f"{name}: category not changed. Only the coach who made it can change that."})
             filled.pop("category", None)
             view = library.resolve_at(db, user, existing, "coach")
             library.write_defaults(db, user, existing, _layered_write(filled, view), "coach")
@@ -4807,7 +4818,7 @@ def assign_workout_to_athlete(db: Session, coach: User, athlete_id: int, title: 
     access.assert_own_athlete(db, coach, athlete)
     exercise = library.find_by_name(db, coach.gym_id, exercise_name)
     if not exercise:
-        exercise = Exercise(name=exercise_name, category="Strength", gym_id=library.gym_for_new(coach, "Strength"))
+        exercise = Exercise(name=exercise_name, category="Strength", gym_id=library.gym_for_new(db, coach, "Strength", exercise_name))
         db.add(exercise)
         db.flush()
     workout = Workout(
@@ -4889,6 +4900,29 @@ def workout_progress(workout, session) -> dict:
         if len(done_sets.get(row.id, ())) >= need:
             done += 1
     return {"items_total": total, "items_done": done, "started": bool(done_sets)}
+
+
+def athlete_progress(db: Session, viewer: User, user_id: int, start: str, end: str) -> List[dict]:
+    """How far along an athlete is on each scheduled day from start to end, one row per day.
+
+    For the dots in Workout Entry. An athlete reads their own; a coach, their athletes'.
+    """
+    person = db.query(User).filter(User.id == user_id).first()
+    if viewer.id != user_id:
+        access.require_staff_of(db, viewer, person, "That athlete is not on a team you lead.")
+    days = {}
+    for row in schedule_for_athlete(db, person, start=start, end=end, with_workouts=True):
+        if not row["exercise_count"]:
+            continue
+        day = days.setdefault(row["scheduled_date"], {
+            "date": row["scheduled_date"], "items_total": 0, "items_done": 0, "started": False, "questions_only": True,
+        })
+        day["items_total"] += row["items_total"]
+        day["items_done"] += row["items_done"]
+        day["started"] = day["started"] or row["started"]
+        # A day with only a questionnaire is never a missed workout.
+        day["questions_only"] = day["questions_only"] and recurring.questions_only(row["workout"])
+    return [days[date] for date in sorted(days)]
 
 
 def schedule_for_athlete(

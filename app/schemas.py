@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 # Exercise Schemas
 class ExerciseBase(BaseModel):
@@ -113,6 +113,8 @@ class ExerciseResponse(ExerciseBase):
     inherited: Dict[str, Any] = {}
     # Whether this person may rename it or change its category.
     can_edit_name: bool = False
+    # The shared list's name for it, when this gym calls it something else. Saved programs still say it.
+    renamed_from: str = ""
     model_config = ConfigDict(from_attributes=True)
 
 # Workout Exercise Schemas
@@ -585,8 +587,35 @@ class HandoutDescriptionWrite(BaseModel):
     image_end_url: Optional[str] = None
     discard_draft: bool = False
 
+class QuickCalendarItem(BaseModel):
+    # What the page calls it, so a change can point back at it.
+    ref: str = Field("", max_length=16)
+    letter: str = Field("", max_length=4)
+    name: str = Field("", max_length=255)
+    kind: str = Field("", max_length=20)
+    dose: str = Field("", max_length=200)
+
+class QuickCalendarDay(BaseModel):
+    date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    title: str = Field("", max_length=255)
+    items: List[QuickCalendarItem] = Field([], max_length=60)
+
+class QuickCalendarPhase(BaseModel):
+    name: str = Field("", max_length=255)
+    start: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    end: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+
 class QuickAddAsk(BaseModel):
     text: str = ""
+    # The day the dialog was opened on, and the calendar around it. Without them, only exercises
+    # can be added.
+    date: Optional[str] = Field(None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    today: Optional[str] = Field(None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    # The dates the coach chose to work in. Only their days are sent.
+    start: Optional[str] = Field(None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    end: Optional[str] = Field(None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    days: List[QuickCalendarDay] = Field([], max_length=182)
+    phases: List[QuickCalendarPhase] = Field([], max_length=60)
 
 class QuickAddCandidate(BaseModel):
     kind: str = "exercise"
@@ -613,10 +642,38 @@ class QuickAddItem(BaseModel):
     intensity_kind: str = ""
     tempo: str = ""
     note: str = ""
+    # The day it goes on, when that is not the day the dialog was opened on.
+    date: str = ""
+
+class QuickChange(BaseModel):
+    """One change to what is already on the calendar. `op` says which of the rest it uses."""
+    op: str
+    date: str = ""
+    to: str = ""
+    ref: str = ""
+    letter: str = ""
+    by: int = 0
+    weeks: int = 0
+    until: str = ""
+    title: str = ""
+    clear_note: bool = False
+    sets: str = ""
+    reps: str = ""
+    load: str = ""
+    rest: str = ""
+    time: str = ""
+    distance: str = ""
+    intensity: str = ""
+    intensity_kind: str = ""
+    tempo: str = ""
+    note: str = ""
 
 class QuickAddAnswer(BaseModel):
     title: str = ""
     items: List[QuickAddItem] = []
+    changes: List[QuickChange] = []
+    # What the coach has to say more clearly, when part of it could not be placed.
+    question: str = ""
     used: int = 0
     cap: int = 0
 
@@ -1005,6 +1062,14 @@ class ScheduleItem(BaseModel):
     started: bool = False
     # The day's full workout, when asked for with ?workouts=true.
     workout: Optional[WorkoutDetailResponse] = None
+
+class DayProgress(BaseModel):
+    """How far along an athlete is on one scheduled day, counted in exercises."""
+    date: str
+    items_total: int = 0
+    items_done: int = 0
+    started: bool = False
+    questions_only: bool = False
 
 
 # Invoices
