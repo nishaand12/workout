@@ -160,7 +160,7 @@ class Round10Tests(unittest.TestCase):
                 "name": "Ava New", "email": f"ava.{self.stamp}@example.com", "team_id": team_id,
             }, headers=auth)
         self.assertEqual(again.status_code, 201, again.text)
-        self.assertIsNone(again.json()["invite_status"])
+        self.assertEqual(again.json()["invite_status"], "just_added")
         self.assertEqual(again_fake.calls, [])
 
     def test_a_calendar_from_another_gym_cannot_be_picked(self):

@@ -14,12 +14,13 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy import func, inspect, text
 
 from app.config import settings
 from app.database import Base, engine, get_db, SessionLocal
-from app.models import Workout, Exercise
+from app.models import Calendar, Workout, Exercise
 from app import access
 from app import library
 from app.schemas import (
@@ -102,6 +103,10 @@ def ensure_schema_migrations():
             ("distance_unit", "VARCHAR(16) DEFAULT 'm'"),
             ("calendar_id", "INTEGER"),
             ("password_is_temporary", "BOOLEAN DEFAULT FALSE"),
+            ("reset_hash", "VARCHAR(255)"),
+            ("reset_sent_at", "TIMESTAMP"),
+            ("reset_count", "INTEGER DEFAULT 0 NOT NULL"),
+            ("welcome_sent_at", "TIMESTAMP"),
             # A patient who opens their workouts from an emailed link, and the last day a
             # workout reminder went to them.
             ("link_sign_in", "BOOLEAN DEFAULT FALSE"),
@@ -133,6 +138,10 @@ def ensure_schema_migrations():
         # Older databases stored only the date. A slot is "YYYY-MM-DD HH:MM".
         if not str(engine.url).startswith("sqlite"):
             statements.append("ALTER TABLE users ALTER COLUMN reminded_on TYPE VARCHAR(32)")
+
+    if "join_codes" in tables and "calendar_id" not in {c["name"] for c in inspector.get_columns("join_codes")}:
+        statements.append("ALTER TABLE join_codes ADD COLUMN calendar_id INTEGER REFERENCES calendars(id) ON DELETE CASCADE")
+        statements.append("CREATE INDEX IF NOT EXISTS ix_join_codes_calendar_id ON join_codes (calendar_id)")
 
     if "gyms" in tables:
         gym_cols = {c["name"] for c in inspector.get_columns("gyms")}
@@ -385,7 +394,7 @@ async def lifespan(app: FastAPI):
             if not settings.SUPABASE_URL:
                 crud.seed_default_users(db)
             crud.scrub_visible_brand(db)
-            crud.migrate_to_calendars(db)
+            crud.migrate_to_calendars(db, make_calendars=db.query(Calendar.id).first() is None)
             crud.migrate_hidden_to_coaches(db)
             library.assign_chains_to_gyms(db)
             crud.backfill_questionnaire_questions(db)
@@ -1194,8 +1203,8 @@ def login_user(login_in: UserLogin, db: Session = Depends(get_db)):
     identity = login_in.identifier
     if not identity:
         raise HTTPException(status_code=400, detail="Username or email is required.")
-    user = crud.get_user_by_email_or_username(db, identity)
-    if not user or not crud.verify_password(login_in.password, user.password_hash):
+    user = crud.sign_in(db, identity, login_in.password)
+    if not user:
         raise HTTPException(status_code=401, detail="Invalid username/email or password.")
     if not user.is_active:
         raise HTTPException(status_code=403, detail="Account is disabled.")
@@ -1292,10 +1301,16 @@ async def sync_supabase_user(req: SupabaseAuthSync, db: Session = Depends(get_db
     return {"access_token": access_token, "token_type": "bearer", "user": user}
 
 @app.post("/api/auth/reset-password-request")
-async def reset_password_request(req: PasswordResetRequest):
-    # The reset email itself comes from Supabase. This answer never carries a token, because a
-    # token here would sign anyone in as whoever owns the email they typed.
-    return {"message": "If this email is registered, password reset instructions have been sent."}
+def reset_password_request(req: PasswordResetRequest, db: Session = Depends(get_db)):
+    """Email a temporary password. The answer never says what it is, or whether there is an account."""
+    if not notify.email_ready() and not (settings.SUPABASE_URL and settings.SUPABASE_SERVICE_ROLE_KEY):
+        return {"message": "Email is not set up here, so nothing was sent. Ask your coach for a new password."}
+    email = (req.email or "").strip().lower()
+    user = crud.get_user_by_email_or_username(db, email) if "@" in email else None
+    if user and user.email.lower() == email and user.is_active and not crud.is_placeholder_email(email):
+        if _send_reset(db, user)["status"] == "failed":
+            raise HTTPException(status_code=502, detail="The email could not be sent. Try again in a few minutes.")
+    return {"message": f"If {email} has an account, a temporary password is on its way. It can take a few minutes. Check your spam folder too."}
 
 @app.post("/api/auth/reset-password")
 async def reset_password(req: PasswordResetConfirm, db: Session = Depends(get_db)):
@@ -1333,7 +1348,7 @@ def change_password(req: PasswordChange, request: Request, db: Session = Depends
     if not req.new_password or len(req.new_password) < 6:
         raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
     # Someone who has only ever signed in with Google has no password to give.
-    if current_user.password_hash and not crud.verify_password(req.current_password or "", current_user.password_hash):
+    if current_user.password_hash and not crud.password_matches(req.current_password or "", current_user.password_hash, current_user.password_is_temporary):
         raise HTTPException(status_code=400, detail="The current password is not right.")
     crud.set_own_password(db, current_user, req.new_password)
     return {"message": "Password changed."}
@@ -1808,17 +1823,45 @@ def unhide_chain(
 ):
     return crud.unhide_chain_for_coach(db, current_user, chain_id)
 
-def _send_welcome(user: crud.User, password: str, redirect_to: Optional[str], coach: crud.User) -> dict:
+def _add_once(db: Session, add):
+    """Run add(). Two requests at the same moment can both find the address free; the one that
+    loses runs again and finds the account the other made."""
+    try:
+        return add()
+    except IntegrityError:
+        db.rollback()
+        return add()
+
+def _send_welcome(db: Session, user: crud.User, password: str, redirect_to: Optional[str], coach: crud.User) -> dict:
     """Email a new athlete how to sign in: their email address and a temporary password.
 
     wourkout's own email (Resend) is used when it is set up. Otherwise Supabase sends its invite,
     with the password handed to its template. Returns send_login_invite's {"status", "message"}.
     """
+    sent = _welcome_email(user, password, redirect_to, coach)
+    if sent["status"] not in ("sent", "reset_sent"):
+        crud.welcome_not_sent(db, user)
+    return sent
+
+def _welcome_email(user: crud.User, password: str, redirect_to: Optional[str], coach: crud.User) -> dict:
     if notify.email_ready() and not crud.is_placeholder_email(user.email):
         link = settings.APP_URL or crud._invite_redirect(redirect_to) or ""
         if notify.send_welcome_email(user, password, link, coach):
             return {"status": "sent", "message": f"Welcome email with a temporary password sent to {user.email}."}
+        return {"status": "failed", "message": f"The welcome email to {user.email} could not be sent. Give them the temporary password yourself, or use Send invite to try again."}
     return crud.send_login_invite(user.email, user.name, redirect_to, temp_password=password)
+
+def _send_reset(db: Session, user: crud.User, redirect_to: Optional[str] = None) -> dict:
+    """Email a temporary password to someone who has a password of their own, which keeps working."""
+    if not notify.email_ready():
+        return crud.send_login_invite(user.email, user.name, redirect_to)
+    password = crud.start_password_reset(db, user)
+    if not password:
+        return {"status": "waiting", "message": f"A temporary password was sent to {user.email} not long ago. Ask them to check their spam folder, or try again later."}
+    if not notify.send_reset_email(user, password, settings.APP_URL or crud._invite_redirect(redirect_to) or ""):
+        crud.cancel_password_reset(db, user)
+        return {"status": "failed", "message": f"The email to {user.email} could not be sent. Try again in a few minutes."}
+    return {"status": "sent", "message": f"A temporary password was emailed to {user.email}. It works for {crud.RESET_HOURS} hours, and the password they chose still works too."}
 
 def _tell_existing_coach(user: crud.User, was_coach: bool, redirect_to: Optional[str], admin: crud.User) -> dict:
     """Someone who already had an account was added as a coach: no new password, so say what happened."""
@@ -1835,9 +1878,9 @@ def _tell_existing_coach(user: crud.User, was_coach: bool, redirect_to: Optional
 def add_coach(body: GymMemberCreate, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
     before = crud.get_user_by_email_or_username(db, body.email.strip().lower())
     was_coach = bool(before and ("coach" in before.roles or before.role == "coach"))
-    user, password = crud.add_gym_coach(db, current_user, body.name, body.email)
+    user, password = _add_once(db, lambda: crud.add_gym_coach(db, current_user, body.name, body.email))
     if password:
-        invite = _send_welcome(user, password, body.redirect_to, current_user)
+        invite = _send_welcome(db, user, password, body.redirect_to, current_user)
     else:
         invite = _tell_existing_coach(user, was_coach, body.redirect_to, current_user)
     return {
@@ -1856,17 +1899,24 @@ def remove_coach(user_id: int, transfer_to: Optional[int] = Query(None), db: Ses
 def add_athlete(body: GymMemberCreate, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
     if not body.team_id:
         raise HTTPException(status_code=400, detail="An athlete belongs to exactly one team.")
-    user, password = crud.add_gym_athlete(
+    user, password = _add_once(db, lambda: crud.add_gym_athlete(
         db, current_user, body.name, body.email, body.team_id,
         calendar_id=body.calendar_id, new_calendar=body.new_calendar,
-    )
+    ))
+    if not password and crud.just_welcomed(user):
+        return {
+            "user": user, "temporary_password": None, "invite_status": "just_added",
+            "invite_message": f"{user.name} was added a moment ago and their email has already gone to {user.email}. Nothing was sent again.",
+        }
     if body.link_only and links.athlete_only(user):
         # A patient: no password to hand over, only a link that opens their workouts.
         sent = links.send_program_link(db, current_user, user, body.redirect_to)
+        if sent["status"] != "sent":
+            crud.welcome_not_sent(db, user)
         db.refresh(user)
         return {"user": user, "temporary_password": None, "invite_status": sent["status"], "invite_message": sent["message"], "invite_link": sent["link"]}
     # Only a brand-new account needs onboarding; someone already in the system can sign in already.
-    invite = _send_welcome(user, password, body.redirect_to, current_user) if password else None
+    invite = _send_welcome(db, user, password, body.redirect_to, current_user) if password else None
     return {
         "user": user,
         "temporary_password": password,
@@ -1917,11 +1967,16 @@ def invite_athlete(user_id: int, body: LoginInviteRequest, db: Session = Depends
     if not access.is_admin(current_user):
         access.assert_own_athlete(db, current_user, athlete)
     # Someone still on the password they were given gets a new one, since the old one is not
-    # kept anywhere to send again. Someone who chose their own gets a set-password link.
+    # kept anywhere to send again. Someone who chose their own is emailed a temporary one,
+    # which the coach is not shown.
     if athlete.password_is_temporary and not crud.is_placeholder_email(athlete.email):
         password = crud.issue_temporary_password(db, athlete)
-        return {**_send_welcome(athlete, password, body.redirect_to, current_user), "temporary_password": password}
-    return crud.send_login_invite(athlete.email, athlete.name, body.redirect_to)
+        if not password:
+            return {"status": "waiting", "message": f"An email with a temporary password went to {athlete.email} less than a minute ago, so another was not sent. Ask them to check their spam folder."}
+        return {**_send_welcome(db, athlete, password, body.redirect_to, current_user), "temporary_password": password}
+    if crud.is_placeholder_email(athlete.email):
+        return {"status": "no_email", "message": "No invite sent: this athlete has no real email address."}
+    return _send_reset(db, athlete, body.redirect_to)
 
 @app.post("/api/gym/athletes/bulk", response_model=BulkAthleteUploadResponse, status_code=status.HTTP_201_CREATED)
 def add_athletes_bulk(
@@ -1936,7 +1991,7 @@ def add_athletes_bulk(
     for row in result["users"]:
         user = row["user"]
         if row.get("temporary_password") and not crud.is_placeholder_email(user.email):
-            invite = _send_welcome(user, row["temporary_password"], body.redirect_to, current_user)
+            invite = _send_welcome(db, user, row["temporary_password"], body.redirect_to, current_user)
             row["invite_status"], row["invite_message"] = invite["status"], invite["message"]
     return result
 
@@ -2085,7 +2140,7 @@ def create_gym(body: GymCreate, db: Session = Depends(get_db), current_user: cru
 
 @app.post("/api/join-codes", response_model=JoinCodeResponse, status_code=status.HTTP_201_CREATED)
 def create_join_code(body: JoinCodeCreate, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
-    return crud.create_join_code(db, current_user, body.kind, body.team_id)
+    return crud.create_join_code(db, current_user, body.kind, body.team_id, body.calendar_id)
 
 @app.get("/api/join-codes", response_model=List[JoinCodeResponse])
 def get_join_codes(db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):

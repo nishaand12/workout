@@ -795,8 +795,10 @@ class GymCreate(BaseModel):
     name: str
 
 class JoinCodeCreate(BaseModel):
-    kind: str  # 'gym' or 'team'
+    kind: str  # 'gym', 'team' or 'calendar'
+    # The group a new athlete joins. A calendar code may leave it out when there is only one.
     team_id: Optional[int] = None
+    calendar_id: Optional[int] = None
 
 class JoinCodeRedeem(BaseModel):
     code: str
@@ -808,6 +810,8 @@ class JoinCodeResponse(BaseModel):
     gym_id: int
     team_id: Optional[int] = None
     team_name: Optional[str] = None
+    calendar_id: Optional[int] = None
+    calendar_name: Optional[str] = None
     model_config = ConfigDict(from_attributes=True)
 
 class GymPerson(BaseModel):

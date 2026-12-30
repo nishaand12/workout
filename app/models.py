@@ -51,6 +51,13 @@ class User(Base):
     # True while the password is the one a coach's welcome email gave out, until the person
     # chooses their own.
     password_is_temporary = Column(Boolean, default=False, nullable=False)
+    # A temporary password emailed by Forgot password. The account's own password keeps working
+    # until this one is used, so asking for one cannot lock anybody out.
+    reset_hash = Column(String(255), nullable=True)
+    reset_sent_at = Column(DateTime, nullable=True)
+    reset_count = Column(Integer, default=0, nullable=False)
+    # When the last welcome email or invite went out, so a second click does not send another.
+    welcome_sent_at = Column(DateTime, nullable=True)
     supabase_uid = Column(String(128), unique=True, index=True, nullable=True)
     # Active view. A login may also hold other roles via the flags below.
     role = Column(String(50), default="athlete", index=True)  # 'coach', 'athlete', 'admin' (or legacy 'student')
@@ -198,24 +205,31 @@ class RecurringQuestionnaire(Base):
 
 
 class JoinCode(Base):
-    """Gym code (admin → new coach) or team code (coach → new athlete). No other kinds."""
+    """Gym code (admin → new coach), team code (coach → new athlete, on no calendar), or calendar
+    code (coach → new athlete, on that team and following that calendar). No other kinds."""
     __tablename__ = "join_codes"
 
     id = Column(Integer, primary_key=True, index=True)
     code = Column(String(16), unique=True, nullable=False, index=True)
-    kind = Column(String(10), nullable=False, index=True)  # 'gym' or 'team'
+    kind = Column(String(10), nullable=False, index=True)  # 'gym', 'team' or 'calendar'
     gym_id = Column(Integer, ForeignKey("gyms.id", ondelete="CASCADE"), nullable=False, index=True)
     team_id = Column(Integer, ForeignKey("groups.id", ondelete="CASCADE"), nullable=True, index=True)
+    calendar_id = Column(Integer, ForeignKey("calendars.id", ondelete="CASCADE"), nullable=True, index=True)
     created_by_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     gym = relationship("Gym")
     team = relationship("Group")
+    calendar = relationship("Calendar")
     created_by = relationship("User")
 
     @property
     def team_name(self):
         return self.team.name if self.team_id and self.team else None
+
+    @property
+    def calendar_name(self):
+        return self.calendar.name if self.calendar_id and self.calendar else None
 
 class WorkoutAssignment(Base):
     __tablename__ = "workout_assignments"

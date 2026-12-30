@@ -330,8 +330,30 @@ def send_welcome_email(user: User, password: str, link: str, coach: Optional[Use
         f"  Temporary password: {password}",
         "",
         "Once you are in, you can choose your own password under Profile.",
+        "If you have more than one of these emails, use the newest. Only its password works.",
+        "If you cannot get in, choose Forgot password on the sign-in page to be sent another.",
     ]
     return send_email(user.email, "Welcome to wourkout: how to sign in", "\n".join(lines), footer=False)
+
+
+def send_reset_email(user: User, password: str, link: str) -> bool:
+    """A temporary password for someone who cannot sign in."""
+    first = (user.name or "").strip().split(" ")[0] or "there"
+    lines = [
+        f"Hi {first},",
+        "",
+        "Here is a temporary password for your wourkout account.",
+        "",
+        f"Sign in at {link} with:" if link else "Sign in with:",
+        f"  Email: {user.email}",
+        f"  Temporary password: {password}",
+        "",
+        f"It works for {crud.RESET_HOURS} hours. Once you are in, choose your own password under Profile.",
+        "If you have more than one of these emails, use the newest.",
+        "",
+        "If you did not ask for this, ignore it. Your own password still works.",
+    ]
+    return send_email(user.email, "Your temporary wourkout password", "\n".join(lines), footer=False)
 
 
 def send_coach_role_email(user: User, link: str, admin: Optional[User] = None) -> bool:
