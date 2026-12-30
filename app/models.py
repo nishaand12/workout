@@ -820,3 +820,13 @@ class HealthWorkout(Base):
     started = Column(String(5), nullable=False)  # HH:MM on the phone's clock
     name = Column(String(60), nullable=False)
     minutes = Column(Integer, nullable=False)
+
+
+class LinkedSignIn(Base):
+    """One more Google or Apple login that opens an account, beside users.supabase_uid. Apple can
+    hide a person's address, so its login often shares no email with the account it belongs to."""
+    __tablename__ = "linked_sign_ins"
+
+    supabase_uid = Column(String(128), primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

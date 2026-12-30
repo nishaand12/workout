@@ -24,7 +24,7 @@ sandbox.globalThis = sandbox;
 vm.createContext(sandbox);
 
 const source = fs.readFileSync("app/static/js/build-order.js", "utf8") + "\n" + fs.readFileSync("app/static/js/wourkout.js", "utf8") + `
-globalThis.__lib = { state, freshHealth, loadHealth, healthInNav, healthView, connectHealth, toggleHealthShare, disconnectHealth, coachHealthHtml, sharesHealth, handleLogout, deleteAccount, openDeleteAccount, renderLoginGate, profileHtml, healthSleep, APP_TODAY, addDays };
+globalThis.__lib = { state, freshHealth, loadHealth, healthInNav, healthView, connectHealth, toggleHealthShare, disconnectHealth, coachHealthHtml, sharesHealth, handleLogout, deleteAccount, openDeleteAccount, renderLoginGate, profileHtml, healthSleep, handleGoogleLogin, claimAccount, claimNewAccount, APP_TODAY, addDays };
 globalThis.__setApi = (fn) => { api = fn; };
 globalThis.__quiet = () => { render = () => {}; toast = () => {}; };
 `;
@@ -63,7 +63,7 @@ assert.ok(lib.renderLoginGate().includes("Continue with Google"));
 
 // ---- In the app: nothing is ticked, and Apple is asked before the server is told ----
 sandbox.Capacitor = { isNativePlatform: () => true, Plugins: { WourkoutHealth: plugin } };
-assert.ok(!lib.renderLoginGate().includes("Continue with Google"));
+assert.ok(!lib.renderLoginGate().includes("Continue with Google"), "an app build that cannot open it does not offer it");
 await lib.loadHealth();
 assert.ok(lib.healthInNav());
 let html = lib.healthView();
@@ -131,6 +131,48 @@ state.modal.confirm = "delete";
 await lib.deleteAccount();
 assert.ok(calls.includes("POST /api/auth/delete-account"));
 assert.strictEqual(state.auth.user, null);
+
+// ---- Google in the app: a one-time code, swapped with the secret that asked for it ----
+{
+  sandbox.crypto = require("crypto").webcrypto;
+  sandbox.TextEncoder = TextEncoder;
+  sandbox.btoa = btoa;
+  let asked = null;
+  let answer = async (o) => { asked = new URL(o.url); return { url: o.scheme + "://signed-in?code=ONCE" }; };
+  sandbox.Capacitor.Plugins.WourkoutSignIn = { open: (o) => answer(o) };
+  state.auth = Object.assign(state.auth, { mode: "login", error: "", loading: false, isAuthenticated: false, config: { allow_google_oauth: true, supabase_url: "https://supa.example", supabase_anon_key: "anon" } });
+  assert.ok(lib.renderLoginGate().includes("Continue with Google"));
+  let swapped = null;
+  sandbox.fetch = async (url, o) => { swapped = JSON.parse(o.body); return { ok: true, json: async () => ({ access_token: "SUPA" }) }; };
+  const sent = [];
+  sandbox.__setApi(async (method, url, body) => {
+    sent.push([url, body]);
+    if (url === "/api/auth/sync-supabase" && body.ask_first) throw Object.assign(new Error("No wourkout account uses x@relay."), { status: 409 });
+    if (url === "/api/auth/link-supabase" && body.password !== "right") throw Object.assign(new Error("Invalid"), { status: 400 });
+    if (url.startsWith("/api/auth/")) return { access_token: "T", user: { id: 9, name: "Ava", role: "athlete", roles: ["athlete"], needs_onboarding: true } };
+    return {};
+  });
+  await lib.handleGoogleLogin();
+  assert.strictEqual(asked.searchParams.get("redirect_to"), "org.ceteasystems.wourkout://signed-in");
+  assert.strictEqual(swapped.auth_code, "ONCE");
+  assert.strictEqual(require("crypto").createHash("sha256").update(swapped.code_verifier).digest("base64url"), asked.searchParams.get("code_challenge"));
+  // Nobody uses that address, so the app asks before making a second account.
+  assert.strictEqual(state.auth.mode, "claim");
+  assert.ok(lib.renderLoginGate().includes("No wourkout account uses x@relay."));
+  let typed = "wrong";
+  sandbox.document.getElementById = (id) => id === "claim-identity" ? { value: "ava" } : id === "claim-password" ? { value: typed } : null;
+  await lib.claimAccount();
+  assert.strictEqual(state.auth.error, "Invalid");
+  assert.strictEqual(state.auth.claimToken, "SUPA", "a wrong password can be tried again");
+  typed = "right";
+  await lib.claimAccount();
+  assert.ok(state.auth.isAuthenticated && !state.auth.claimToken);
+  // Closing Google's window is not an error.
+  Object.assign(state.auth, { mode: "login", error: "", isAuthenticated: false });
+  answer = async () => { throw Object.assign(new Error("closed"), { code: "CANCELLED" }); };
+  await lib.handleGoogleLogin();
+  assert.strictEqual(state.auth.error, "");
+}
 
 console.log("round 24 ui tests passed");
 })().catch((err) => { console.error(err); process.exit(1); });

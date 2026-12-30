@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.database import Base, SessionLocal, engine  # noqa: E402
 from app.main import app  # noqa: E402
-from app.models import HealthConnection, HealthDay, HealthWorkout, User  # noqa: E402
+from app.models import HealthConnection, HealthDay, HealthWorkout, LinkedSignIn, User  # noqa: E402
 
 TODAY = datetime.utcnow().date()
 
@@ -165,6 +165,52 @@ class Round24Tests(unittest.TestCase):
             db.commit()
         res = self.call("POST", "/api/auth/delete-account", self.coach, 409, json={"confirm": "DELETE"})
         self.assertIn("admin", res["detail"])
+
+    # ---- Google or Apple logins that match no account ----
+    def outside(self, uid, email):
+        async def verify(token):
+            return {"id": uid, "email": email} if token == "good" else None
+        patch = mock.patch("app.crud.verify_supabase_token", side_effect=verify)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def post(self, url, status, **body):
+        res = self.client.post(url, json=body)
+        self.assertEqual(res.status_code, status, res.text)
+        return res.json()
+
+    def test_an_unknown_login_is_asked_about_then_connected(self):
+        uid, email = f"apple-{self.stamp}", f"{self.stamp}@privaterelay.example.com"
+        ava = f"ava.{self.stamp}@example.com"
+        self.outside(uid, email)
+        with SessionLocal() as db:
+            db.get(User, self.athlete["id"]).supabase_uid = f"google-{self.stamp}"
+            db.commit()
+        self.assertIn(email, self.post("/api/auth/sync-supabase", 409, access_token="good", ask_first=True)["detail"])
+        with SessionLocal() as db:
+            self.assertEqual(db.query(User).filter(User.email == email).count(), 0)
+        # It takes both the password and a login that is really theirs.
+        self.post("/api/auth/link-supabase", 400, access_token="good", identifier=ava, password="wrong")
+        self.post("/api/auth/link-supabase", 410, access_token="bad", identifier=ava, password="Password123!")
+        self.assertEqual(self.post("/api/auth/link-supabase", 200, access_token="good", identifier=ava, password="Password123!")["user"]["id"], self.athlete["id"])
+        # From now on it opens her account, and the login she had before still does.
+        self.assertEqual(self.post("/api/auth/sync-supabase", 200, access_token="good", ask_first=True)["user"]["id"], self.athlete["id"])
+        with SessionLocal() as db:
+            self.assertEqual(db.get(User, self.athlete["id"]).supabase_uid, f"google-{self.stamp}")
+        # Nobody else can take it.
+        self.post("/api/auth/link-supabase", 409, access_token="good", identifier=f"coach.{self.stamp}@example.com", password="Password123!")
+        # Deleting the account removes every outside login with it.
+        with mock.patch("app.crud.delete_supabase_login") as gone:
+            self.call("POST", "/api/auth/delete-account", self.athlete, json={"confirm": "DELETE"})
+        self.assertEqual({c.args[0] for c in gone.call_args_list}, {uid, f"google-{self.stamp}"})
+        with SessionLocal() as db:
+            self.assertEqual(db.query(LinkedSignIn).filter(LinkedSignIn.supabase_uid == uid).count(), 0)
+
+    def test_someone_new_still_gets_an_account(self):
+        email = f"new.{self.stamp}@example.com"
+        self.outside(f"new-{self.stamp}", email)
+        self.post("/api/auth/sync-supabase", 409, access_token="good", ask_first=True)
+        self.assertEqual(self.post("/api/auth/sync-supabase", 200, access_token="good")["user"]["email"], email)
 
     def test_privacy_page_is_public_and_names_the_contact(self):
         with mock.patch.object(settings, "PRIVACY_CONTACT_EMAIL", "privacy@example.com"):

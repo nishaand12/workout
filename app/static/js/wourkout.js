@@ -15765,8 +15765,9 @@ function renderLoginGate() {
   const errHtml = state.auth.error ? `<div class="auth-error-banner">${esc(state.auth.error)}</div>` : "";
   const succHtml = state.auth.success ? `<div class="auth-success-banner">${esc(state.auth.success)}</div>` : "";
   
-  // Google refuses to sign anyone in inside an app's own web page, so the iPhone app takes email.
-  const googleBtn = inPhoneApp() ? (mode === "login" ? `<p class="auth-copy">If you normally use Google, tap Forgot password to be emailed a password for the same account.</p>` : "") : (mode === "login" || mode === "register") ? `
+  // Google refuses to sign anyone in inside an app's own web page. The iPhone app opens it in the
+  // system's sign-in window instead (phoneGoogleSignIn).
+  const googleBtn = (!inPhoneApp() || phoneSignIn()) && (mode === "login" || mode === "register") ? `
     <button type="button" class="google-btn" onclick="handleGoogleLogin()" ${state.auth.loading ? "disabled" : ""}>
       <svg viewBox="0 0 24 24">
         <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
@@ -15837,6 +15838,8 @@ function renderLoginGate() {
         </div>
       </form>
     `;
+  } else if (mode === "claim") {
+    content = claimHtml();
   } else if (mode === "link") {
     content = linkGateHtml();
   } else if (mode === "forgot") {
@@ -15996,6 +15999,96 @@ async function handleRegister(e) {
   }
 }
 
+// ---- Google in the iPhone app ----
+// The system's sign-in window shows Google, then hands its answer back to the app alone. What
+// comes back is a one-time code, useless without the secret made here (PKCE).
+const PHONE_SIGN_IN_SCHEME = "org.ceteasystems.wourkout";
+function phoneSignIn() {
+  return (inPhoneApp() && window.Capacitor.Plugins && window.Capacitor.Plugins.WourkoutSignIn) || null;
+}
+function base64Url(bytes) {
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+async function phoneGoogleSignIn(config) {
+  const secret = base64Url(crypto.getRandomValues(new Uint8Array(48)));
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret));
+  const ask = new URLSearchParams({
+    provider: "google", redirect_to: PHONE_SIGN_IN_SCHEME + "://signed-in",
+    code_challenge: base64Url(new Uint8Array(digest)), code_challenge_method: "s256"
+  });
+  let back;
+  try {
+    back = await phoneSignIn().open({ url: config.supabase_url + "/auth/v1/authorize?" + ask, scheme: PHONE_SIGN_IN_SCHEME });
+  } catch (err) {
+    if (err && err.code === "CANCELLED") return;
+    throw err;
+  }
+  const code = new URLSearchParams((String(back.url).split("?")[1] || "").split("#")[0]).get("code");
+  if (!code) throw new Error("Google sign-in did not finish. Try again.");
+  const res = await fetch(config.supabase_url + "/auth/v1/token?grant_type=pkce", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", apikey: config.supabase_anon_key },
+    body: JSON.stringify({ auth_code: code, code_verifier: secret })
+  });
+  const session = await res.json().catch(() => null);
+  if (!res.ok || !session || !session.access_token) throw new Error("Google sign-in did not finish. Try again.");
+  await syncSupabaseSession(session.access_token, true);
+}
+// A login nobody has used here before: it may belong to an account the coach already made under
+// another address, so ask before making a second one.
+function claimHtml() {
+  const busy = state.auth.loading ? "disabled" : "";
+  return `
+      <form class="auth-form" onsubmit="claimAccount(event); return false;">
+        <p class="auth-copy"><b>${esc(state.auth.claimNote || "")}</b> If your coach already set you up, sign in to that account once and we will connect the two.</p>
+        <div class="auth-input-group">
+          <label>Username or Email</label>
+          <input class="auth-input" id="claim-identity" value="${esc(state.auth.identityDraft || "")}" oninput="state.auth.identityDraft=this.value" autocomplete="username" autocapitalize="none" required>
+        </div>
+        <div class="auth-input-group">
+          <label>Password</label>
+          <input class="auth-input" id="claim-password" type="password" autocomplete="current-password" required>
+        </div>
+        <button class="auth-submit-btn" type="submit" ${busy}>${state.auth.loading ? "Connecting..." : "Connect and sign in"}</button>
+        <div class="auth-footer-links">
+          <button type="button" class="auth-link" onclick="setAuthMode('forgot')">Forgot password?</button>
+          <button type="button" class="auth-link" ${busy} onclick="claimNewAccount()">I am new, create an account</button>
+        </div>
+        <div class="auth-footer-links" style="justify-content:center"><button type="button" class="auth-link" onclick="dropClaim()">Back to Sign In</button></div>
+      </form>
+    `;
+}
+function dropClaim() {
+  state.auth.claimToken = null;
+  setAuthMode("login");
+}
+async function claimAccount(e) {
+  if (e) e.preventDefault();
+  if (state.auth.loading) return;
+  const identifier = (document.getElementById("claim-identity")?.value || "").trim();
+  const password = document.getElementById("claim-password")?.value || "";
+  state.auth.loading = true;
+  state.auth.error = "";
+  render();
+  try {
+    const data = await api("POST", "/api/auth/link-supabase", { access_token: state.auth.claimToken, identifier, password });
+    state.auth.claimToken = null;
+    await enterApp(data);
+    toast("Connected. Next time, just use Google.");
+  } catch (err) {
+    // Google's answer lasts an hour. After that it has to be asked again.
+    if (err.status === 410) { state.auth.claimToken = null; state.auth.mode = "login"; }
+    state.auth.error = err.message || "That did not work. Try again.";
+  } finally {
+    state.auth.loading = false;
+    render();
+  }
+}
+function claimNewAccount() {
+  if (state.auth.loading) return;
+  return syncSupabaseSession(state.auth.claimToken);
+}
+
 async function handleGoogleLogin() {
   if (state.auth.loading) return;
   state.auth.error = "";
@@ -16006,6 +16099,7 @@ async function handleGoogleLogin() {
     if (!config.allow_google_oauth) {
       throw new Error("Google sign-in is not available right now. Sign in with your email and password.");
     }
+    if (phoneSignIn()) { await phoneGoogleSignIn(config); return; }
     noteAppSignIn();
     const redirectTo = window.location.origin + window.location.pathname;
     if (window.supabaseClient) {
@@ -16025,20 +16119,28 @@ async function handleGoogleLogin() {
   }
 }
 
-async function syncSupabaseSession(accessToken) {
+async function syncSupabaseSession(accessToken, askFirst) {
   state.auth.loading = true;
   state.auth.error = "";
   render();
   try {
     const data = await api("POST", "/api/auth/sync-supabase", {
       access_token: accessToken,
-      role: state.auth.roleChoice || "athlete"
+      role: state.auth.roleChoice || "athlete",
+      ask_first: !!askFirst
     });
+    state.auth.claimToken = null;
     const sheet = inAppSignInSheet();
     await enterApp(data);
     if (sheet) state.auth.returnToApp = true;
     else toast("Welcome, " + (data.user.name || data.user.username));
   } catch (err) {
+    if (askFirst && err.status === 409) {
+      state.auth.claimToken = accessToken;
+      state.auth.claimNote = err.message;
+      state.auth.mode = "claim";
+      return;
+    }
     state.auth.error = err.message || "Failed to sync with Supabase session";
   } finally {
     state.auth.loading = false;
@@ -16059,7 +16161,7 @@ async function handleForgotPassword(e) {
     const sent = await api("POST", "/api/auth/reset-password-request", { email });
     state.auth.success = sent.message;
     state.auth.identityDraft = email;
-    state.auth.mode = "login";
+    state.auth.mode = state.auth.claimToken ? "claim" : "login";
   } catch (err) {
     state.auth.error = err.message || "Could not send that email. Try again in a few minutes.";
   } finally {

@@ -36,7 +36,7 @@ from app.schemas import (
     WorkoutAssignmentResponse, WorkoutAssignmentCreate, ProgramAssignmentCreate,
     CoachComplianceReport,
     AuthConfigResponse, UserRegister, UserLogin, Token,
-    PasswordResetRequest, PasswordResetConfirm, PasswordChange, ProfileUpdate, SupabaseAuthSync,
+    PasswordResetRequest, PasswordResetConfirm, PasswordChange, ProfileUpdate, SupabaseAuthSync, LinkSignInRequest,
     ViewSwitch, GymCreate, JoinCodeCreate, JoinCodeRedeem, JoinCodeResponse,
     GymContext, GymMemberCreate, GymMemberCreated, MoveTeamRequest, ExerciseImportRequest, ExerciseImportResponse, LoginInviteRequest, LoginInviteResponse,
     GymSavedItem, GymItemCreate, GymItemUpdate, HideExerciseRequest, HideChainRequest,
@@ -428,6 +428,8 @@ PUBLIC_ROUTES = {
     ("POST", "/api/auth/register"),
     ("POST", "/api/auth/login"),
     ("POST", "/api/auth/sync-supabase"),
+    # Takes a password and a login Supabase vouches for, like the sign-ins above.
+    ("POST", "/api/auth/link-supabase"),
     ("POST", "/api/auth/reset-password-request"),
     ("POST", "/api/auth/reset-password"),
     # A patient's emailed link is their sign-in, and asking for a new one needs no session.
@@ -1285,6 +1287,9 @@ async def sync_supabase_user(req: SupabaseAuthSync, db: Session = Depends(get_db
     uid = supa_user.get("id")
     email = supa_user.get("email")
     user = crud.get_user_by_supabase_uid(db, uid) or crud.get_user_by_email_or_username(db, email)
+    if not user and req.ask_first:
+        # The app offers to connect this login to the account they have, or to make a new one.
+        raise HTTPException(status_code=409, detail=f"No wourkout account uses {email or 'that sign-in'}.")
     if not user:
         name = (
             supa_user.get("user_metadata", {}).get("full_name") or
@@ -1303,6 +1308,21 @@ async def sync_supabase_user(req: SupabaseAuthSync, db: Session = Depends(get_db
 
     access_token = crud.create_session_token(user)
     return {"access_token": access_token, "token_type": "bearer", "user": user}
+
+@app.post("/api/auth/link-supabase", response_model=Token)
+async def link_supabase_user(req: LinkSignInRequest, db: Session = Depends(get_db)):
+    """Connect a Google or Apple login to the account its owner already has. It takes both: the
+    login, as Supabase vouches for it, and the account's own password."""
+    supa_user = await crud.verify_supabase_token(req.access_token)
+    if not supa_user or not supa_user.get("id"):
+        raise HTTPException(status_code=410, detail="That took too long. Sign in with Google again.")
+    user = crud.sign_in(db, req.identifier, req.password)
+    if not user:
+        raise HTTPException(status_code=400, detail="Invalid username/email or password.")
+    if not user.is_active:
+        raise HTTPException(status_code=403, detail="Account is disabled.")
+    crud.link_supabase_login(db, user, supa_user["id"])
+    return {"access_token": crud.create_session_token(user), "token_type": "bearer", "user": user}
 
 @app.post("/api/auth/reset-password-request")
 def reset_password_request(req: PasswordResetRequest, db: Session = Depends(get_db)):
@@ -1407,11 +1427,12 @@ def delete_my_account(body: DeleteAccount, request: Request, db: Session = Depen
     block = crud.last_admin_block(db, current_user)
     if block:
         raise HTTPException(status_code=409, detail=block)
-    supabase_uid = current_user.supabase_uid
+    logins = crud.supabase_logins(db, current_user)
     result = crud.delete_user(db, current_user.id)
     if result != "deleted":
         raise HTTPException(status_code=409, detail=result)
-    crud.delete_supabase_login(supabase_uid)
+    for uid in logins:
+        crud.delete_supabase_login(uid)
     return {"message": "Account deleted"}
 
 # -------------------------------------------------------------

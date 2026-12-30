@@ -740,6 +740,13 @@ class SupabaseAuthSync(BaseModel):
     access_token: str
     name: Optional[str] = None
     role: Optional[str] = "athlete"
+    # The iPhone app asks whether they already have an account before a new one is made.
+    ask_first: bool = False
+
+class LinkSignInRequest(BaseModel):
+    access_token: str
+    identifier: str
+    password: str
 
 class WorkoutAssignmentCreate(BaseModel):
     workout_id: int

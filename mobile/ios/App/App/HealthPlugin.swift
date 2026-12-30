@@ -56,5 +56,6 @@ public class WourkoutHealthPlugin: CAPPlugin, CAPBridgedPlugin {
 class WourkoutViewController: CAPBridgeViewController {
     override func capacitorDidLoad() {
         bridge?.registerPluginInstance(WourkoutHealthPlugin())
+        bridge?.registerPluginInstance(WourkoutSignInPlugin())
     }
 }
