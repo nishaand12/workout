@@ -17,6 +17,7 @@ from sqlalchemy import and_, or_, desc, asc, func
 
 from app.models import Exercise, ExerciseChain, ExerciseChainMember, Workout, WorkoutExercise, WorkoutSession, SetLog, PersonalRecord, User, Group, WorkoutAssignment, Gym, JoinCode, GymItem, GymHiddenExercise, CoachHiddenExercise, CoachHiddenChain, WeekNote, Calendar, Phase, Question, QuestionnaireItem
 from app import access
+from app import health_data
 from app import library
 from app import recurring
 from app.schemas import (
@@ -2213,6 +2214,30 @@ def update_user(db: Session, user_id: int, user_in: UserUpdate):
     db.refresh(user)
     return user
 
+def last_admin_block(db: Session, user: User) -> Optional[str]:
+    """A gym with people in it must keep an admin."""
+    if not user.gym_id or not access.is_admin(user):
+        return None
+    others = db.query(User).filter(User.gym_id == user.gym_id, User.id != user.id).all()
+    if others and not any(access.is_admin(person) for person in others):
+        return "You are the only admin of your gym. Make someone else an admin first, then delete your account."
+    return None
+
+def delete_supabase_login(uid: Optional[str]) -> None:
+    """Remove the Google or emailed-link login that went with a deleted account. The account itself
+    is already gone, so a failure here is only logged."""
+    if not uid or not settings.SUPABASE_URL or not settings.SUPABASE_SERVICE_ROLE_KEY:
+        return
+    key = settings.SUPABASE_SERVICE_ROLE_KEY
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            res = client.delete(f"{settings.SUPABASE_URL}/auth/v1/admin/users/{uid}",
+                                headers={"apikey": key, "Authorization": f"Bearer {key}"})
+        if res.status_code not in (200, 204, 404):
+            logger.warning(f"Supabase login was not deleted ({res.status_code})")
+    except httpx.HTTPError as exc:
+        logger.warning(f"Supabase login was not deleted: {exc}")
+
 def delete_user(db: Session, user_id: int):
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
@@ -2222,6 +2247,7 @@ def delete_user(db: Session, user_id: int):
         return block
     # The calendar stays: athletes and calendars are separate, so removing a person never removes programming.
     user.calendar_id = None
+    health_data.erase(db, user.id, commit=False)
     db.delete(user)
     db.commit()
     return "deleted"
@@ -4907,11 +4933,13 @@ def person_payloads(db: Session, people: List[User]) -> List[dict]:
         WorkoutSession.athlete_note != "",
     ).group_by(WorkoutSession.user_id)
     notes = dict(db.query(WorkoutSession.user_id, WorkoutSession.athlete_note).filter(WorkoutSession.id.in_(newest)).all())
+    sharing = health_data.sharing_ids(db, ids)
     return [{
         "id": user.id,
         "name": user.name,
         "email": user.email,
         "roles": list(user.roles),
+        "shares_health": user.id in sharing,
         "team_id": user.team_id,
         "team_name": team_names.get(user.team_id),
         "load_unit": "lbs" if str(getattr(user, "load_unit", "") or "").lower() == "lbs" else "kg",

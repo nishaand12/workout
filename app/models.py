@@ -784,3 +784,39 @@ class AccessLink(Base):
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
     expires_at = Column(DateTime, nullable=False)
     last_used_at = Column(DateTime, nullable=True)
+
+
+class HealthConnection(Base):
+    """An athlete's agreement to send Apple Health data from the iPhone app. See app/health_data.py."""
+    __tablename__ = "health_connections"
+
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    token_hash = Column(String(64), unique=True, index=True, nullable=False)
+    # The kinds their coaches may see, comma separated. Empty is none.
+    shared = Column(String(100), default="", nullable=False)
+    consented_at = Column(DateTime, nullable=False)
+    last_upload_at = Column(DateTime, nullable=True)
+
+
+class HealthDay(Base):
+    """One athlete's figures for one day on their phone's calendar. NULL is no reading."""
+    __tablename__ = "health_days"
+
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    date = Column(String(10), primary_key=True)
+    sleep_minutes = Column(Integer, nullable=True)
+    resting_hr = Column(Integer, nullable=True)
+    hrv_ms = Column(Integer, nullable=True)
+    steps = Column(Integer, nullable=True)
+
+
+class HealthWorkout(Base):
+    """A workout recorded by a watch or another app, as Apple Health lists it."""
+    __tablename__ = "health_workouts"
+
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    source_id = Column(String(64), primary_key=True)
+    date = Column(String(10), nullable=False)
+    started = Column(String(5), nullable=False)  # HH:MM on the phone's clock
+    name = Column(String(60), nullable=False)
+    minutes = Column(Integer, nullable=False)

@@ -31,7 +31,7 @@ from app.schemas import (
     PersonalRecordResponse, PersonalRecordCreate, PersonalRecordUpdate,
     CopyWeekRequest, RescheduleWorkoutRequest, CalendarDayResponse,
     AddWorkoutToDayRequest, SaveProgramTemplateRequest,
-    UserResponse, UserCreate, UserUpdate, ContactConsent,
+    UserResponse, UserCreate, UserUpdate, ContactConsent, DeleteAccount, HealthSharing, HealthUpload,
     GroupResponse, GroupCreate, GroupUpdate,
     WorkoutAssignmentResponse, WorkoutAssignmentCreate, ProgramAssignmentCreate,
     CoachComplianceReport,
@@ -58,6 +58,7 @@ from app import programs
 from app import handouts
 from app import quick_add
 from app import teambuildr
+from app import health_data
 from app import invoices
 from app.schemas import InvoiceSettingsWrite, InvoicePlanWrite, InvoiceSendWrite, InvoiceStatusWrite
 from app.schemas import HandoutDescription, HandoutDescriptions, HandoutDescriptionWrite, HandoutDraft, GymFeatures, GymFeaturesWrite, QuickAddAsk, QuickAddAnswer, DayProgress
@@ -422,6 +423,7 @@ PUBLIC_ROUTES = {
     ("GET", "/apple-touch-icon-{size}.png"),
     ("GET", "/favicon.png"),
     ("GET", "/robots.txt"),
+    ("GET", "/privacy"),
     ("GET", "/api/auth/config"),
     ("POST", "/api/auth/register"),
     ("POST", "/api/auth/login"),
@@ -436,6 +438,8 @@ PUBLIC_ROUTES = {
     ("POST", "/reminders/stop"),
     # The scheduler has no user. It carries CRON_SECRET in a header instead.
     ("POST", "/api/cron/reminders"),
+    # The iPhone app sends in the background with its own upload key, checked by the route.
+    ("POST", "/api/health-data/upload"),
 }
 
 async def require_sign_in(
@@ -1392,6 +1396,61 @@ def update_user(user_id: int, user_in: UserUpdate, db: Session = Depends(get_db)
         raise HTTPException(status_code=404, detail="User not found")
     access.check_user_changes(db, current_user, target, user_in.model_dump(exclude_unset=True))
     return crud.update_user(db, user_id, user_in)
+
+@app.post("/api/auth/delete-account")
+def delete_my_account(body: DeleteAccount, request: Request, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    """A person removes their own account and everything they logged."""
+    if _link_session(request):
+        raise HTTPException(status_code=403, detail="Sign in with your email and password to delete your account.")
+    if body.confirm.strip().upper() != "DELETE":
+        raise HTTPException(status_code=400, detail="Type DELETE to confirm.")
+    block = crud.last_admin_block(db, current_user)
+    if block:
+        raise HTTPException(status_code=409, detail=block)
+    supabase_uid = current_user.supabase_uid
+    result = crud.delete_user(db, current_user.id)
+    if result != "deleted":
+        raise HTTPException(status_code=409, detail=result)
+    crud.delete_supabase_login(supabase_uid)
+    return {"message": "Account deleted"}
+
+# -------------------------------------------------------------
+# Apple Health, from the iPhone app
+# -------------------------------------------------------------
+def _health_owner(request: Request, current_user: crud.User = Depends(require_auth)) -> crud.User:
+    # An emailed link opens workouts and can be forwarded, so it never reaches health data.
+    if _link_session(request):
+        raise HTTPException(status_code=403, detail="Sign in with your email and password to use Apple Health.")
+    return current_user
+
+@app.get("/api/health-data/me")
+def my_health_data(db: Session = Depends(get_db), me: crud.User = Depends(_health_owner)):
+    return health_data.summary(db, me.id)
+
+@app.post("/api/health-data/connect")
+def connect_health_data(body: HealthSharing, db: Session = Depends(get_db), me: crud.User = Depends(_health_owner)):
+    return {"token": health_data.connect(db, me, body.shared)}
+
+@app.put("/api/health-data/sharing")
+def share_health_data(body: HealthSharing, db: Session = Depends(get_db), me: crud.User = Depends(_health_owner)):
+    health_data.set_shared(db, me, body.shared)
+    return health_data.summary(db, me.id)
+
+@app.delete("/api/health-data/me")
+def erase_health_data(db: Session = Depends(get_db), me: crud.User = Depends(_health_owner)):
+    health_data.erase(db, me.id)
+    return {"message": "Disconnected"}
+
+@app.get("/api/health-data/users/{user_id}")
+def athlete_health_data(user_id: int, db: Session = Depends(get_db), viewer: crud.User = Depends(_health_owner)):
+    """What a coach or admin sees: only the kinds this athlete picked."""
+    target = access.require_staff_of(db, viewer, crud.get_user(db, user_id), "You cannot see that person.")
+    return health_data.summary(db, target.id, only_shared=True)
+
+@app.post("/api/health-data/upload")
+def upload_health_data(body: HealthUpload, cred: Optional[HTTPAuthorizationCredentials] = Depends(security), db: Session = Depends(get_db)):
+    health_data.receive(db, cred.credentials if cred else "", body)
+    return {"message": "Saved"}
 
 @app.delete("/api/users/{user_id}")
 def delete_user(
@@ -2350,6 +2409,15 @@ def serve_sized_touch_icon(size: str):
 @app.get("/robots.txt", include_in_schema=False)
 def serve_robots():
     return PlainTextResponse("User-agent: *\nDisallow: /api/\n")
+
+# The App Store and the sign-in screen both link here.
+@app.get("/privacy", include_in_schema=False)
+def serve_privacy():
+    with open(os.path.join(static_path, "privacy.html"), encoding="utf-8") as fh:
+        page = fh.read()
+    contact = html.escape(settings.PRIVACY_CONTACT_EMAIL)
+    line = f'Write to <a href="mailto:{contact}">{contact}</a>, or ask your coach.' if contact else "Ask your coach, who can reach us."
+    return HTMLResponse(page.replace("{{contact}}", line), headers={"Cache-Control": "no-cache"})
 
 @app.get("/favicon.png", include_in_schema=False)
 @app.get("/favicon.ico", include_in_schema=False)

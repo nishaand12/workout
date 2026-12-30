@@ -1,0 +1,17 @@
+{
+  "name": "wourkout-ios",
+  "version": "1.0.0",
+  "private": true,
+  "description": "The wourkout iPhone app: the website in a native shell, with Apple Health.",
+  "scripts": {
+    "sync": "cap sync ios",
+    "open": "cap open ios"
+  },
+  "dependencies": {
+    "@capacitor/core": "^9.2.1",
+    "@capacitor/ios": "^9.2.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^9.2.1"
+  }
+}

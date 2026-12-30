@@ -837,6 +837,8 @@ class GymPerson(BaseModel):
     calendar_id: Optional[int] = None
     calendar_name: Optional[str] = None
     link_sign_in: bool = False
+    # They let their coaches see something from Apple Health.
+    shares_health: bool = False
     # Their own workout reminder time: "" follows their coach's, "HH:MM", or "off".
     reminder_time: str = ""
 
@@ -1133,3 +1135,32 @@ class InvoiceSendWrite(BaseModel):
 class InvoiceStatusWrite(BaseModel):
     status: str
     tz: Optional[str] = None
+
+
+# Apple Health, from the iPhone app
+_DATE = r"^\d{4}-\d{2}-\d{2}$"
+
+class HealthSharing(BaseModel):
+    shared: List[str] = Field(default_factory=list, max_length=10)
+
+class HealthDayIn(BaseModel):
+    date: str = Field(pattern=_DATE)
+    sleep_minutes: Optional[int] = Field(default=None, ge=0, le=1440)
+    resting_hr: Optional[int] = Field(default=None, ge=0, le=400)
+    hrv_ms: Optional[int] = Field(default=None, ge=0, le=2000)
+    steps: Optional[int] = Field(default=None, ge=0, le=500000)
+
+class HealthWorkoutIn(BaseModel):
+    source_id: str = Field(min_length=1, max_length=64)
+    date: str = Field(pattern=_DATE)
+    started: str = Field(pattern=r"^\d{2}:\d{2}$")
+    name: str = Field(min_length=1, max_length=60)
+    minutes: int = Field(ge=0, le=10080)
+
+class HealthUpload(BaseModel):
+    days: List[HealthDayIn] = Field(default_factory=list, max_length=62)
+    workouts_from: Optional[str] = Field(default=None, pattern=_DATE)
+    workouts: Optional[List[HealthWorkoutIn]] = Field(default=None, max_length=1000)
+
+class DeleteAccount(BaseModel):
+    confirm: str = ""

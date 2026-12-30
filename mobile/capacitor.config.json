@@ -1,0 +1,10 @@
+{
+  "appId": "org.ceteasystems.wourkout",
+  "appName": "wourkout",
+  "webDir": "www",
+  "backgroundColor": "#0e0e0e",
+  "server": {
+    "url": "https://workout.ceteasystems.org",
+    "errorPath": "offline.html"
+  }
+}
