@@ -55,21 +55,21 @@ BODY_MAX = 600
 def default_prefs() -> dict:
     scope = {"scope": "all", "athlete_ids": [], "group_ids": []}
     return {
-        "note": dict(on=True, email=True, **scope),
+        "note": dict(on=True, email=False, **scope),
         # "which" is the choice for a questionnaire with none of its own in "modes"
         # (by questionnaire id: "all", "flagged" or "off").
-        "questionnaire": dict(on=True, email=True, which="all", questionnaire_ids=[], modes={}, **scope),
+        "questionnaire": dict(on=True, email=False, which="all", questionnaire_ids=[], modes={}, **scope),
         # "reps" adds rep maxes (more reps at a weight than before) to heaviest-weight PRs.
-        "pr": dict(on=True, email=True, reps=False, **scope),
+        "pr": dict(on=True, email=False, reps=False, **scope),
         # Red flags, by question id: {"op": "lte", "value": "3"}.
         "flags": {},
         # The athlete's side: a coach's reply.
-        "reply": {"email": True},
-        # An email to the coach's athletes on each day that has a workout, at this time of day
+        "reply": {"email": False},
+        # An email to the coach's athletes on each day that has a workout, at these times of day
         # in the coach's time zone. Off until the coach turns it on.
-        "reminder": dict(on=False, time=REMINDER_TIME, tz=REMINDER_ZONE, **scope),
-        # The athlete's side: whether they want those reminders.
-        "reminders": {"email": True},
+        "reminder": dict(on=False, time=REMINDER_TIME, times=[REMINDER_TIME], tz=REMINDER_ZONE, **scope),
+        # The athlete's side: whether they want those reminders. Off until they turn it on.
+        "reminders": {"email": False},
     }
 
 
@@ -167,7 +167,17 @@ def normalize_prefs(raw) -> dict:
     reminder = raw.get("reminder") if isinstance(raw.get("reminder"), dict) else {}
     mine = prefs["reminder"]
     mine["on"] = bool(reminder.get("on"))
-    mine["time"] = _clock(reminder.get("time") or REMINDER_TIME)
+    times = reminder.get("times") if isinstance(reminder.get("times"), list) else None
+    if not times:
+        times = [reminder.get("time") or REMINDER_TIME]
+    cleaned = []
+    for item in times:
+        clock = _clock(item)
+        if clock not in cleaned:
+            cleaned.append(clock)
+    cleaned = sorted(cleaned)[:6] or [REMINDER_TIME]
+    mine["times"] = cleaned
+    mine["time"] = cleaned[0]
     mine["tz"] = _zone_name(reminder.get("tz") or REMINDER_ZONE)
     mine["scope"] = "some" if reminder.get("scope") == "some" else "all"
     mine["athlete_ids"] = _int_list(reminder.get("athlete_ids"))
@@ -447,6 +457,8 @@ def _drop(db: Session, recipient: User, dedupe_key: str) -> None:
 
 def _email(choice: dict, recipient: User, about: Optional[User]) -> bool:
     """Whether this also goes out by email. Nobody is emailed about what they wrote themselves."""
+    if not recipient.contact_consent_at:
+        return False
     return bool(choice.get("email")) and not (about and about.id == recipient.id)
 
 

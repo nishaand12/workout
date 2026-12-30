@@ -307,6 +307,10 @@ class Round11Tests(unittest.TestCase):
         workout = ctx["workouts"][0]
         row = workout["exercises"][0]["id"]
         sent = []
+        prefs = self.client.get("/api/notifications/settings", headers=ctx["auth"]).json()["prefs"]
+        prefs["note"]["email"] = True
+        self.client.put("/api/notifications/settings", json={"prefs": prefs}, headers=ctx["auth"])
+        self.client.post("/api/auth/contact-consent", json={"allowed": True}, headers=ctx["auth"])
         with mock.patch.multiple(settings, RESEND_API_KEY="key", NOTIFY_FROM_EMAIL="wourkout <n@example.com>"), \
                 mock.patch("app.notify.send_email", side_effect=lambda to, subject, text: sent.append((to, subject, text)) or True):
             self.client.post("/api/my/note", json={"workout_id": workout["id"], "note": "Felt heavy"}, headers=ctx["ana_auth"])
@@ -336,7 +340,7 @@ class Round11Tests(unittest.TestCase):
         ctx = self._setup(days=("2026-11-02",))
         workout = ctx["workouts"][0]
         start = self.client.get("/api/notifications/settings", headers=ctx["auth"]).json()
-        self.assertEqual(start["prefs"]["note"], {"on": True, "email": True, "scope": "all", "athlete_ids": [], "group_ids": []})
+        self.assertEqual(start["prefs"]["note"], {"on": True, "email": False, "scope": "all", "athlete_ids": [], "group_ids": []})
         self.assertFalse(start["email_ready"])
 
         prefs = start["prefs"]
@@ -360,7 +364,7 @@ class Round11Tests(unittest.TestCase):
         self.assertNotIn("Unheard", [n["body"] for n in self._told(ctx["auth"])["items"]])
         # An athlete has their own choice: whether a coach's reply is emailed too.
         mine = self.client.get("/api/notifications/settings", headers=ctx["ana_auth"]).json()["prefs"]
-        self.assertEqual(mine["reply"], {"email": True})
+        self.assertEqual(mine["reply"], {"email": False})
         mine["reply"]["email"] = False
         kept = self.client.put("/api/notifications/settings", json={"prefs": mine}, headers=ctx["ana_auth"])
         self.assertEqual(kept.status_code, 200, kept.text)

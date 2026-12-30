@@ -59,6 +59,50 @@ def athletes_for(db: Session, user: User) -> List[User]:
     return db.query(User).filter(User.id.in_(ids)).order_by(User.name.asc()).all()
 
 
+def _leads_athlete(db: Session, coach: User, athlete: User) -> bool:
+    if athlete.id in athlete_ids_for(db, coach):
+        return True
+    return False
+
+
+def shared_athlete_ids_for(db: Session, user: User) -> List[int]:
+    """Athletes a coach may see: everyone in the gym, except those another coach has hidden.
+
+    A coach always sees the athletes on teams they lead, hidden or not. Admins see the gym
+    through other checks; this list is the coach's.
+    """
+    if not user.gym_id or not is_coach(user):
+        return athlete_ids_for(db, user)
+    led = set(athlete_ids_for(db, user))
+    rows = db.query(User).filter(
+        User.gym_id == user.gym_id,
+        User.id != user.id,
+        User.is_athlete.is_(True),
+    ).all()
+    ids = set()
+    for row in rows:
+        if row.id in led or not row.hidden_from_coaches:
+            ids.add(row.id)
+    # Athletes with no team are already shown to every coach in the gym.
+    loose = db.query(User).filter(
+        User.gym_id == user.gym_id,
+        User.team_id.is_(None),
+        User.id != user.id,
+        User.is_athlete.is_(True),
+    ).all()
+    for row in loose:
+        if row.id in led or not row.hidden_from_coaches:
+            ids.add(row.id)
+    return sorted(ids)
+
+
+def shared_athletes_for(db: Session, user: User) -> List[User]:
+    ids = shared_athlete_ids_for(db, user)
+    if not ids:
+        return []
+    return db.query(User).filter(User.id.in_(ids)).order_by(User.name.asc()).all()
+
+
 def can_see_user(db: Session, viewer: User, target: User) -> bool:
     if viewer.id == target.id:
         return True
@@ -66,7 +110,7 @@ def can_see_user(db: Session, viewer: User, target: User) -> bool:
         return False
     if is_admin(viewer):
         return True
-    if is_coach(viewer) and target.id in athlete_ids_for(db, viewer):
+    if is_coach(viewer) and target.id in shared_athlete_ids_for(db, viewer):
         return True
     return False
 
@@ -177,7 +221,7 @@ def visible_users(db: Session, viewer: Optional[User], role: Optional[str] = Non
     if is_admin(viewer):
         query = query.filter(User.gym_id == viewer.gym_id)
     elif is_coach(viewer):
-        ids = athlete_ids_for(db, viewer) + [viewer.id]
+        ids = shared_athlete_ids_for(db, viewer) + [viewer.id]
         query = query.filter(User.id.in_(ids))
     else:
         query = query.filter(User.id == viewer.id)
@@ -196,7 +240,8 @@ def visible_teams(db: Session, viewer: Optional[User]) -> List[Group]:
     if is_admin(viewer):
         return query.order_by(Group.name.asc()).all()
     if is_coach(viewer):
-        return query.filter(Group.coach_id == viewer.id).order_by(Group.name.asc()).all()
+        # Coaches see every team in the gym, so a shared athlete's group is named.
+        return query.order_by(Group.name.asc()).all()
     if viewer.team_id:
         return query.filter(Group.id == viewer.team_id).all()
     return []

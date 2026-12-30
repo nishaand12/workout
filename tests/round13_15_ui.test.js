@@ -396,7 +396,7 @@ let saved = null;
   assert.equal(prefs.reminder.on, true);
   assert.ok(prefs.reminder.tz, "the clock is set to where the coach is");
   html = lib.notificationSettingsHtml(state.modal);
-  assert.ok(html.includes('type="time"') && html.includes('value="09:00"') && html.includes("at most one a day"));
+  assert.ok(html.includes('type="time"') && html.includes('value="09:00"') && html.includes("at each time"));
   assert.ok(!html.includes("not being sent yet"));
   state.modal.remindersReady = false;
   assert.ok(lib.notificationSettingsHtml(state.modal).includes("not being sent yet"));

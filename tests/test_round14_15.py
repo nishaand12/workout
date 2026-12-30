@@ -49,6 +49,14 @@ class _Base(_Helpers, unittest.TestCase):
                 "name": name, "email": email, "team_id": team_id, "new_calendar": calendar, "link_only": link_only,
             }, headers=auth)
         self.assertEqual(made.status_code, 201, made.text)
+        # Reminder mail needs both a yes to contact and the athlete's own email choice.
+        db = SessionLocal()
+        try:
+            person = db.query(User).filter(User.id == made.json()["user"]["id"]).one()
+            person.contact_consent_at = datetime.utcnow()
+            notify.save_prefs(db, person, {"reminders": {"email": True}})
+        finally:
+            db.close()
         return made.json(), sent
 
     def _workout_on(self, auth, calendar_id, day, title="Knee day"):
@@ -295,7 +303,7 @@ class ReminderTests(_Base):
         auth, _ = self._gym_coach()
         prefs = self.client.get("/api/notifications/settings", headers=auth).json()["prefs"]
         self.assertEqual((prefs["reminder"]["on"], prefs["reminder"]["time"]), (False, "09:00"))
-        self.assertTrue(prefs["reminders"]["email"])
+        self.assertFalse(prefs["reminders"]["email"])
         saved = self._reminders_on(auth, time="7:30", tz="Not/AZone")
         self.assertEqual((saved["time"], saved["tz"]), ("07:30", "America/Toronto"))
         self.assertEqual(self._reminders_on(auth, time="25:99")["time"], "09:00")

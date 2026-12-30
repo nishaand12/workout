@@ -447,28 +447,28 @@ class TrainerFlowTests(unittest.TestCase):
         coach_users = self.client.get("/api/users", headers=self._auth(coach_token)).json()
         coach_emails = {row["email"] for row in coach_users}
         self.assertIn("athlete@wourkout.app", coach_emails)
-        self.assertNotIn("maya.lin@wourkout.app", coach_emails)
+        self.assertIn("maya.lin@wourkout.app", coach_emails)
         self.assertNotIn("alex.rivera@wourkout.app", coach_emails)
 
         alex_users = self.client.get("/api/users", headers=self._auth(alex_token)).json()
         alex_emails = {row["email"] for row in alex_users}
         self.assertIn("maya.lin@wourkout.app", alex_emails)
-        self.assertNotIn("athlete@wourkout.app", alex_emails)
+        self.assertIn("athlete@wourkout.app", alex_emails)
 
-        # Head coach cannot assign to Alex's athlete.
+        # Coaches in the gym share athletes, so the head coach can program Alex's athlete.
         maya = next(row for row in alex_users if row["email"] == "maya.lin@wourkout.app")
-        workout = self._workout(f"Secret {self.stamp}", f"Secret {self.stamp}", "2026-10-20")
-        denied = self.client.post("/api/assignments", json={
+        workout = self._workout(f"Secret {self.stamp}", f"Secret {self.stamp}", "2026-10-20", headers=self._auth(coach_token))
+        shared = self.client.post("/api/assignments", json={
             "workout_id": workout["id"],
             "user_id": maya["id"],
             "scheduled_date": "2026-10-20",
         }, headers=self._auth(coach_token))
-        self.assertEqual(denied.status_code, 403, denied.text)
+        self.assertEqual(shared.status_code, 201, shared.text)
 
         # Removing Head Coach is blocked while Varsity still exists.
         blocked = self.client.delete(f"/api/gym/coaches/{coach['id']}", headers=self._auth(admin_token))
         self.assertEqual(blocked.status_code, 409, blocked.text)
-        self.assertIn("team", blocked.json()["detail"].lower())
+        self.assertIn("coach", blocked.json()["detail"].lower())
 
         # A coach with no team can be removed. One who still has a team cannot,
         # until the admin moves that team or deletes its athletes and the team.
@@ -493,7 +493,7 @@ class TrainerFlowTests(unittest.TestCase):
         moved = self.client.post(f"/api/gym/teams/{temp_team.json()['id']}/move", json={"coach_id": alex["id"]}, headers=self._auth(admin_token))
         self.assertEqual(moved.status_code, 200, moved.text)
         self.assertEqual(moved.json()["coach_id"], alex["id"])
-        gone = self.client.delete(f"/api/gym/coaches/{temp['id']}", headers=self._auth(admin_token))
+        gone = self.client.delete(f"/api/gym/coaches/{temp['id']}?transfer_to={alex['id']}", headers=self._auth(admin_token))
         self.assertEqual(gone.status_code, 200, gone.text)
 
         # Alex now leads the moved team, so removing Alex is blocked again.
