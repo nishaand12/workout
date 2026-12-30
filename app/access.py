@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.models import Group, JoinCode, User
 
-CODE_KINDS = ("gym", "team")
+CODE_KINDS = ("gym", "team", "calendar")
 
 
 def held_roles(user: User) -> set:

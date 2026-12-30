@@ -9558,7 +9558,7 @@ function usersView() {
         state.joinCodes.map((c, idx) => ({ c, idx })).filter((row) => row.c.group === g).map(({ c, idx }) => codeChip(c.code, `copyJoinCode(${idx})`, `removeJoinCode(${idx})`)).join("") || `<span class="ui-hint">None yet</span>`,
         `addJoinCode(${i})`, `editGroup(${i})`, `removeGroup(${i})`)).join("");
     }
-    main = `${uiHead("", "Groups", "An athlete who redeems a group's join code is placed in that group.", "")}
+    main = `${uiHead("", "Groups", "An athlete who uses a group's join code joins that group on no calendar, and you choose their calendar. To put them straight on one, make a code under Calendars instead.", "")}
       ${groupForm}
       ${cards ? `<div class="ui-tiles">${cards}</div>` : `<section class="ui-card">${uiEmpty("No groups yet", "Add a group above, then create a join code for it.")}</section>`}`;
   } else if (state.userTab === "upload") {
@@ -9597,7 +9597,7 @@ function usersView() {
         <td>${assignedGroups(r.groups).map((g) => `<span class="ui-badge blue">${esc(g)}</span>`).join(" ") || `<span class="muted">—</span>`}</td>
         <td class="hide-sm">${r.role === "athlete" ? `<span class="ui-badge">${esc(r.cals || "—")}</span>` : `<span class="muted">${esc(r.cals || "—")}</span>`}</td>
         <td class="hide-sm">${active ? `<span class="ui-badge green">${esc(r.activity)}</span>` : `<span class="ui-badge amber">No activity</span>`}</td>
-        <td class="row-actions">${r.role === "athlete" && r.serverId && ctx && r.email && !/\.wourkout\.app$/i.test(r.email) ? `<button class="btn btn-ghost btn-sm" type="button" title="Email ${esc(r.email)} a link to set a password and sign in" onclick="sendAthleteInvite(${r.serverId})">Send invite</button>` : ""}${r.role === "athlete" && r.serverId && ctx ? `<button class="btn btn-ghost btn-sm" type="button" title="A link that opens their workouts with no password. It works for 72 hours." onclick="openProgramLink(${r.serverId})">Send program link</button>` : ""}<button class="btn btn-ghost btn-sm" type="button" onclick="editUser('${r.id}')">Edit</button><button class="btn btn-ghost btn-sm btn-danger" type="button" onclick="removeUser('${r.id}')">Remove</button></td>
+        <td class="row-actions">${r.role === "athlete" && r.serverId && ctx && r.email && !/\.wourkout\.app$/i.test(r.email) ? `<button class="btn btn-ghost btn-sm" type="button" title="Email ${esc(r.email)} a temporary password to sign in with" onclick="sendAthleteInvite(${r.serverId})">Send invite</button>` : ""}${r.role === "athlete" && r.serverId && ctx ? `<button class="btn btn-ghost btn-sm" type="button" title="A link that opens their workouts with no password. It works for 72 hours." onclick="openProgramLink(${r.serverId})">Send program link</button>` : ""}<button class="btn btn-ghost btn-sm" type="button" onclick="editUser('${r.id}')">Edit</button><button class="btn btn-ghost btn-sm btn-danger" type="button" onclick="removeUser('${r.id}')">Remove</button></td>
       </tr>`;
     }).join("");
     main = `${uiHead("", coaches ? "Coaches" : "Athletes", coaches ? "Coaches in this gym." : "Athletes in this gym, unless another coach has hidden them.", "")}
@@ -9611,11 +9611,11 @@ function usersView() {
           ${selectedRole !== "coach" && teams.length ? uiField("Group", `<select class="select" id="user-team-id" onchange="state.toolForm.userTeamId=this.value">${teams.map((t) => `<option value="${t.id}" ${String(t.id) === chosenTeamId ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select>`) : ""}
           ${selectedRole !== "coach" && ctx ? uiField("Calendar", newAthleteCalendarSelect(ctx)) : ""}
           ${selectedRole !== "coach" && ctx ? uiField("Signs in with", `<select class="select" id="user-sign-in" aria-label="How they sign in" onchange="state.toolForm.userSignIn=this.value;render()"><option value="password" ${state.toolForm.userSignIn === "link" ? "" : "selected"}>A password</option><option value="link" ${state.toolForm.userSignIn === "link" ? "selected" : ""}>A link, no password</option></select>`) : ""}
-          <button class="btn btn-primary" type="submit">Add</button>
+          <button class="btn btn-primary" type="submit" ${state.toolForm.addingUser ? "disabled" : ""}>${state.toolForm.addingUser ? "Adding…" : "Add"}</button>
         </form>
         ${selectedRole !== "coach" && ctx ? `<div class="ui-card-body ui-hint" style="padding-top:0">${state.toolForm.userSignIn === "link"
           ? "For a patient or client who will not make an account. They get an email with a link that opens their workouts in a browser: no password, nothing to install. Each link works for 72 hours, and you can send another at any time."
-          : "The athlete gets an email with a link to wourkout, where they choose their own password."}</div>` : ""}
+          : "The athlete gets an email with a temporary password to sign in with. They can choose their own under Profile."}</div>` : ""}
       </section>
       <section class="ui-card">
         ${uiCardHead(coaches ? "Coaches" : "Athletes", filtered.length, null, `<span class="ui-inline">
@@ -9757,7 +9757,11 @@ async function saveProfile() {
   toast(newPassword ? "Profile saved and password changed" : "Profile saved");
   render();
 }
+let invitingAthlete = false;
 async function sendAthleteInvite(userId) {
+  if (invitingAthlete) return;
+  invitingAthlete = true;
+  toast("Sending invite…");
   try {
     const res = await api("POST", "/api/gym/athletes/" + userId + "/invite", { redirect_to: inviteRedirect() });
     if (res.temporary_password) {
@@ -9765,9 +9769,12 @@ async function sendAthleteInvite(userId) {
       showCredentials("Invite sent", (res.message || "") + " It carries a new temporary password; the earlier one no longer works.", row ? row.email : "", res.temporary_password);
       return;
     }
-    toast(res.message || "Invite sent");
+    if (res.status === "waiting") showNotice("Already sent", res.message);
+    else toast(res.message || "Invite sent");
   } catch (err) {
     toast(err.message || "Could not send the invite");
+  } finally {
+    invitingAthlete = false;
   }
 }
 // A link that opens one athlete's workouts with no password, for a patient who will not make
@@ -10016,6 +10023,9 @@ async function importUsers() {
   const teamObj = teams.find((t) => String(t.id) === rawVal || t.name === rawVal);
 
   if (teamObj && state.auth && state.auth.token) {
+    // A second click while the first is on its way would send the list twice.
+    if (state.toolForm.importing) return;
+    state.toolForm.importing = true;
     const calEl = document.getElementById("upload-calendar");
     const calChoice = calEl ? calEl.value : (state.toolForm.uploadCalendar == null ? "new" : String(state.toolForm.uploadCalendar));
     try {
@@ -10047,6 +10057,8 @@ async function importUsers() {
       toast(err.message || "Could not import athletes");
       console.error(err);
       return;
+    } finally {
+      state.toolForm.importing = false;
     }
   }
 
@@ -10816,6 +10828,10 @@ async function addUserRecord(ev) {
   const email = (state.toolForm.email || "").trim();
   const role = state.toolForm.role || (state.userTab === "coaches" ? "coach" : "student");
   if (!first || !email) { toast("First name and email are required"); return; }
+  // A second click while the first is on its way would add them twice.
+  if (state.toolForm.addingUser) return;
+  state.toolForm.addingUser = true;
+  render();
   const fullName = (first + " " + last).trim();
   let added = "";
   let newLogin = null;
@@ -10845,6 +10861,9 @@ async function addUserRecord(ev) {
           link_only: state.toolForm.userSignIn === "link"
         });
         added = created && created.invite_message ? "Athlete added. " + created.invite_message : "Athlete added";
+        if (created && created.invite_status === "just_added") newNotice = { title: "Already added", message: created.invite_message };
+        // No password and no email means the address already had an account.
+        if (created && !created.temporary_password && !created.invite_message) newNotice = { title: "Athlete added", message: (created.user.name || email) + " already had an account, so they sign in the way they already do and no email was sent. If they cannot get in, use Send invite to email them a temporary password." };
         if (created && created.invite_link) newLink = { userId: created.user.id, status: created.invite_status, message: created.invite_message || "", link: created.invite_link };
         if (created && created.temporary_password) newLogin = { message: created.invite_message || "", email: created.user.email, password: created.temporary_password };
       }
@@ -10878,6 +10897,9 @@ async function addUserRecord(ev) {
   } catch (err) {
     toast(err.message || "Could not add that user");
     console.error(err);
+  } finally {
+    state.toolForm.addingUser = false;
+    render();
   }
 }
 async function addGroupRecord() {
@@ -12603,18 +12625,19 @@ function calendarsView() {
   const body = targets.map((a) => `<tr>
       <td><span class="ui-person">${uiAvatar(a.name)}<span class="who"><b>${esc(a.name)}</b>${a.email ? `<small>${esc(a.email)}</small>` : ""}</span></span></td>
       <td>${a.athleteNames.length ? a.athleteNames.map((n) => `<span class="ui-badge blue">${esc(n)}</span>`).join(" ") : `<span class="ui-badge amber"><span class="ui-dot"></span>Nobody yet</span>`}</td>
+      <td>${calendarCodesHtml(a.calendarId)}</td>
       <td class="num">${programmedDayCount(a)}</td>
       <td class="row-actions"><button class="btn btn-ghost btn-sm" type="button" onclick="editCalendar('${a.id}')">Edit</button>${canOwnCalendar(a) ? `<button class="btn btn-ghost btn-sm" type="button" onclick="toggleCalendarHidden(${a.calendarId})">${a.hiddenFromCoaches ? "Show to coaches" : "Hide from coaches"}</button>` : ""}<button class="btn btn-ghost btn-sm" type="button" onclick="openRecurring('${a.id}')">Questionnaires${calendarRepeats(a.calendarId).length ? ` (${calendarRepeats(a.calendarId).length})` : ""}</button>${canOwnCalendar(a) ? `<button class="btn btn-ghost btn-sm btn-danger" type="button" onclick="askDeleteCalendar('${a.id}')">Delete</button>` : ""}<button class="btn btn-secondary btn-sm" type="button" onclick="switchAthlete('${esc(a.id)}');state.view='build';render()">Open calendar</button></td>
     </tr>`).join("");
   return uiPage(`
-    ${uiHead("Coach tools", "Calendars", "Every calendar you program. An athlete follows one calendar at a time and sees it live.", "")}
+    ${uiHead("Coach tools", "Calendars", "Every calendar you program. An athlete follows one calendar at a time and sees it live. Give new athletes a calendar's join code and they land on it when they sign up.", "")}
     <section class="ui-card"><form class="ui-card-body ui-form-row" onsubmit="addCalendar(); return false;">
       ${uiField("New calendar", `<input class="input" placeholder="e.g. Fall hockey block" data-focus="cal-name" value="${esc(state.toolForm.calName || "")}" oninput="state.toolForm.calName=this.value">`)}
       <button class="btn btn-primary" type="submit">Add calendar</button>
     </form></section>
     <section class="ui-card">${uiCardHead("Calendars", targets.length)}
-      <div class="ui-table-wrap"><table class="ui-table"><thead><tr><th>Name</th><th>Athletes</th><th class="num">Programmed days</th><th></th></tr></thead>
-      <tbody>${body || `<tr><td colspan="4">${uiEmpty("No calendars yet", "Add one above, or upload athletes in Manage Users.")}</td></tr>`}</tbody></table></div>
+      <div class="ui-table-wrap"><table class="ui-table"><thead><tr><th>Name</th><th>Athletes</th><th>Join code</th><th class="num">Programmed days</th><th></th></tr></thead>
+      <tbody>${body || `<tr><td colspan="5">${uiEmpty("No calendars yet", "Add one above, or upload athletes in Manage Users.")}</td></tr>`}</tbody></table></div>
     </section>`, "calendars");
 }
 async function addCalendar() {
@@ -12678,7 +12701,7 @@ function editCalendar(id) {
   });
   openEdit({
     title: "Edit calendar",
-    hint: "Tick the athletes who follow this calendar. An athlete taken off it goes back to a calendar of their own.",
+    hint: "Tick the athletes who follow this calendar. An athlete taken off it has no calendar until you choose one.",
     fields,
     onSave: async (values) => {
       const next = (values.name || "").trim();
@@ -15125,8 +15148,8 @@ function renderCodeGate() {
       <button class="auth-submit-btn secondary" id="create-gym-btn" type="submit">Create gym</button>
     </form>` : "";
   const blurb = noGym
-    ? "You are signed in and not in a gym yet. A gym code makes you a coach. A team code puts you on that team as an athlete. Or create a gym and become its admin."
-    : "You are signed in. A team code puts you on that team as an athlete.";
+    ? "You are signed in and not in a gym yet. A gym code makes you a coach. A team or calendar code from your coach makes you their athlete. Or create a gym and become its admin."
+    : "You are signed in. Enter the team or calendar code your coach gave you.";
   return `<div class="auth-gate" id="code-gate">
     <div class="auth-card">
       <div class="auth-logo">w<span>ourkout</span></div>
@@ -15135,8 +15158,8 @@ function renderCodeGate() {
       ${err}
       <form class="auth-form" onsubmit="redeemCode(event); return false;">
         <div class="auth-input-group">
-          <label>Gym or team code</label>
-          <input class="auth-input" id="join-code" placeholder="ABC123" ${noGym ? "" : "required autofocus"} autocomplete="off">
+          <label>Join code</label>
+          <input class="auth-input" id="join-code" placeholder="ABC123" ${noGym ? "" : "required autofocus"} autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false">
         </div>
         <button class="auth-submit-btn" type="submit">Continue</button>
       </form>
@@ -15198,15 +15221,43 @@ async function toggleCalendarHidden(calendarId) {
   }
   render();
 }
-async function createJoinCode(kind, teamId) {
+async function createJoinCode(kind, teamId, calendarId) {
   try {
-    await api("POST", "/api/join-codes", kind === "team" ? { kind, team_id: teamId } : { kind: "gym" });
+    const body = kind === "calendar" ? { kind, calendar_id: calendarId, team_id: teamId || null } : kind === "team" ? { kind, team_id: teamId } : { kind: "gym" };
+    await api("POST", "/api/join-codes", body);
     await loadGymContext();
-    toast(kind === "gym" ? "Gym code created" : "Team code created");
+    toast({ gym: "Gym code created", team: "Team code created", calendar: "Calendar code created" }[kind]);
   } catch (err) {
     toast(err.message || "Could not create that code");
   }
   render();
+}
+// A code for one calendar. An athlete also belongs to a group, so ask which when there is a choice.
+function newCalendarCode(calendarId) {
+  const ctx = state.gymContext || {};
+  const led = ledTeams(ctx);
+  const teams = led.length || !signedInAdmin() ? led : (ctx.teams || []);
+  if (!teams.length) { toast("Create a group first, under Manage Users. Athletes who use the code join it."); return; }
+  if (teams.length === 1) return createJoinCode("calendar", teams[0].id, calendarId);
+  const calendar = (ctx.calendars || []).find((c) => c.id === calendarId);
+  // Two groups can share a name, so the list numbers any that do.
+  const names = teams.map((t, i) => (teams.some((o, j) => j !== i && o.name === t.name) ? t.name + " (" + (i + 1) + ")" : t.name));
+  openEdit({
+    title: "New join code",
+    hint: "An athlete who signs up with this code follows " + ((calendar && calendar.name) || "this calendar") + " and joins the group you choose.",
+    fields: [{ key: "team", label: "Group", value: names[0], options: names }],
+    saveLabel: "Create code",
+    onSave: async (values) => {
+      state.modal = null;
+      await createJoinCode("calendar", teams[Math.max(0, names.indexOf(values.team))].id, calendarId);
+    }
+  });
+}
+function calendarCodesHtml(calendarId) {
+  const codes = ((state.gymContext && state.gymContext.codes) || []).filter((c) => c.kind === "calendar" && c.calendar_id === calendarId);
+  const many = ((state.gymContext && state.gymContext.teams) || []).length > 1;
+  return `<div class="ui-inline cal-codes">${codes.map((c) => `<span>${codeChip(c.code, `copyText('${esc(c.code)}')`, `deleteServerJoinCode(${c.id})`)}${many && c.team_name ? ` <small class="muted">joins ${esc(c.team_name)}</small>` : ""}</span>`).join("")}
+    <button class="btn btn-ghost btn-sm" type="button" onclick="newCalendarCode(${calendarId})">New code</button></div>`;
 }
 async function refreshSignedInUser() {
   const me = await api("GET", "/api/auth/me");
@@ -15367,7 +15418,7 @@ function renderLoginGate() {
       <form class="auth-form" onsubmit="handleLogin(event); return false;">
         <div class="auth-input-group">
           <label>Username or Email</label>
-          <input class="auth-input" id="auth-identity" placeholder="coach@wourkout.app" required autofocus autocomplete="username">
+          <input class="auth-input" id="auth-identity" value="${esc(state.auth.identityDraft || "")}" oninput="state.auth.identityDraft=this.value" placeholder="you@example.com" required autofocus autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false">
         </div>
         <div class="auth-input-group">
           <label>Password</label>
@@ -15425,14 +15476,14 @@ function renderLoginGate() {
     content = `
       <form class="auth-form" onsubmit="handleForgotPassword(event); return false;">
         <p class="auth-copy">
-          Enter your account email. We will send you a password reset link powered by Supabase Auth.
+          Enter your account email. We will email you a temporary password to sign in with. Your current password keeps working until you use it.
         </p>
         <div class="auth-input-group">
           <label>Email Address</label>
-          <input class="auth-input" id="forgot-email" type="email" placeholder="your-email@example.com" required autocomplete="email">
+          <input class="auth-input" id="forgot-email" type="email" value="${esc(/@/.test(state.auth.identityDraft || "") ? state.auth.identityDraft : "")}" placeholder="your-email@example.com" required autocomplete="email">
         </div>
         <button class="auth-submit-btn" type="submit" ${state.auth.loading ? "disabled" : ""}>
-          ${state.auth.loading ? "Sending..." : "Send Reset Link"}
+          ${state.auth.loading ? "Sending..." : "Email me a temporary password"}
         </button>
         <div class="auth-footer-links" style="justify-content:center">
           <button type="button" class="auth-link" onclick="setAuthMode('login')">Back to Sign In</button>
@@ -15636,17 +15687,13 @@ async function handleForgotPassword(e) {
   state.auth.success = "";
   render();
   try {
-    if (window.supabaseClient) {
-      const { error } = await window.supabaseClient.auth.resetPasswordForEmail(email, {
-        redirectTo: window.location.origin + window.location.pathname
-      });
-      if (error) throw error;
-    } else {
-      await api("POST", "/api/auth/reset-password-request", { email });
-    }
-    state.auth.success = "Password reset instructions sent to " + email + ". Check your inbox!";
+    // wourkout's own email. Supabase only knows some of the accounts, and says nothing about the rest.
+    const sent = await api("POST", "/api/auth/reset-password-request", { email });
+    state.auth.success = sent.message;
+    state.auth.identityDraft = email;
+    state.auth.mode = "login";
   } catch (err) {
-    state.auth.error = err.message || "Password reset request failed";
+    state.auth.error = err.message || "Could not send that email. Try again in a few minutes.";
   } finally {
     state.auth.loading = false;
     render();
@@ -15839,6 +15886,15 @@ async function initAuth() {
       history.replaceState(null, "", window.location.pathname + window.location.search);
       await syncSupabaseSession(accessToken);
       return;
+    } else if (hashParams.get("error") || hashParams.get("error_code")) {
+      // An emailed link that ran out, or that a mail scanner opened first. Say so, and offer a way in.
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+      if (!localStorage.getItem("wourkout_token")) {
+        state.auth.mode = "forgot";
+        state.auth.error = "That link has run out or was already used. Enter your email to be sent a temporary password.";
+        render();
+        return;
+      }
     }
   }
 
@@ -16018,6 +16074,7 @@ window.startGoal = startGoal;
 window.editServerGroup = editServerGroup;
 window.deleteServerGroup = deleteServerGroup;
 window.deleteServerJoinCode = deleteServerJoinCode;
+window.newCalendarCode = newCalendarCode;
 window.copyText = copyText;
 window.sendAthleteNote = sendAthleteNote;
 window.redeemCode = redeemCode;

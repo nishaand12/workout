@@ -199,11 +199,98 @@ def _forget_invite_password(client, headers: dict, invite_response) -> None:
         logger.warning(f"Supabase invite cleanup error: {exc}")
 
 
-def issue_temporary_password(db: Session, user: User) -> str:
-    """A fresh temporary password for someone who has not chosen their own yet."""
+# A password emailed by Forgot password works for this long, and this many are sent in that time.
+RESET_HOURS = 24
+RESETS_MAX = 5
+RESET_WAIT = timedelta(minutes=2)
+
+
+def password_matches(typed: str, hashed: str, temporary: bool = False) -> bool:
+    """Whether this is the password. One we made is read off an email and pasted or typed on a
+    phone, so its case and any spaces or dashes round it do not count."""
+    typed = typed or ""
+    tries = [typed, typed.strip()]
+    if temporary:
+        plain = re.sub(r"[^A-Za-z0-9]", "", typed).upper()
+        tries.append(plain)
+        if len(plain) == 8 or (len(plain) == 12 and plain.startswith("JOIN")):
+            # Older ones were "Join-" and eight characters, and a double tap copies only the eight.
+            tries.append("Join-" + plain[-8:])
+    return any(verify_password(text, hashed) for text in dict.fromkeys(tries))
+
+
+def sign_in(db: Session, identity: str, password: str) -> Optional[User]:
+    """The person this password belongs to, or None."""
+    user = get_user_by_email_or_username(db, identity)
+    if not user:
+        return None
+    if password_matches(password, user.password_hash, user.password_is_temporary):
+        if user.reset_hash and user.is_active:
+            # They remembered it. The emailed one is not needed any more.
+            user.reset_hash = None
+            db.commit()
+        return user
+    fresh = user.reset_sent_at and datetime.utcnow() - user.reset_sent_at < timedelta(hours=RESET_HOURS)
+    if user.reset_hash and fresh and password_matches(password, user.reset_hash, True):
+        if user.is_active:
+            user.password_hash, user.reset_hash = user.reset_hash, None
+            user.password_is_temporary = True
+            db.commit()
+        return user
+    return None
+
+
+def start_password_reset(db: Session, user: User) -> Optional[str]:
+    """A temporary password that works beside the account's own until it is used. None when one
+    was sent a moment ago, or too many were sent today. The caller emails it."""
+    db.refresh(user, with_for_update=True)
+    now = datetime.utcnow()
+    since = now - user.reset_sent_at if user.reset_sent_at else None
+    count = (user.reset_count or 0) if since is not None and since < timedelta(hours=RESET_HOURS) else 0
+    if count and (since < RESET_WAIT or count >= RESETS_MAX):
+        return None
     password = _temporary_password()
+    user.reset_hash = hash_password(password)
+    user.reset_sent_at = now
+    user.reset_count = count + 1
+    db.commit()
+    return password
+
+
+def cancel_password_reset(db: Session, user: User) -> None:
+    """The email did not go out, so let them ask again straight away."""
+    user.reset_hash = None
+    user.reset_sent_at = None
+    db.commit()
+
+
+# A second click on Add or Send invite inside this time sends nothing more.
+WELCOME_WAIT = timedelta(minutes=1)
+
+
+def just_welcomed(user: User) -> bool:
+    return bool(user.welcome_sent_at and datetime.utcnow() - user.welcome_sent_at < WELCOME_WAIT)
+
+
+def welcome_not_sent(db: Session, user: User) -> None:
+    """The email did not go out, so let the coach try again straight away."""
+    user.welcome_sent_at = None
+    db.commit()
+
+
+def issue_temporary_password(db: Session, user: User) -> Optional[str]:
+    """A fresh temporary password for someone who has not chosen their own yet. None when one was
+    emailed in the last minute: a new one would stop that one working."""
+    # Locked, so of two requests at the same moment the second sees what the first did.
+    db.refresh(user, with_for_update=True)
+    if just_welcomed(user):
+        db.rollback()
+        return None
+    password = _temporary_password()
+    user.welcome_sent_at = datetime.utcnow()
     user.password_hash = hash_password(password)
     user.password_is_temporary = True
+    user.reset_hash = None
     db.commit()
     return password
 
@@ -211,6 +298,7 @@ def issue_temporary_password(db: Session, user: User) -> str:
 def set_own_password(db: Session, user: User, new_password: str) -> None:
     user.password_hash = hash_password(new_password)
     user.password_is_temporary = False
+    user.reset_hash = None
     db.commit()
 
 
@@ -218,9 +306,10 @@ def get_user_by_email_or_username(db: Session, identifier: str) -> Optional[User
     ident = (identifier or "").strip().lower()
     if not ident:
         return None
-    return db.query(User).filter(
-        (User.email.ilike(ident)) | (User.username.ilike(ident))
-    ).first()
+    # Compared exactly: in a LIKE pattern the "_" in an address stands for any character, which
+    # could find somebody else.
+    return (db.query(User).filter(func.lower(User.email) == ident).first()
+            or db.query(User).filter(func.lower(User.username) == ident).first())
 
 def get_user_by_supabase_uid(db: Session, uid: str) -> Optional[User]:
     if not uid:
@@ -2903,14 +2992,40 @@ def create_own_gym(db: Session, user: User, name: str) -> User:
     return user
 
 
-def create_join_code(db: Session, user: User, kind: str, team_id: Optional[int] = None) -> JoinCode:
+def _calendar_code_team(db: Session, user: User, team_id: Optional[int]) -> Group:
+    """The group athletes who use a calendar's code join: the one named, or the only one there is."""
+    if team_id:
+        team = db.query(Group).filter(Group.id == team_id).first()
+        if not (access.is_admin(user) and team and team.gym_id == user.gym_id):
+            access.assert_leads_team(db, user, team)
+        return team
+    teams = access.leads_teams(db, user)
+    if not teams and access.is_admin(user):
+        teams = db.query(Group).filter(Group.gym_id == user.gym_id).all()
+    if not teams:
+        raise HTTPException(status_code=400, detail="Create a group first. An athlete who uses this code joins a group as well as the calendar.")
+    if len(teams) > 1:
+        raise HTTPException(status_code=400, detail="Choose the group athletes who use this code will join.")
+    return teams[0]
+
+
+def create_join_code(db: Session, user: User, kind: str, team_id: Optional[int] = None,
+                     calendar_id: Optional[int] = None) -> JoinCode:
     access.require_gym(user)
     kind = (kind or "").lower().strip()
     if kind not in access.CODE_KINDS:
-        raise HTTPException(status_code=400, detail="Join codes are only a gym code or a team code.")
+        raise HTTPException(status_code=400, detail="Join codes are only a gym code, a team code or a calendar code.")
     team = None
+    calendar = None
     if kind == "gym":
         access.require_admin(user)
+    elif kind == "calendar":
+        if not _staff_user(user):
+            raise HTTPException(status_code=403, detail="Only a coach can make a join code.")
+        if not calendar_id:
+            raise HTTPException(status_code=400, detail="Choose a calendar.")
+        calendar = require_calendar(db, user, calendar_id)
+        team = _calendar_code_team(db, user, team_id)
     else:
         team = db.query(Group).filter(Group.id == team_id).first() if team_id else None
         access.assert_leads_team(db, user, team)
@@ -2919,6 +3034,7 @@ def create_join_code(db: Session, user: User, kind: str, team_id: Optional[int] 
         kind=kind,
         gym_id=user.gym_id,
         team_id=team.id if team else None,
+        calendar_id=calendar.id if calendar else None,
         created_by_id=user.id,
     )
     db.add(row)
@@ -2930,17 +3046,20 @@ def create_join_code(db: Session, user: User, kind: str, team_id: Optional[int] 
 def list_join_codes(db: Session, user: User) -> List[JoinCode]:
     access.require_gym(user)
     query = db.query(JoinCode).filter(JoinCode.gym_id == user.gym_id)
+    for_calendars = [row for row in query.filter(JoinCode.kind == "calendar").options(
+        joinedload(JoinCode.team), joinedload(JoinCode.calendar)).order_by(JoinCode.id.asc()).all()
+        if _staff_user(user) and calendar_visible(db, user, row.calendar)]
     if access.is_admin(user) and not access.is_coach(user):
         query = query.filter(JoinCode.kind == "gym")
     elif access.is_admin(user):
         team_ids = [t.id for t in access.leads_teams(db, user)]
-        query = query.filter(or_(JoinCode.kind == "gym", JoinCode.team_id.in_(team_ids or [-1])))
+        query = query.filter(or_(JoinCode.kind == "gym", and_(JoinCode.kind == "team", JoinCode.team_id.in_(team_ids or [-1]))))
     elif access.is_coach(user):
         team_ids = [t.id for t in access.leads_teams(db, user)]
         query = query.filter(JoinCode.kind == "team", JoinCode.team_id.in_(team_ids or [-1]))
     else:
         return []
-    return query.options(joinedload(JoinCode.team)).order_by(JoinCode.id.asc()).all()
+    return query.options(joinedload(JoinCode.team)).order_by(JoinCode.id.asc()).all() + for_calendars
 
 
 def delete_join_code(db: Session, user: User, code_id: int) -> bool:
@@ -2952,7 +3071,9 @@ def delete_join_code(db: Session, user: User, code_id: int) -> bool:
         access.require_admin(user)
     else:
         team = db.query(Group).filter(Group.id == row.team_id).first() if row.team_id else None
-        if not access.is_admin(user):
+        owns = row.kind == "calendar" and _staff_user(user) and (
+            row.created_by_id == user.id or (row.calendar and row.calendar.coach_id == user.id))
+        if not access.is_admin(user) and not owns:
             access.assert_leads_team(db, user, team)
     db.delete(row)
     db.commit()
@@ -3052,10 +3173,10 @@ def gym_workout_summaries(db: Session, user: User) -> List[dict]:
 
 
 def redeem_join_code(db: Session, user: User, raw_code: str) -> User:
-    code = (raw_code or "").strip().upper()
+    code = re.sub(r"[^A-Za-z0-9]", "", raw_code or "").upper()
     row = db.query(JoinCode).filter(JoinCode.code == code).first()
     if not row or row.kind not in access.CODE_KINDS:
-        raise HTTPException(status_code=404, detail="That code does not match a gym or a team.")
+        raise HTTPException(status_code=404, detail="That code does not match a gym, a team or a calendar.")
     if user.gym_id and user.gym_id != row.gym_id:
         raise HTTPException(status_code=403, detail="You already belong to another gym.")
     if row.kind == "gym":
@@ -3073,10 +3194,23 @@ def redeem_join_code(db: Session, user: User, raw_code: str) -> User:
     else:
         team = db.query(Group).filter(Group.id == row.team_id).first()
         if not team or team.gym_id != row.gym_id:
-            raise HTTPException(status_code=404, detail="That team code is no longer valid.")
+            raise HTTPException(status_code=404, detail="That code is no longer valid.")
+        calendar = None
+        if row.kind == "calendar":
+            calendar = get_calendar(db, row.calendar_id)
+            if not calendar or calendar.gym_id != row.gym_id:
+                raise HTTPException(status_code=404, detail="That code is no longer valid.")
+            if user.team_id and user.gym_id == row.gym_id:
+                # Someone already in a group here stays in it. The code only moves their calendar.
+                team = db.query(Group).filter(Group.id == user.team_id).first() or team
         if user.team_id and user.team_id != team.id:
             raise HTTPException(status_code=409, detail="An athlete belongs to exactly one team.")
         already_here = user.gym_id == row.gym_id and (user.is_coach or user.is_admin)
+        # Only a calendar's own code puts anyone on a calendar. After a team code, a coach does.
+        if calendar:
+            user.calendar_id = calendar.id
+        elif not user.gym_id:
+            user.calendar_id = None
         user.gym_id = row.gym_id
         user.is_admin = False
         if not already_here:
@@ -3096,7 +3230,8 @@ def redeem_join_code(db: Session, user: User, raw_code: str) -> User:
 
 
 def _temporary_password() -> str:
-    return "Join-" + "".join(secrets.choice(_CODE_ALPHABET) for _ in range(8))
+    # Letters and digits only, so a double tap on a phone copies all of it.
+    return "".join(secrets.choice(_CODE_ALPHABET) for _ in range(10))
 
 
 def add_gym_coach(db: Session, admin: User, name: str, email: str) -> tuple:
@@ -3124,6 +3259,8 @@ def add_gym_coach(db: Session, admin: User, name: str, email: str) -> tuple:
         email=email,
         username=username,
         password_hash=hash_password(password),
+        password_is_temporary=True,
+        welcome_sent_at=datetime.utcnow(),
         role="coach",
         title="Coach",
         gym_id=admin.gym_id,
@@ -3180,6 +3317,9 @@ def remove_gym_coach(db: Session, admin: User, user_id: int, transfer_to: Option
 
 def _athlete_start_calendar(db: Session, actor: User, user: User, calendar_id: Optional[int], new_calendar: bool) -> None:
     """Put a newly added athlete on the calendar the coach picked, on a new one, or on none."""
+    if new_calendar and get_calendar(db, user.calendar_id):
+        # Added twice, say by a second click on Add. The calendar they have is theirs already.
+        return
     if new_calendar:
         calendar = Calendar(gym_id=actor.gym_id, coach_id=actor.id, name=(user.name or user.email or "Athlete").strip()[:255])
         db.add(calendar)
@@ -3215,6 +3355,7 @@ def add_gym_athlete(db: Session, actor: User, name: str, email: str, team_id: in
             username=username,
             password_hash=hash_password(password),
             password_is_temporary=True,
+            welcome_sent_at=datetime.utcnow(),
             role="athlete",
             title="Athlete",
             gym_id=actor.gym_id,
@@ -3288,6 +3429,7 @@ def bulk_add_gym_athletes(db: Session, actor: User, team_id: int, items: list,
                 username=username,
                 password_hash=hash_password(password),
                 password_is_temporary=True,
+                welcome_sent_at=datetime.utcnow(),
                 role="athlete",
                 title="Athlete",
                 gym_id=actor.gym_id,
@@ -3703,14 +3845,18 @@ def delete_calendar(db: Session, viewer: User, calendar_id: int) -> None:
         follower.calendar_id = None
     db.query(WeekNote).filter(WeekNote.calendar_id == calendar.id).delete(synchronize_session="fetch")
     db.query(Phase).filter(Phase.calendar_id == calendar.id).delete(synchronize_session="fetch")
+    db.query(JoinCode).filter(JoinCode.calendar_id == calendar.id).delete(synchronize_session="fetch")
     db.query(WorkoutAssignment).filter(WorkoutAssignment.calendar_id == calendar.id).delete(synchronize_session="fetch")
     recurring.forget(db, [calendar.id])
     db.delete(calendar)
     db.commit()
 
 
-def migrate_to_calendars(db: Session) -> None:
+def migrate_to_calendars(db: Session, make_calendars: bool = True) -> None:
     """One-time move onto calendars; safe to run again.
+
+    The app passes make_calendars only for a database that has none yet. After that a calendar is
+    made when a coach makes one, never because an athlete or a group without one was given a day.
 
     An athlete with days still pinned to them from before calendars gets a personal
     calendar holding those days. An athlete with nothing left to move keeps no calendar,
@@ -3731,7 +3877,7 @@ def migrate_to_calendars(db: Session) -> None:
         group = get_group(db, gid)
         if group:
             legacy_user_ids |= {member.id for member in _group_athletes(db, group)}
-    if legacy_user_ids:
+    if legacy_user_ids and make_calendars:
         athletes = [u for u in db.query(User).filter(
             User.id.in_(legacy_user_ids), User.gym_id.isnot(None), User.calendar_id.is_(None)
         ).all() if _athlete_like(u)]
@@ -3750,6 +3896,9 @@ def migrate_to_calendars(db: Session) -> None:
         if owner and owner.calendar_id:
             note.calendar_id = owner.calendar_id
 
+    if not make_calendars:
+        db.commit()
+        return
     group_rows = db.query(WorkoutAssignment).filter(
         WorkoutAssignment.calendar_id.is_(None), WorkoutAssignment.group_id.isnot(None)
     ).all()
@@ -4863,6 +5012,8 @@ def gym_context(db: Session, user: User) -> dict:
             "gym_id": c.gym_id,
             "team_id": c.team_id,
             "team_name": c.team.name if c.team else None,
+            "calendar_id": c.calendar_id,
+            "calendar_name": c.calendar_name,
         } for c in codes],
         "workouts": gym_workout_summaries(db, user),
         "items": list_gym_items(db, user),

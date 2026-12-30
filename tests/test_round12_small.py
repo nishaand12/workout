@@ -2,6 +2,7 @@
 sign in with, and anyone signed in can change their password."""
 import unittest
 import uuid
+from datetime import timedelta
 from unittest import mock
 
 try:
@@ -116,7 +117,8 @@ class Round12SmallTests(_Helpers, unittest.TestCase):
         athlete_id = body["user"]["id"]
 
         fake = FakeSupabase({"invite": FakeResponse(200, {"id": "uid-1"})})
-        with configured(), mock.patch("app.crud.httpx.Client", fake):
+        # An invite inside a minute of the last email is turned away, so this one is later.
+        with configured(), mock.patch("app.crud.httpx.Client", fake), mock.patch.object(crud, "WELCOME_WAIT", timedelta(0)):
             again = self.client.post(f"/api/gym/athletes/{athlete_id}/invite", json={"redirect_to": "https://app.example.com/"}, headers=auth)
         self.assertEqual(again.status_code, 200, again.text)
         second = again.json()["temporary_password"]
