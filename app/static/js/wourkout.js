@@ -815,8 +815,11 @@ function stats(day) {
   return { s, r, v };
 }
 function letterCode(day, it) {
-  const same = day.items.filter((x) => x.letter === it.letter);
-  const n = same.findIndex((x) => x.id === it.id) + 1;
+  // A chain is one place in its block, however many exercises it holds.
+  const mine = (x) => x.id === it.id || (!!it.chainInstance && x.chainInstance === it.chainInstance);
+  const same = day.items.filter((x, i) => x.letter === it.letter
+    && (!x.chainInstance || day.items.findIndex((y) => y.chainInstance === x.chainInstance) === i));
+  const n = same.findIndex(mine) + 1;
   return (it.letter || "•") + (same.length > 1 ? n : "1");
 }
 function reletter(day) {
@@ -1469,7 +1472,7 @@ function workoutToDayItems(workout) {
       weId: we.id,
       name: (we.exercise && we.exercise.name) || "Exercise",
       // A note is not an exercise, so it never carries a letter.
-      letter: type === "note" ? "" : (we.chain_instance ? (we.superset_group || "") : (we.superset_group || "A")),
+      letter: type === "note" && !we.chain_instance ? "" : (we.chain_instance ? (we.superset_group || "") : (we.superset_group || "A")),
       type,
       sets,
       reps: type === "note" ? [] : reps,
@@ -4221,6 +4224,7 @@ function chainBlockHtml(date, day, group) {
       </button>
       <button type="button" class="chain-fold" draggable="false" title="${open ? "Hide exercises" : "Show exercises"}" aria-label="${open ? "Collapse chain" : "Expand chain"}" onclick="toggleChainOpen('${date}','${instance}','coach', event)">${open ? "▾" : "▸"}</button>
       <span class="ex-tools">
+        <input class="check" type="checkbox" title="Select" aria-label="Select ${esc(name)}" ${group.every((it) => it.selected) ? "checked" : ""} onclick="multiPickChain('${date}','${instance}');event.stopPropagation()">
         <button type="button" class="handle" title="Drag">⋮⋮</button>
         <button type="button" class="trash" draggable="false" title="Delete chain" aria-label="Delete chain" onclick="askDeleteChain('${date}','${instance}');event.stopPropagation()">🗑</button>
       </span>
@@ -4289,6 +4293,7 @@ function chainBoxPop() {
     <div class="chain-edit-list">${group.map((it, index) => chainMemberEditHtml(date, it, index) + (it.type === "rest" ? "" : `<button type="button" class="linkish chain-add-rest" onclick="addChainRest('${date}','${instance}','${esc(it.id)}')">+ Rest after ${esc(it.name)}</button>`)).join("")}</div>
     <div class="row editor-actions">
       ${head.chainId ? `<button type="button" class="pill" onclick="openChainFromDay('${date}','${instance}')">Edit chain</button>` : ""}
+      <button type="button" class="pill" onclick="duplicateChain('${date}','${instance}')">Duplicate</button>
       <button type="button" class="pill" onclick="breakChain('${date}','${instance}')">Break apart</button>
     </div>
   </div>`;
@@ -4644,8 +4649,10 @@ function addChainToDay(date, chainId) {
   snapshot();
   const day = ensureDay(date);
   const instance = "c" + chain.id + "x" + uid();
+  // The next free letter, as an exercise gets.
+  const letter = nextDayLetter(day);
   chain.members.forEach((member, index) => {
-    day.items.push(chainMemberItem(chain, member, index, instance, day));
+    day.items.push(chainMemberItem(chain, member, index, instance, day, letter));
   });
   state.searchDay = null;
   state.editor = null;
@@ -4662,21 +4669,52 @@ function breakChain(date, instance) {
   if (!members.length) return;
   snapshot();
   state.chainBox = null;
-  const letter = members[0].letter || "";
+  // They stay together as one block. An exercise with no letter would be saved as part of A.
+  const letter = chainBlockLetter(day, instance) || nextDayLetter(day);
   members.forEach((it) => {
-    it.chainId = null;
-    it.chainInstance = "";
-    it.chainName = "";
-    it.chainKind = "";
-    it.chainOrder = 0;
-    it.chainCoachOpen = false;
-    it.chainAthleteOpen = false;
-    it.letter = letter;
+    leaveChain(it);
+    it.letter = it.type === "note" || it.type === "rest" ? "" : letter;
   });
   refreshFutureCopies(date);
   noteDayEdit(date);
   noteHist("Broke chain apart");
   toast("Chain broken into exercises");
+  render();
+}
+function leaveChain(it) {
+  it.chainId = null;
+  it.chainInstance = "";
+  it.chainName = "";
+  it.chainKind = "";
+  it.chainOrder = 0;
+  it.chainCoachOpen = false;
+  it.chainAthleteOpen = false;
+}
+// Copies of what was picked on a day. A whole chain stays a chain; an exercise picked out of one
+// becomes an exercise of its own, not a chain with pieces missing.
+function pickedCopies(day, picked) {
+  const count = (list, instance) => list.filter((it) => it.chainInstance === instance).length;
+  return picked.map((it) => {
+    const copy = JSON.parse(JSON.stringify(it));
+    if (it.chainInstance && count(picked, it.chainInstance) < count(day.items, it.chainInstance)) {
+      leaveChain(copy);
+      copy.letter = it.type === "note" || it.type === "rest" ? "" : (it.letter || nextDayLetter(day));
+    }
+    return copy;
+  });
+}
+function duplicateChain(date, instance) {
+  const day = ensureDay(date);
+  const members = day.items.filter((it) => it.chainInstance === instance);
+  if (!members.length) return;
+  snapshot();
+  const clones = freshenChainInstances(members.map((it) => Object.assign(JSON.parse(JSON.stringify(it)), { id: uid(), weId: null, selected: false })));
+  day.items.splice(day.items.indexOf(members[members.length - 1]) + 1, 0, ...clones);
+  state.chainBox = null;
+  refreshFutureCopies(date);
+  noteDayEdit(date);
+  noteHist("Duplicated " + (members[0].chainName || "a chain"));
+  toast("Chain duplicated");
   render();
 }
 function freshenChainInstances(items) {
@@ -5150,18 +5188,38 @@ function optionsPop(date, it) {
     <button type="button" class="opt danger" onclick="askDelete('${date}','${it.id}')">Remove</button>
   </div>`;
 }
+// What an exercise can be put in a superset with: the day's other exercises, and each chain as one
+// thing. Everything in a chain shares its letter, so a chain joins or leaves a superset whole.
+function supersetChoices(day, it) {
+  const seen = {};
+  return day.items.filter((x) => {
+    if (x.id === it.id || (it.chainInstance && x.chainInstance === it.chainInstance)) return false;
+    if (x.type === "break" || x.type === "rest" || x.type === "video" || x.type === "note") return false;
+    if (!x.chainInstance) return true;
+    if (seen[x.chainInstance]) return false;
+    seen[x.chainInstance] = true;
+    return true;
+  });
+}
+function supersetName(it) {
+  return it.chainInstance ? (it.chainName || "Chain") : (it.name || "Exercise");
+}
+function setBlockLetter(day, it, letter) {
+  if (!it.chainInstance) { it.letter = letter; return; }
+  day.items.forEach((row) => { if (row.chainInstance === it.chainInstance) row.letter = letter; });
+}
 function supersetLabel(date, it) {
   const day = ensureDay(date);
-  const partners = day.items.filter((x) => x.id !== it.id && x.letter && x.letter === it.letter && x.type !== "break" && x.type !== "rest" && x.type !== "video" && x.type !== "note");
+  const partners = supersetChoices(day, it).filter((x) => x.letter && x.letter === it.letter);
   if (!partners.length) return "None";
-  const name = partners[0].name || "Exercise";
+  const name = supersetName(partners[0]);
   return name.length > 16 ? name.slice(0, 16) + "…" : name;
 }
 function supersetPop(date, it) {
   const day = ensureDay(date);
-  const others = day.items.filter((x) => x.id !== it.id && x.type !== "break" && x.type !== "rest" && x.type !== "video" && x.type !== "note");
+  const others = supersetChoices(day, it);
   const none = supersetLabel(date, it) === "None";
-  const rows = others.map((x) => `<button type="button" class="opt ${x.letter && x.letter === it.letter && !none ? "active" : ""}" onclick="joinSuperset('${date}','${it.id}','${x.id}')">${esc(letterCode(day, x))} ${esc(x.name)}</button>`).join("");
+  const rows = others.map((x) => `<button type="button" class="opt ${x.letter && x.letter === it.letter && !none ? "active" : ""}" onclick="joinSuperset('${date}','${it.id}','${x.id}')">${esc(letterCode(day, x))} ${esc(supersetName(x))}</button>`).join("");
   return `<div class="pop superset-pop" onclick="event.stopPropagation()">
     <button type="button" class="opt ${none ? "active" : ""}" onclick="clearSuperset('${date}','${it.id}')">None</button>
     ${rows || `<div class="hint">Add another exercise to superset</div>`}
@@ -5413,8 +5471,8 @@ function clearSuperset(date, id) {
   const it = findItem(date, id);
   if (!it) return;
   snapshot();
-  const used = day.items.filter((x) => x.id !== id).map((x) => x.letter);
-  if (used.includes(it.letter)) it.letter = LETTERS.find((L) => !used.includes(L)) || it.letter;
+  const used = day.items.filter((x) => x.id !== id && !(it.chainInstance && x.chainInstance === it.chainInstance)).map((x) => x.letter);
+  if (used.includes(it.letter)) setBlockLetter(day, it, LETTERS.find((L) => !used.includes(L)) || it.letter);
   it.supersetWith = "";
   state.supersetMenu = false;
   refreshFutureCopies(date);
@@ -5426,8 +5484,10 @@ function joinSuperset(date, id, otherId) {
   const other = findItem(date, otherId);
   if (!it || !other) { toast("Add another exercise to superset"); return; }
   snapshot();
-  it.letter = other.letter || it.letter || "A";
-  if (!other.letter) other.letter = it.letter;
+  const day = ensureDay(date);
+  const letter = other.letter || it.letter || "A";
+  setBlockLetter(day, it, letter);
+  setBlockLetter(day, other, letter);
   it.supersetWith = other.id;
   state.supersetMenu = false;
   refreshFutureCopies(date);
@@ -5438,7 +5498,7 @@ function joinSuperset(date, id, otherId) {
 function cycleSuperset(date, id) {
   const day = ensureDay(date);
   const it = findItem(date, id);
-  const others = day.items.filter((x) => x.id !== id && x.letter && x.type !== "break" && x.type !== "rest" && x.type !== "video");
+  const others = supersetChoices(day, it).filter((x) => x.letter);
   if (!others.length) { toast("Add another exercise to superset"); return; }
   const next = others.find((x) => x.letter !== it.letter) || others[0];
   joinSuperset(date, id, next.id);
@@ -5451,6 +5511,7 @@ function duplicateItem(date, id) {
   copy.id = uid();
   copy.selected = false;
   day.items.splice(day.items.indexOf(it) + 1, 0, copy);
+  renumberChainOrder(day.items);
   state.optionsMenu = false;
   noteDayEdit(date);
   render();
@@ -6079,7 +6140,7 @@ async function publishDay(date, opts = {}) {
       exercises.push({
         id: it.weId || null,
         exercise_id: ex.id,
-        superset_group: it.type === "note" ? "" : (it.chainInstance ? (it.letter || "") : (it.letter || "A")),
+        superset_group: it.type === "note" && !it.chainInstance ? "" : (it.chainInstance ? (it.letter || "") : (it.letter || "A")),
         order_index: exercises.length,
         prescription_text: scriptLine(it, { plain: true }).slice(0, 100),
         prescribed_sets: sets,
@@ -6863,6 +6924,8 @@ function selectChain(date, instance, ev) {
   const same = state.chainBox && state.chainBox.date === date && state.chainBox.instance === instance;
   clearRowSelection();
   state.pick = { level: "chain", date, instance };
+  // Selected like a clicked exercise, so the day offers its letter, copy, move and delete.
+  ensureDay(date).items.forEach((it) => { if (it.chainInstance === instance) it.selected = true; });
   state.focusDay = date;
   state.searchDay = state.swap = state.dayMenu = state.recurMenu = state.colorMenu = null;
   state.chainBox = same ? null : { date, instance };
@@ -7097,11 +7160,17 @@ function setQuickScope(key, value) {
   forgetQuickPlan(m);
   render();
 }
+// The phase the coach is in comes first, then the ones ahead, soonest first, then past ones, latest first.
+function quickPhases() {
+  const when = (p) => (p.end_date < APP_TODAY ? 2 : p.start_date > APP_TODAY ? 1 : 0);
+  return phasesFor().slice().sort((a, b) => when(a) - when(b)
+    || (when(a) === 1 ? 1 : -1) * (a.start_date < b.start_date ? -1 : a.start_date > b.start_date ? 1 : 0));
+}
 function quickScopeHtml(m) {
   const span = quickSpan(m);
   const off = m.busy ? "disabled" : "";
   const option = (value, label) => `<option value="${esc(value)}" ${m.scope === value ? "selected" : ""}>${esc(label)}</option>`;
-  const phases = phasesFor().slice().sort((a, b) => (a.start_date < b.start_date ? -1 : 1));
+  const phases = quickPhases();
   return `<div class="quick-scope">
     <label>Dates to work in
       <select class="field" ${off} onchange="setQuickScope('scope', this.value)">
@@ -7128,16 +7197,27 @@ function quickCalendar(m) {
   const refs = {};
   const days = [];
   let n = 0;
+  let c = 0;
   for (let d = span.start; d <= span.end; d = addDays(d, 1)) {
     const day = cal()[d];
     const items = ((day && day.items) || []).filter((it) => it.name && it.type !== "break").slice(0, 60);
     if (!items.length) continue;
+    // A chain has a ref of its own, so it can be named, moved, changed or removed as one thing.
+    const chainRefs = {};
+    const chains = [];
+    items.forEach((it) => {
+      if (!it.chainInstance || chainRefs[it.chainInstance]) return;
+      c += 1;
+      chainRefs[it.chainInstance] = "c" + c;
+      refs["c" + c] = { date: d, chain: it.chainInstance };
+      chains.push({ ref: "c" + c, letter: chainBlockLetter(day, it.chainInstance), name: String(it.chainName || "Chain").slice(0, 255), kind: String(it.chainKind || "").slice(0, 40) });
+    });
     days.push({
-      date: d, title: String(day.title || "").slice(0, 255),
+      date: d, title: String(day.title || "").slice(0, 255), chains,
       items: items.map((it) => {
         n += 1;
         refs["i" + n] = { date: d, id: it.id };
-        return { ref: "i" + n, letter: it.letter || "", name: String(it.name).slice(0, 255), kind: it.type || "lift", dose: quickItemDose(it) };
+        return { chain: chainRefs[it.chainInstance] || "", ref: "i" + n, letter: it.letter || "", name: String(it.name).slice(0, 255), kind: it.type || "lift", dose: quickItemDose(it) };
       })
     });
   }
@@ -7147,7 +7227,15 @@ function quickCalendar(m) {
 function quickRefItem(m, change) {
   const at = (m.refs || {})[change.ref];
   const day = at && cal()[at.date];
-  return (day && (day.items || []).find((it) => it.id === at.id)) || null;
+  return (day && (day.items || []).find((it) => (at.chain ? it.chainInstance === at.chain : it.id === at.id))) || null;
+}
+// Whether a change is about a chain as a whole, not one exercise in it.
+function quickWholeChain(m, change) {
+  return !!((m.refs || {})[change.ref] || {}).chain;
+}
+// The rows a change touches: every one in the chain when it names the chain, or when it moves one of its exercises.
+function quickRows(m, change, date, it) {
+  return quickWholeChain(m, change) || change.op === "move_item" ? quickBlock(date, it) : (it ? [it] : []);
 }
 // What moves with an exercise: a chain moves as one block.
 function quickBlock(date, it) {
@@ -7172,8 +7260,9 @@ function quickChangeInfo(m, change, index) {
   const coming = (m.changes || []).some((row, i) => i < index && row.on && row.to === change.date);
   const held = (date) => ((cal()[date] || {}).items || []).length;
   const it = change.ref ? quickRefItem(m, change) : null;
-  const block = quickBlock(change.date, it);
-  const what = it ? (it.chainInstance && change.op === "move_item" ? (it.chainName || "Chain") : it.name) : "";
+  const whole = quickWholeChain(m, change);
+  const block = quickRows(m, change, change.date, it);
+  const what = it ? (it.chainInstance && (whole || change.op === "move_item") ? "the chain “" + (it.chainName || "Chain") + "”" : it.name) : "";
   const out = { text: "", warn: [], problem: "" };
   if (change.ref && !it) { out.text = "An exercise"; out.problem = "It is no longer on that day."; return out; }
   if (change.op === "shift_blocks") {
@@ -7205,6 +7294,16 @@ function quickChangeInfo(m, change, index) {
     if (lost.length) out.warn.push("This replaces the workout" + (lost.length === 1 ? "" : "s") + " already on " + lost.join(", ") + ".");
   } else if (change.op === "rename_day") {
     out.text = "Name the workout" + (on(change.date) || " on " + fmtDayShort(change.date)) + " “" + change.title + "”";
+  } else if (change.op === "edit_item" && whole) {
+    const dose = quickDoseText(change);
+    const lifts = bulkEditable(block);
+    out.text = "Change every exercise in " + what + on(change.date) + (dose ? ": " + dose : "");
+    if (!dose) out.problem = "A note goes on one exercise. Say which exercise in the chain it is for.";
+    else if (!lifts.length) out.problem = "Nothing in it has sets to change.";
+    else {
+      if (lifts.length < block.length) out.warn.push((block.length - lifts.length) + " of its " + block.length + " items have no sets and stay as they are.");
+      if (change.note || change.clear_note) out.warn.push("Only the sets change. For a note, say which exercise in the chain it is for.");
+    }
   } else if (change.op === "edit_item") {
     const lift = (it.type || "lift") === "lift" && !isTextOnlyItem(it);
     const dose = quickDoseText(change);
@@ -7217,7 +7316,7 @@ function quickChangeInfo(m, change, index) {
     else if (dose && !lift) out.warn.push("It has no sets, so only the note changes.");
   } else if (change.op === "move_item") {
     out.text = "Move " + what + on(change.date) + (change.to ? " to " + fmtDayShort(change.to) : "") + (change.letter ? " to block " + change.letter : "");
-    if (block.length > 1) out.warn.push("The whole chain moves together.");
+    if (!whole && block.length > 1) out.warn.push("The whole chain moves together.");
   } else if (change.op === "remove_item") {
     out.text = "Remove " + what + on(change.date);
   } else out.problem = "This cannot be done here.";
@@ -7229,8 +7328,8 @@ async function checkQuickLogged(m) {
   await Promise.all((m.changes || []).map(async (change) => {
     const it = change.ref ? quickRefItem(m, change) : null;
     const rows = change.op === "move_day" ? ((cal()[change.date] || {}).items || [])
-      : change.op === "remove_item" ? [it]
-        : change.op === "move_item" && change.to ? quickBlock(change.date, it) : [];
+      : change.op === "remove_item" ? quickRows(m, change, change.date, it)
+        : change.op === "move_item" && change.to ? quickRows(m, change, change.date, it) : [];
     const ids = rows.filter((row) => row && row.weId).map((row) => row.weId);
     if (!ids.length) return;
     try {
@@ -7283,6 +7382,11 @@ function quickEditItem(it, change) {
   }).filter(([, text]) => text);
   if (sets || values.length) writeDose(it, sets, values, values.some(([key]) => key === "intensity") ? intensityKindCode(change.intensity_kind) : "");
 }
+// "Two sets of everything in the warm-up": each exercise in the chain that has sets. Notes are left alone.
+function quickDoseChain(rows, said) {
+  const dose = Object.assign({}, said, { note: "", clear_note: false });
+  bulkEditable(rows).forEach((it) => quickEditItem(it, dose));
+}
 // Do one change to the page's calendar. Returns the days it touched. Repeats are done last, by setRecur.
 function applyQuickChange(m, planned) {
   // An exercise an earlier change moved is on its new day by now.
@@ -7307,14 +7411,18 @@ function applyQuickChange(m, planned) {
   if (change.op === "rename_day") { day.title = change.title; return [change.date]; }
   const it = quickRefItem(m, change);
   if (!it) return [];
-  if (change.op === "edit_item") { quickEditItem(it, change); return [change.date]; }
+  const block = quickRows(m, change, change.date, it);
+  if (change.op === "edit_item") {
+    if (quickWholeChain(m, change)) quickDoseChain(block, change);
+    else quickEditItem(it, change);
+    return [change.date];
+  }
   if (change.op === "remove_item") {
-    day.items = day.items.filter((row) => row.id !== it.id);
+    day.items = day.items.filter((row) => block.indexOf(row) < 0);
     renumberChainOrder(day.items);
     return [change.date];
   }
   if (change.op !== "move_item") return [];
-  const block = quickBlock(change.date, it);
   const ids = block.map((row) => row.id);
   const letter = change.letter || it.letter || "";
   if (!change.to) { placeInBlock(day.items, ids, letter); return [change.date]; }
@@ -7325,6 +7433,10 @@ function applyQuickChange(m, planned) {
   if (letter) placeInBlock(dest.items, clones.map((row) => row.id), letter);
   // A later change in the same plan still finds it.
   Object.keys(m.refs).forEach((ref) => {
+    if (m.refs[ref].chain) {
+      if (m.refs[ref].chain === it.chainInstance) m.refs[ref] = { date: change.to, chain: clones[0].chainInstance };
+      return;
+    }
     const n = ids.indexOf(m.refs[ref].id);
     if (n >= 0) m.refs[ref] = { date: change.to, id: clones[n].id };
   });
@@ -7480,12 +7592,15 @@ function quickItem(row) {
 }
 function addQuickChain(day, row) {
   const chain = quickChain(row);
-  if (!chain || !(chain.members || []).length) return;
+  if (!chain || !(chain.members || []).length) return [];
   const instance = "c" + chain.id + "x" + uid();
   chain.members.forEach((member, index) => {
     day.items.push(chainMemberItem(chain, member, index, instance, day));
   });
-  if (row.letter) placeInBlock(day.items, day.items.filter((it) => it.chainInstance === instance).map((it) => it.id), row.letter);
+  const made = day.items.filter((it) => it.chainInstance === instance);
+  quickDoseChain(made, row);
+  if (row.letter) placeInBlock(day.items, made.map((it) => it.id), row.letter);
+  return made;
 }
 async function addQuickItems() {
   const m = state.modal;
@@ -7519,7 +7634,11 @@ async function addQuickItems() {
     const on = row.date || date;
     const day = ensureDay(on);
     touched[on] = true;
-    if (row.kind === "chain") { addQuickChain(day, row); return; }
+    if (row.kind === "chain") {
+      const made = addQuickChain(day, row);
+      if (!row.letter && made.length) unnamed.push([day, made[0]]);
+      return;
+    }
     const it = quickItem(row);
     day.items.push(it);
     if (row.letter) placeInBlock(day.items, [it.id], row.letter);
@@ -7527,7 +7646,8 @@ async function addQuickItems() {
   });
   // Named letters go on first, so an exercise with no letter said takes the next free one.
   unnamed.forEach(([day, it]) => {
-    if (it.letter) it.letter = letterForNewItem(day.items.filter((other) => other.id !== it.id), it, LETTERS);
+    if (it.chainInstance) setBlockLetter(day, it, nextDayLetter(day));
+    else if (it.letter) it.letter = letterForNewItem(day.items.filter((other) => other.id !== it.id), it, LETTERS);
   });
   state.modal = null;
   state.focusDay = date;
@@ -7563,7 +7683,7 @@ function quickAddHtml(m) {
       <input type="checkbox" ${row.on && known ? "checked" : ""} ${known ? "" : "disabled"} aria-label="Add ${esc(row.name)}" onchange="state.modal.items[${i}].on=this.checked;render()">
       <span>${row.date && row.date !== m.date ? `<b>${esc(fmtDayShort(row.date))}</b> · ` : ""}${row.letter ? `<b>${esc(row.letter)}</b> · ` : ""}${row.kind === "chain" ? `<span class="chain-mark">Chain</span> ` : ""}<b>${esc(row.name)}</b>${dose ? ` <span class="quick-dose">${esc(dose)}</span>` : ""}
         ${row.matched_by === "description" ? `<small>Matched from the handout description.</small>` : ""}
-        ${row.note ? `<small>${esc(row.note)}</small>` : ""}
+        ${row.note ? `<small${row.kind === "chain" ? ` class="quick-warn">A note goes on one exercise, so this one is left out: ` : ">"}${esc(row.note)}</small>` : ""}
         ${pick}
         ${known ? (dose || row.kind === "chain" ? "" : `<small>Nothing else was said, so it gets the library's usual sets and reps.</small>`) : miss}
       </span></div>`;
@@ -7581,7 +7701,7 @@ function quickAddHtml(m) {
   return `<div class="modal-back"><div class="modal ns-modal quick-modal" role="dialog" aria-label="Quick add or change" onclick="event.stopPropagation()">
     <h3>Quick add or change · ${esc(fmtDay(m.date))}</h3>
     <div class="modal-body">
-      <p class="ns-hint">Say or type the plan for this day, like “call it Lower body, then B: back squats, 5 sets of 5 at 100, last two sets at 7-8 RPE”. Or change what is on the calendar: “move Tuesday’s workout to Wednesday”, “add lunges to the B block and move B and C down”, “repeat Monday for three weeks”. You see the change plan before anything changes.</p>
+      <p class="ns-hint">Say or type the plan for this day, like “call it Lower body, then B: back squats, 5 sets of 5 at 100, last two sets at 7-8 RPE”. Or change what is on the calendar: “move Tuesday’s workout to Wednesday”, “move the warm-up chain to Thursday”, “add lunges to the B block and move B and C down”, “repeat Monday for three weeks”. You see the change plan before anything changes.</p>
       ${quickScopeHtml(m)}
       <textarea class="field" id="quick-text" data-focus="quick-text" rows="3" maxlength="600" placeholder="${canListen ? "Press the microphone and speak, or type here" : "Type here, or use your keyboard's microphone"}" oninput="typeQuickText(this.value)">${esc(m.text || "")}</textarea>
       <div class="ns-row">
@@ -7590,7 +7710,7 @@ function quickAddHtml(m) {
       </div>
       ${m.question ? `<p class="quick-ask" role="status">${esc(m.question)}</p>` : ""}
       ${plan ? `<div class="quick-list">${titleRow}${changeRows}${rows}</div>` : ""}
-      <p class="ns-hint">What you say or type here, your library's exercise and chain names, and the dates chosen above (workout and phase names, exercises, sets and reps, not notes) are sent to the AI service, so leave out athletes' names. Matching to the library happens here, after that.${canListen ? " Your browser may use its maker's speech service to hear you." : ""}${m.cap != null ? ` ${Math.max(0, m.cap - m.used)} of today's ${m.cap} quick adds left for this gym.` : ""}</p>
+      <p class="ns-hint">What you say or type here, your library's exercise and chain names, and the dates chosen above (workout, chain and phase names, exercises, sets and reps, not notes) are sent to the AI service, so leave out athletes' names. Matching to the library happens here, after that.${canListen ? " Your browser may use its maker's speech service to hear you." : ""}${m.cap != null ? ` ${Math.max(0, m.cap - m.used)} of today's ${m.cap} quick adds left for this gym.` : ""}</p>
     </div>
     ${plan ? `<button class="full primary" type="button" ${count || (m.applyTitle && m.title) ? "" : "disabled"} onclick="addQuickItems()">${applyLabel}</button>` : ""}
     <button class="full" type="button" onclick="closeQuickAdd()">Cancel</button>
@@ -7730,7 +7850,7 @@ function copySelection(mode) {
   if (!picked.items.length) return;
   state.clipboard = {
     from: date,
-    items: picked.items.map((it) => JSON.parse(JSON.stringify(it))),
+    items: pickedCopies(ensureDay(date), picked.items),
     mode: mode === "cut" ? "cut" : "copy",
     level: picked.level
   };
@@ -7774,6 +7894,7 @@ function doDelete(date, ids) {
   snapshot();
   const day = ensureDay(date);
   day.items = day.items.filter((it) => !ids.includes(it.id));
+  renumberChainOrder(day.items);
   if (state.editor && ids.includes(state.editor.id)) state.editor = null;
   state.modal = null;
   refreshFutureCopies(date);
@@ -7797,7 +7918,7 @@ function openCopy(date, mode) {
   const day = ensureDay(date);
   let ids = day.items.filter((it) => it.selected).map((it) => it.id);
   if (!ids.length || mode === "workout") ids = day.items.map((it) => it.id);
-  state.clipboard = { from: date, items: day.items.filter((it) => ids.includes(it.id)).map((it) => JSON.parse(JSON.stringify(it))), mode };
+  state.clipboard = { from: date, items: pickedCopies(day, day.items.filter((it) => ids.includes(it.id))), mode };
   state.modal = {
     type: "copy", mode, date, ids,
     target: date, rangeEnd: addDays(date, 2),
@@ -7890,7 +8011,7 @@ function applyCopyNow(m) {
   const source = ensureDay(m.date);
   // A whole workout is the day as it is now: the day to copy may have been picked in the dialog.
   if (m.mode === "workout") m.ids = source.items.map((it) => it.id);
-  const items = source.items.filter((it) => m.ids.includes(it.id)).map((it) => JSON.parse(JSON.stringify(it)));
+  const items = pickedCopies(source, source.items.filter((it) => m.ids.includes(it.id)));
   const dates = [m.target];
   if (m.range) {
     let d = m.target;
@@ -7913,6 +8034,7 @@ function applyCopyNow(m) {
   });
   if (m.mode === "move") {
     source.items = source.items.filter((it) => !m.ids.includes(it.id));
+    renumberChainOrder(source.items);
     noteDayEdit(m.date);
   }
   state.clipboard = { from: m.date, items: items.map((it) => JSON.parse(JSON.stringify(it))), mode: "copy" };
@@ -7935,6 +8057,7 @@ function pasteOn(date) {
       const src = ensureDay(clip.from);
       const names = new Set(clip.items.map((it) => it.id));
       src.items = src.items.filter((it) => !names.has(it.id));
+      renumberChainOrder(src.items);
       noteDayEdit(clip.from);
     }
     state.clipboard = null;
@@ -12372,7 +12495,12 @@ function boardView() {
         ${targets.map((a) => `<option value="${esc(a.id)}" ${a.id === person.id ? "selected" : ""}>${esc(a.name)}</option>`).join("") || `<option value="">No athletes or groups</option>`}
       </select>`;
   }
-  const rows = items.map((it) => `<div class="ui-board-row"><span class="letter" style="background:${LETTER_COLOR[it.letter] || "#d1d5db"}">${esc(it.letter || "")}</span><b>${esc(it.name)}</b><span>${esc(scriptLine(it))}</span></div>`).join("");
+  let boardChain = "";
+  const rows = items.map((it) => {
+    const starts = !!it.chainInstance && it.chainInstance !== boardChain;
+    boardChain = it.chainInstance || "";
+    return (starts ? `<div class="ui-board-row"><span class="letter" style="background:${LETTER_COLOR[it.letter] || "#d1d5db"}">${esc(it.letter || "")}</span><b>${esc(it.chainName || "Chain")}</b><span>${esc(it.chainKind || "")}</span></div>` : "") + `<div class="ui-board-row"><span class="letter" style="background:${LETTER_COLOR[it.letter] || "#d1d5db"}">${esc(it.letter || "")}</span><b>${esc(it.name)}</b><span>${esc(scriptLine(it))}</span></div>`;
+  }).join("");
   return uiPage(`
     ${uiHead("", "Whiteboard", esc(fmtLong(state.boardDate)) + " · " + esc(name), `${picker}<input class="input auto" type="date" aria-label="Day" value="${esc(state.boardDate)}" onchange="if(this.value){state.boardDate=this.value;render()}">`)}
     <section class="ui-card ui-board">${rows || uiEmpty("Nothing programmed", "Pick another day or athlete.")}</section>`, "whiteboard");

@@ -600,11 +600,20 @@ class QuickCalendarItem(BaseModel):
     name: str = Field("", max_length=255)
     kind: str = Field("", max_length=20)
     dose: str = Field("", max_length=200)
+    # The ref of the chain it is in, if any.
+    chain: str = Field("", max_length=16)
+
+class QuickCalendarChain(BaseModel):
+    ref: str = Field("", max_length=16)
+    letter: str = Field("", max_length=4)
+    name: str = Field("", max_length=255)
+    kind: str = Field("", max_length=40)
 
 class QuickCalendarDay(BaseModel):
     date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
     title: str = Field("", max_length=255)
     items: List[QuickCalendarItem] = Field([], max_length=60)
+    chains: List[QuickCalendarChain] = Field([], max_length=60)
 
 class QuickCalendarPhase(BaseModel):
     name: str = Field("", max_length=255)

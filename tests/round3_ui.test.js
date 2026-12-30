@@ -103,7 +103,7 @@ assert.equal(day.items[1].sets, 3);
 assert.deepEqual(day.items[1].reps, ["5", "5", "5"]);
 assert.equal(day.items[1].note, "Library cue");
 assert.equal(day.items[1].loads[0], "95");
-assert.ok(day.items.every((it) => !it.letter && it.chainCoachOpen === false && it.chainAthleteOpen === false));
+assert.ok(day.items.every((it) => it.letter === "A" && it.chainCoachOpen === false && it.chainAthleteOpen === false));
 
 const collapsed = sandbox.dayExerciseHtml(date, day);
 assert.ok(collapsed.includes("Ramp"));
@@ -137,7 +137,7 @@ assert.ok(loose.selected && !day.items[0].selected && !day.items[1].selected);
 sandbox.selectChain(date, day.items[0].chainInstance);
 assert.equal(state.pick.level, "chain");
 assert.equal(state.pick.instance, day.items[0].chainInstance);
-assert.ok(day.items.every((it) => !it.selected));
+assert.ok(day.items.every((it) => it.selected === (it.chainInstance === state.pick.instance)));
 sandbox.selectExercise(date, day.items[1].id);
 assert.equal(state.pick.level, "exercise");
 assert.ok(day.items[1].selected && !day.items[0].selected);

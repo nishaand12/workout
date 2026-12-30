@@ -12,8 +12,9 @@ build page can show. Nothing is saved here: the coach sees the plan and applies 
   edit, move or remove an exercise. The page sends the dates the coach chose, each exercise
   with a short ref. The model answers with changes that point at those refs and dates. One that
   points anywhere else is dropped here, and the page applies the rest once the coach agrees.
+* A chain on a day has a ref of its own, so it is moved, changed or removed as one thing.
 * What the coach said, the library's exercise names, the gym's chain names, and those days
-  (workout names, exercises, sets and reps, phase names) are sent to the model. The notes on
+  (workout and chain names, exercises, sets and reps, phase names) are sent to the model. The notes on
   exercises are not. Descriptions stay on the server and are used only for matching.
 * Quick add is a per-gym feature: the app owner turns it on for a gym, as with handouts.
 * A gym may ask AI_QUICK_ADDS_PER_DAY times a day. Each request counts when it is made.
@@ -107,6 +108,12 @@ CALENDAR_PROMPT = (
     '- {"op": "move_item", "ref": "", "to": "", "letter": ""}: move an exercise to another day, another '
     "letter, or both. Leave out what stays.\n"
     '- {"op": "remove_item", "ref": ""}: take an exercise off its day.\n'
+    "A chain is a named group of exercises, such as a warm-up, listed as [ref] letter Chain \"name\" (kind), "
+    "with its exercises indented under it. When they name the chain, its kind (the warm-up, the circuit, the "
+    "cooldown) or its letter, use the CHAIN's ref in one single change: move_item moves all of it, remove_item "
+    "removes all of it, and edit_item gives the same sets, reps or load to every exercise in it. Use the ref of "
+    "an exercise inside it only when they name that exercise. Moving a chain that is on the calendar is always "
+    "move_item, never adding an item.\n"
     "Use only refs and dates from the calendar for what already exists. Dates are YYYY-MM-DD. A weekday "
     "means that day in the open day's week (weeks start on Sunday) unless they say otherwise; 'next Friday' "
     "is the Friday of the week after it; 'today' and "
@@ -313,9 +320,17 @@ def _calendar_text(ask) -> str:
         if not _real_date(day.date):
             continue
         lines.append(f"{day.date} ({_weekday(day.date)}) {_value(day.title, 120)}".rstrip())
+        chains = {chain.ref: chain for chain in day.chains if chain.ref}
+        shown = ""
         for item in day.items:
-            what = " ".join(part for part in (item.letter, _value(item.name, 120)) if part)
-            lines.append(f"  [{item.ref}] {what}" + (f": {_value(item.dose, 120)}" if item.dose else ""))
+            chain = chains.get(item.chain)
+            if chain and chain.ref != shown:
+                kind = _value(chain.kind, 40)
+                what = " ".join(part for part in (chain.letter, f'Chain "{_value(chain.name, 120)}"') if part)
+                lines.append(f"  [{chain.ref}] {what}" + (f" ({kind})" if kind else ""))
+            shown = chain.ref if chain else ""
+            what = " ".join(part for part in ("" if chain else item.letter, _value(item.name, 120)) if part)
+            lines.append(("    " if chain else "  ") + f"[{item.ref}] {what}" + (f": {_value(item.dose, 120)}" if item.dose else ""))
     return "\n".join(lines)
 
 
@@ -402,6 +417,8 @@ def _clean_changes(parsed: dict, ask) -> Tuple[List[dict], int]:
     raw_changes = parsed.get("changes")
     raw_changes = raw_changes if isinstance(raw_changes, list) else []
     refs = {item.ref: day.date for day in ask.days for item in day.items if item.ref}
+    refs.update({chain.ref: day.date for day in ask.days for chain in day.chains if chain.ref})
+    chain_of = {item.ref: item.chain for day in ask.days for item in day.items if item.ref and item.chain}
     filled = {day.date for day in ask.days if day.items}
     opened = Date.fromisoformat(ask.date)
 
@@ -448,7 +465,24 @@ def _clean_changes(parsed: dict, ask) -> Tuple[List[dict], int]:
             change = {"ref": ref, "date": refs[ref]}
         if change:
             changes.append({"op": op, **change})
-    return changes, len(raw_changes) - len(changes)
+    return _once_per_chain(changes, chain_of), len(raw_changes) - len(changes)
+
+
+def _once_per_chain(changes: List[dict], chain_of: Dict[str, str]) -> List[dict]:
+    """A chain moves as a block, so a move spelled out for each of its exercises is one move."""
+    kept, done = [], set()
+    for change in changes:
+        op, ref = change["op"], change.get("ref", "")
+        chain = chain_of.get(ref, "")
+        key = (op, chain or ref, change.get("to", ""), change.get("letter", ""))
+        if op == "move_item" and key in done:
+            continue
+        if op == "remove_item" and chain and (op, chain, "", "") in done:
+            continue
+        # Removing one exercise of a chain leaves the rest, so it does not stand for the chain.
+        done.add((op, ref, "", "") if op == "remove_item" else key)
+        kept.append(change)
+    return kept
 
 
 def _clean_items(parsed: dict, exercises: List[dict], chains: List[dict], descriptions: Dict[int, str]) -> List[dict]:

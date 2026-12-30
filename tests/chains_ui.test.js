@@ -106,7 +106,7 @@ assert.equal(day.items[1].exerciseId, day.items[2].exerciseId);
 assert.equal(day.items[1].name, "Squat");
 assert.equal(day.items[0].videoUrl, "https://youtu.be/skip");
 assert.equal(day.items[1].videoUrl, "https://youtu.be/squat");
-assert.ok(day.items.every((it) => !it.letter));
+assert.ok(day.items.every((it) => it.letter === "A"), "the next free letter, as an exercise gets");
 assert.ok(day.items.every((it) => it.chainCoachOpen === false && it.chainAthleteOpen === false));
 assert.equal(day.items[3].type, "note");
 assert.equal(day.items[3].sets, 0);
@@ -220,7 +220,7 @@ chainDay.items.forEach((it) => { if (it.chainInstance) it.letter = "B"; });
 lib.breakChain("2026-10-23", members[0].chainInstance);
 const apart = lib.ensureDay("2026-10-23");
 assert.ok(apart.items.every((it) => !it.chainInstance && !it.chainId));
-assert.ok(apart.items.every((it) => it.letter === "B"));
+assert.deepEqual(apart.items.map((it) => it.letter), ["B", "B", "B", ""], "one block still; a note has no letter");
 assert.equal(state.chains[0].name, "Ramp");
 assert.deepEqual(lib.dragIdsForChain(apart.items, [apart.items[1].id]), [apart.items[1].id]);
 
