@@ -244,6 +244,28 @@ class CalendarChangeTests(_Helpers, unittest.TestCase):
             self.assertEqual(ops, [], bad)
             self.assertIn("could not be matched", question)
 
+    def test_a_chain_is_one_thing_with_a_name(self):
+        days = [{"date": "2027-05-03", "title": "Lower", "chains": [{"ref": "c1", "letter": "A", "name": "Hip Prep", "kind": "Warm up"}], "items": [
+            {"ref": "i1", "letter": "A", "name": "Box Jump", "dose": "3 x 5", "chain": "c1"}, {"ref": "i2", "letter": "A", "name": "Lunge", "chain": "c1"},
+            {"ref": "i3", "letter": "B", "name": "Back Squat"}]}]
+
+        def ops(*changes):
+            res, fake = self._ask({"items": [], "changes": list(changes)}, days=days)
+            body = res.json()
+            self.assertEqual(body["question"], "")
+            return [(row["op"], row["ref"], row["to"]) for row in body["changes"]], fake
+
+        moved, fake = ops({"op": "move_item", "ref": "c1", "to": "2027-05-06"})
+        self.assertEqual(moved, [("move_item", "c1", "2027-05-06")])
+        asked = fake.calls[0]["json"]["messages"][1]["content"]
+        self.assertIn('  [c1] A Chain "Hip Prep" (Warm up)\n    [i1] Box Jump: 3 x 5\n    [i2] Lunge\n  [i3] B Back Squat', asked)
+        # Spelled out for each exercise, it is still one move.
+        to = "2027-05-06"
+        self.assertEqual(ops({"op": "move_item", "ref": "i1", "to": to}, {"op": "move_item", "ref": "i2", "to": to}, {"op": "move_item", "ref": "i3", "to": to})[0],
+                         [("move_item", "i1", to), ("move_item", "i3", to)])
+        self.assertEqual(ops({"op": "remove_item", "ref": "c1"}, {"op": "remove_item", "ref": "i1"})[0], [("remove_item", "c1", "")])
+        self.assertEqual(len(ops({"op": "remove_item", "ref": "i1"}, {"op": "remove_item", "ref": "i2"})[0]), 2)
+
     def test_an_older_page_that_sends_only_text_still_adds(self):
         res, fake = self._ask({"items": [], "changes": [{"op": "remove_item", "ref": "i1"}]}, date=None, days=[], phases=[])
         self.assertEqual((res.status_code, res.json()["changes"], res.json()["question"]), (200, [], ""))

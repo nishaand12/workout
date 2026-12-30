@@ -78,8 +78,24 @@ function reorderChainForLetter(items, instance, letter) {
   return items;
 }
 
+// A chain sorts as one block, by its one letter, so nothing in it can drift away from the rest.
 function sortByResetOrder(items) {
-  items.sort((a, b) => String(a.letter || "Z").localeCompare(String(b.letter || "Z")));
+  const letters = {};
+  const units = [];
+  const blocks = {};
+  items.forEach((it) => {
+    const chain = it.chainInstance;
+    if (chain && blocks[chain]) blocks[chain].push(it);
+    else {
+      const unit = [it];
+      if (chain) blocks[chain] = unit;
+      units.push(unit);
+    }
+    if (chain && it.letter && !letters[chain]) letters[chain] = it.letter;
+  });
+  const key = (unit) => String(letters[unit[0].chainInstance] || unit[0].letter || "Z");
+  units.sort((a, b) => key(a).localeCompare(key(b)));
+  items.splice(0, items.length, ...[].concat(...units));
   return items;
 }
 

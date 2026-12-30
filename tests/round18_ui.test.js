@@ -123,9 +123,9 @@ const D = "2027-04-05";
   day.items[2].selected = false;
   lib.selectChain(D, "c1", click({ ctrlKey: true }));
   assert.deepEqual(picked(), ["Squat", "Skip", "Hop"]);
-  // A plain click still opens the chain's box and drops the selection.
+  // A plain click still opens the chain's box, and selects only the chain.
   lib.selectChain(D, "c1", click({}));
-  assert.deepEqual(picked(), []);
+  assert.deepEqual(picked(), ["Skip", "Hop"]);
   assert.equal(state.chainBox.instance, "c1");
   state.chainBox = null;
 }
