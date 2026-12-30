@@ -699,6 +699,13 @@ class GymFeatures(BaseModel):
     quick_add_enabled: bool = False
     drafts_used: int = 0
     quick_adds_used: int = 0
+    # The gym's own plan (app/plans.py), once plans are switched on.
+    plans_on: bool = False
+    free: bool = True
+    standing: str = "free"
+    plan: str = ""
+    size: int = 0
+    active_athletes: int = 0
 
 class GymBrand(BaseModel):
     gym_name: str = ""
@@ -712,6 +719,11 @@ class GymFeaturesWrite(BaseModel):
     # Left out, a switch is not changed.
     handouts_enabled: Optional[bool] = None
     quick_add_enabled: Optional[bool] = None
+    free: Optional[bool] = None
+
+class PlanChoice(BaseModel):
+    plan: str
+    size: int
 
 class PasswordResetRequest(BaseModel):
     email: str
@@ -947,6 +959,8 @@ class GymContext(BaseModel):
     # Quick add on the build screen: on for this gym, and the AI service is set up.
     quick_add_enabled: bool = False
     can_manage_features: bool = False
+    # What the gym pays for wourkout, once plans are switched on (app/plans.py).
+    plan: Optional[Dict[str, Any]] = None
 
 class GymMemberCreate(BaseModel):
     name: str

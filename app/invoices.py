@@ -19,6 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import access, crud, invoice_pdf, notify
+from app import plans as gym_plans
 from app.models import Gym, Invoice, InvoicePlan, User
 
 logger = logging.getLogger(__name__)
@@ -517,7 +518,9 @@ def run_due(db: Session, now: Optional[datetime] = None) -> dict:
     plans = db.query(InvoicePlan).filter(
         InvoicePlan.active.is_(True), InvoicePlan.next_on <= horizon,
     ).order_by(InvoicePlan.next_on.asc(), InvoicePlan.id.asc()).all()
-    for plan_id in [plan.id for plan in plans]:
+    # A gym whose own plan has ended cannot reach its schedules to change them, so none run.
+    ended = gym_plans.ended_gym_ids(db)
+    for plan_id in [plan.id for plan in plans if plan.gym_id not in ended]:
         if result["sent"] + result["failed"] >= RUN_LIMIT:
             break
         try:

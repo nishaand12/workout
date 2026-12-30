@@ -40,6 +40,31 @@ class Gym(Base):
     users = relationship("User", back_populates="gym")
     teams = relationship("Group", back_populates="gym")
 
+class GymPlan(Base):
+    """What a gym pays wourkout, as last read from Stripe. See app/plans.py.
+
+    A gym with no row is free and has everything: every gym that existed before plans were
+    switched on."""
+    __tablename__ = "gym_plans"
+
+    gym_id = Column(Integer, ForeignKey("gyms.id", ondelete="CASCADE"), primary_key=True)
+    # Set by the app owner: free, with everything.
+    free = Column(Boolean, default=False, nullable=False)
+    trial_ends_at = Column(DateTime, nullable=True)
+    customer_id = Column(String(64), nullable=True, index=True)
+    subscription_id = Column(String(64), nullable=True)
+    # The last payment page opened, so it can be closed before another is.
+    checkout_id = Column(String(128), nullable=True)
+    status = Column(String(32), default="", nullable=False)  # Stripe's word for it
+    plan = Column(String(16), default="", nullable=False)  # 'basic' or 'plus'
+    size = Column(Integer, default=0, nullable=False)  # active athletes it covers
+    period_ends_at = Column(DateTime, nullable=True)
+    cancels_at = Column(DateTime, nullable=True)
+    past_due_since = Column(DateTime, nullable=True)
+    # The last email sent to the gym's admins about this, so each goes once.
+    noticed = Column(String(40), default="", nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
 class User(Base):
     __tablename__ = "users"
 

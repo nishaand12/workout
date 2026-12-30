@@ -51,6 +51,16 @@ class Settings:
     # How many times a day one gym may ask the model to read a quick add.
     AI_QUICK_ADDS_PER_DAY: int = int(os.getenv("AI_QUICK_ADDS_PER_DAY", "").strip() or 200)
 
+    # What gyms pay for wourkout (app/plans.py). While either Stripe value is unset there are no
+    # plans, trials or limits, and every gym works as before. Gyms that already exist when both
+    # are first set stay free.
+    STRIPE_SECRET_KEY: str = os.getenv("STRIPE_SECRET_KEY", "").strip()
+    STRIPE_WEBHOOK_SECRET: str = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()
+    # Turn on only once Stripe Tax is set up in Stripe: it then adds sales tax at checkout.
+    STRIPE_TAX: bool = os.getenv("STRIPE_TAX", "").strip().lower() in ("true", "1", "yes", "on")
+    # Shown to a gym with more athletes than the biggest plan covers.
+    BILLING_CONTACT_EMAIL: str = os.getenv("BILLING_CONTACT_EMAIL", "").strip()
+
     # A patient's sign-in link stops working this long after it is sent.
     PATIENT_LINK_HOURS: int = int(os.getenv("PATIENT_LINK_HOURS", 72))
     # Workout reminders are sent when a scheduler calls POST /api/cron/reminders with this value

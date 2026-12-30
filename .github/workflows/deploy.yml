@@ -140,6 +140,11 @@ jobs:
           # gym may ask for in a day) have defaults when left unset. Quick add on the build
           # screen uses the same key, is turned on per gym by the app owner, and is capped
           # per gym by AI_QUICK_ADDS_PER_DAY.
+          # STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET switch on what gyms pay for wourkout.
+          # Leave both unset and there are no plans: every gym works as before. The gyms that
+          # exist when they are first set stay free. STRIPE_TAX=true adds sales tax once Stripe
+          # Tax is set up. BILLING_CONTACT_EMAIL is shown to gyms too big for a listed plan.
+          # Setting up is in the README.
           env_vars: |
             DATABASE_URL=${{ secrets.DATABASE_URL }}
             SUPABASE_ANON_KEY=${{ vars.SUPABASE_ANON_KEY }}
@@ -155,6 +160,10 @@ jobs:
             OPENAI_MODEL=${{ vars.OPENAI_MODEL }}
             AI_DRAFTS_PER_DAY=${{ vars.AI_DRAFTS_PER_DAY }}
             AI_QUICK_ADDS_PER_DAY=${{ vars.AI_QUICK_ADDS_PER_DAY }}
+            STRIPE_SECRET_KEY=${{ secrets.STRIPE_SECRET_KEY }}
+            STRIPE_WEBHOOK_SECRET=${{ secrets.STRIPE_WEBHOOK_SECRET }}
+            STRIPE_TAX=${{ vars.STRIPE_TAX }}
+            BILLING_CONTACT_EMAIL=${{ vars.BILLING_CONTACT_EMAIL }}
 
       - name: Smoke check
         env:

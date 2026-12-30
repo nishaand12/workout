@@ -226,6 +226,26 @@ Each coach turns reminders on and picks one or more times of day under Notificat
 
 ---
 
+## 💳 Plans (what gyms pay for wourkout)
+
+Off until both Stripe values below are set. Until then there are no plans, trials or limits. Every gym that already exists when they are first set stays free, with every feature. A gym founded after that gets a 14-day trial of Plus, then its admin chooses Basic or Plus on the Plan page. The rules are in `app/plans.py`; the prices are in `scripts/stripe_setup.py`.
+
+Use the ordinary Stripe account, not the Connect platform. Do all of this with a **test** key first, on a local or test copy of the site. Setting the values on the live site is what starts plans there: gyms founded while a test key is set could then "pay" with a test card.
+
+1. Make the products, prices, billing page and webhook. The signing secret goes to a file and is not printed:
+   ```bash
+   STRIPE_SECRET_KEY=sk_test_... python scripts/stripe_setup.py --site https://your-site --secret-file ~/stripe-webhook-secret
+   ```
+   For a local copy, leave out `--site` and `--secret-file`, run `stripe listen --forward-to localhost:8000/api/stripe/webhook`, and use the secret it shows.
+2. Set `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` (GitHub Actions secrets for the live site), and `BILLING_CONTACT_EMAIL` (a variable) for gyms over 150 athletes.
+3. In Stripe, under Settings → Billing → Subscriptions and emails, turn on retries and the emails for failed payments. Whatever Stripe does, a gym keeps working for 14 days after a payment fails.
+4. Sales tax is not added unless `STRIPE_TAX=true`, which needs Stripe Tax set up first.
+5. For real payments, run step 1 again with the live key and `--live`, then store the live values.
+
+Trial and payment emails go out with the workout reminders, so they need `CRON_SECRET` and Resend.
+
+---
+
 ## 🛠️ Local Development
 
 ### Prerequisites

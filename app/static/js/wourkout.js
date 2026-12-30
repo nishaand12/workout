@@ -454,6 +454,8 @@ const state = {
   toast: "",
   navMenu: null,
   navOpen: false,
+  // The Plan page: the plans on offer, and the size picked. See planView.
+  planPage: { offer: null, loading: false, error: "", size: 0, busy: false },
   entryAthlete: null,
   entryDate: APP_TODAY,
   entryOpen: false,
@@ -1031,7 +1033,7 @@ function render() {
   const calTop = () => { const cal = document.querySelector(".build-cal"); return cal ? cal.scrollTop : 0; };
   let placedAt = 0;
   try {
-    drawPage(root, nav() + '<div class="shell">' + body() + "</div>" + toastHtml + modalHtml());
+    drawPage(root, nav() + planBannerHtml() + '<div class="shell">' + body() + "</div>" + toastHtml + modalHtml());
     // The notes boxes take their heights before anything is measured against the calendar.
     if (state.view === "build") fitNoteBoxes();
     // The calendar's scroll comes back first. The new page starts at the top, and a box placed
@@ -1282,6 +1284,7 @@ function land(user) {
   state.auth.user = user;
   // Invoices are read again for whoever is signed in now, in the view they are in now.
   Object.assign(state.billing, { loaded: false, error: "", plans: [], invoices: [] });
+  Object.assign(state.planPage, { offer: null, loading: false, error: "", size: 0, busy: false });
   state.serverUserId = user.id;
   const roles = heldRoles(user);
   const requested = user.role === "student" ? "athlete" : (user.role || roles[0]);
@@ -2579,7 +2582,8 @@ function coachToolList() {
   return [
     ["users", "MANAGE USERS"], ["calendars", "MANAGE CALENDARS"], ["build", "THE PLANNER"],
     ["exercises", "EXERCISES"], ["goals", "GOALS"], ["documents", "DOCUMENTS & LINKS"],
-    ["packets", "PACKETS & SHEETS"], ["attendance", "ATTENDANCE"], ["reporting", "REPORTING"], ["payments", "PAYMENTS"]
+    ["packets", "PACKETS & SHEETS"], ["attendance", "ATTENDANCE"], ["reporting", "REPORTING"], ["payments", "PAYMENTS"],
+    ...(planInfo() && planInfo().can_manage ? [["plan", "WOURKOUT PLAN"]] : [])
   ];
 }
 function navItem(id, label, caret) {
@@ -2594,7 +2598,7 @@ function drawerHtml(displayName, initial, roleClass, avatarBg, user) {
     links = [["mine", "MY SCHEDULE"], ["entry", "WORKOUT ENTRY"], ["whiteboard", "WHITEBOARD"], ["maxes", "MAXES / PRS"], ["journal", "JOURNAL"]]
       .map(([id, label]) => link(id, label)).join("");
   } else if (state.role === "admin") {
-    links = link("admin", "COACHES");
+    links = link("admin", "COACHES") + (planInfo() ? link("plan", "PLAN") : "");
   } else {
     links = link("squad", "ATHLETES") + link("build", "BUILD")
       + `<div class="drawer-label">Workout tools</div>`
@@ -2637,7 +2641,7 @@ function nav() {
   const avatarBg = roleClass === "athlete" ? "#22c55e" : roleClass === "admin" ? "#ef4444" : "#3b82f6";
   const athleteNav = `${navItem("mine", "MY SCHEDULE")}${navItem("entry", "WORKOUT ENTRY")}${navItem("whiteboard", "WHITEBOARD")}${navItem("maxes", "MAXES / PRS")}${navItem("journal", "JOURNAL")}`;
   const coachNav = `${navItem("squad", "ATHLETES")}${navItem("build", "BUILD")}${navItem("workout", "WORKOUT TOOLS", true)}${navItem("coach", "COACH TOOLS", true)}`;
-  const links = isAthlete ? athleteNav : (state.role === "admin" ? navItem("admin", "COACHES") : coachNav);
+  const links = isAthlete ? athleteNav : (state.role === "admin" ? navItem("admin", "COACHES") + (planInfo() ? navItem("plan", "PLAN") : "") : coachNav);
   const home = isAthlete ? "mine" : (state.role === "admin" ? "admin" : "squad");
   return `<header class="topnav">
     <button type="button" class="nav-toggle" aria-label="Open menu" onclick="toggleNav(event)">☰</button>
@@ -2682,8 +2686,14 @@ function devicePlatform() {
   if (/android/i.test(ua)) return "android";
   return "";
 }
+// The iPhone app is this site inside a native shell, which adds window.Capacitor.
+function inPhoneApp() {
+  const cap = typeof window !== "undefined" && window.Capacitor;
+  return !!(cap && typeof cap.isNativePlatform === "function" && cap.isNativePlatform());
+}
 function isInstalledApp() {
   try {
+    if (inPhoneApp()) return true;
     if (typeof navigator !== "undefined" && navigator.standalone) return true;
     return typeof window.matchMedia === "function" && window.matchMedia("(display-mode: standalone)").matches;
   } catch (e) { return false; }
@@ -3699,6 +3709,7 @@ function body() {
     case "attendance": return attendanceView();
     case "reporting": return reportingView();
     case "payments": return paymentsView();
+    case "plan": return planView();
     default: return state.role === "athlete" ? mineView() : buildView();
   }
 }
@@ -7034,6 +7045,8 @@ function applyBulkEdit() {
 // A coach says or types what goes on a day ("back squat, 5 sets of 5 at 100"). The server asks
 // the AI to read it against the gym's library, the coach sees what was understood, and only
 // then is anything put on the day. The browser's own speech recognition does the listening.
+// Said wherever a coach sends something to the AI service. The privacy policy says the same.
+const AI_NOTICE = "We cannot guarantee that the AI provider will not train on it, and you are responsible for what you choose to send.";
 const QUICK_FIELDS = ["reps", "load", "rest", "time", "distance", "intensity", "tempo"];
 function quickAddOn() {
   return !!(state.gymContext && state.gymContext.quick_add_enabled) && state.role !== "athlete";
@@ -7710,7 +7723,7 @@ function quickAddHtml(m) {
       </div>
       ${m.question ? `<p class="quick-ask" role="status">${esc(m.question)}</p>` : ""}
       ${plan ? `<div class="quick-list">${titleRow}${changeRows}${rows}</div>` : ""}
-      <p class="ns-hint">What you say or type here, your library's exercise and chain names, and the dates chosen above (workout, chain and phase names, exercises, sets and reps, not notes) are sent to the AI service, so leave out athletes' names. Matching to the library happens here, after that.${canListen ? " Your browser may use its maker's speech service to hear you." : ""}${m.cap != null ? ` ${Math.max(0, m.cap - m.used)} of today's ${m.cap} quick adds left for this gym.` : ""}</p>
+      <p class="ns-hint">What you say or type here, your library's exercise and chain names, and the dates chosen above (workout, chain and phase names, exercises, sets and reps, not notes) are sent to the AI service, so leave out athletes' names, injuries and health details. ${AI_NOTICE} Matching to the library happens here, after that.${canListen ? " Your browser may use its maker's speech service to hear you." : ""}${m.cap != null ? ` ${Math.max(0, m.cap - m.used)} of today's ${m.cap} quick adds left for this gym.` : ""}</p>
     </div>
     ${plan ? `<button class="full primary" type="button" ${count || (m.applyTitle && m.title) ? "" : "disabled"} onclick="addQuickItems()">${applyLabel}</button>` : ""}
     <button class="full" type="button" onclick="closeQuickAdd()">Cancel</button>
@@ -14354,8 +14367,8 @@ function descriptionsHtml(m) {
     ? `<div class="ns-banner">Drafting ${Math.min(m.bulk.done + 1, m.bulk.total)} of ${m.bulk.total}… <button type="button" class="auth-link" onclick="state.modal.bulk.stop=true">Stop</button></div>`
     : "";
   const aiLine = d.aiReady
-    ? `${left} of today's ${d.cap} AI drafts left for this gym.`
-    : "AI drafts are not set up on the server, so descriptions are written by hand.";
+    ? `${left} of today's ${d.cap} AI drafts left for this gym. A draft sends the exercise's name, category and your cues to the AI service. ${AI_NOTICE}`
+    : planInfo() ? "AI drafts are part of the Plus plan." : "AI drafts are not set up on the server, so descriptions are written by hand.";
   return `<div class="modal-back"><div class="modal ns-modal ho-modal" role="dialog" aria-label="Handout descriptions" onclick="event.stopPropagation()">
     <h3>Handout descriptions</h3>
     <div class="modal-body">
@@ -14373,6 +14386,168 @@ function descriptionsHtml(m) {
   </div></div>`;
 }
 
+// ---- What the gym pays for wourkout ----
+// Not the Payments page, which is what the gym bills its own athletes. The server sends this
+// only once plans are switched on. A gym admin pays on Stripe's pages. The iPhone app may not
+// show prices or say where to pay, so there it only says how the gym stands.
+function planInfo() {
+  return (state.role !== "athlete" && state.gymContext && state.gymContext.plan) || null;
+}
+const PLAN_NAMES = { basic: "Basic", plus: "Plus" };
+const PLAN_FEATURES = {
+  basic: ["Calendars, programs and chains", "As many coaches as you like", "Printed handouts in your own words", "Invoices to your athletes"],
+  plus: ["Everything in Basic", "Quick add: say or type a day and approve it", "Calendar changes by voice", "Exercise descriptions drafted by AI"]
+};
+function planDay(iso) {
+  const day = new Date(iso);
+  return isNaN(day) ? "" : day.toLocaleDateString("en-CA", { month: "long", day: "numeric", year: "numeric" });
+}
+function planMoney(cents, currency) {
+  const amount = cents % 100 ? (cents / 100).toFixed(2) : String(cents / 100);
+  return `$${amount} ${currency}`;
+}
+function gymStandingText(g) {
+  const people = `${g.active_athletes} active athlete${g.active_athletes === 1 ? "" : "s"}`;
+  const how = { free: "Free", trial: "On a trial", ended: "Ended: view only", owing: "Payment failed" }[g.standing]
+    || `${PLAN_NAMES[g.plan] || "Paying"}, up to ${g.size}`;
+  return `${how} · ${people}`;
+}
+function planBannerHtml() {
+  const p = planInfo();
+  if (!p || state.view === "plan") return "";
+  const open = (label) => p.can_manage && !inPhoneApp() ? ` <button class="btn btn-secondary btn-sm" type="button" onclick="go('plan')">${label}</button>` : "";
+  let text = "";
+  if (p.standing === "ended") {
+    text = `Your gym's plan has ended. You can see everything, but the programming cannot be changed. Nothing has been deleted.${p.can_manage ? "" : " Your gym admin can sort this out."}${open("Choose a plan")}`;
+  } else if (!p.can_manage) return "";
+  else if (p.standing === "owing") {
+    text = `A payment for your plan did not go through. Everything keeps working until ${esc(planDay(p.locks_at))}.${open("Fix this")}`;
+  } else if (p.standing === "trial" && new Date(p.trial_ends_at) - Date.now() < 7 * 86400000) {
+    text = `Your free trial ends on ${esc(planDay(p.trial_ends_at))}.${open("Choose a plan")}`;
+  } else if (p.standing === "paid" && p.active_athletes > p.size) {
+    text = `You have ${p.active_athletes} active athletes and your plan covers ${p.size}. Everyone can carry on, but new athletes cannot be added.${open("Change plan")}`;
+  }
+  return text ? `<div class="plan-banner${p.standing === "trial" ? "" : " warn"}" role="status">${text}</div>` : "";
+}
+// Back from Stripe's pages. The plan is read again there and then, without waiting to be told.
+async function returnFromPaying() {
+  const params = new URLSearchParams(window.location.search || "");
+  const how = params.get("plan");
+  if (how !== "done" && how !== "back") return;
+  params.delete("plan");
+  const query = params.toString();
+  history.replaceState(null, "", window.location.pathname + (query ? "?" + query : ""));
+  if (!planInfo() || !planInfo().can_manage) return;
+  state.view = "plan";
+  try {
+    await api("POST", "/api/plan/refresh");
+    // The plan also decides which features the rest of the app shows.
+    await loadGymContext();
+    if (how === "done" && planInfo().standing === "paid") toast("Thank you. Your plan is set up.");
+  } catch (err) {
+    toast(err.message || "Could not check your plan");
+  }
+}
+async function loadPlanOptions() {
+  const page = state.planPage;
+  if (page.loading) return;
+  page.loading = true;
+  page.error = "";
+  try {
+    page.offer = await api("GET", "/api/plan/options");
+    const fits = page.offer.options.filter((o) => o.fits).map((o) => o.size);
+    if (!fits.includes(page.size)) page.size = fits.length ? Math.min(...fits) : 0;
+  } catch (err) {
+    page.error = err.message || "Could not load the plans";
+  }
+  page.loading = false;
+  if (state.view === "plan") render();
+}
+function pickPlanSize(size) {
+  state.planPage.size = size;
+  render();
+}
+async function openPlanPage(url, body) {
+  const page = state.planPage;
+  if (page.busy) return;
+  page.busy = true;
+  render();
+  try {
+    const got = await api("POST", url, body);
+    window.location.assign(got.url);
+    // Still busy: the page is on its way out. Coming back with the back button clears it.
+  } catch (err) {
+    page.busy = false;
+    toast(err.message || "Could not open that page");
+    render();
+  }
+}
+function choosePlan(plan) { return openPlanPage("/api/plan/checkout", { plan, size: state.planPage.size }); }
+function manageBilling() { return openPlanPage("/api/plan/portal"); }
+if (typeof window !== "undefined" && window.addEventListener) {
+  window.addEventListener("pageshow", (e) => {
+    if (e && e.persisted && state.planPage.busy) { state.planPage.busy = false; render(); }
+  });
+}
+function planStandingText(p) {
+  const people = `${p.active_athletes} active athlete${p.active_athletes === 1 ? "" : "s"}`;
+  if (p.standing === "free") return ["Free", "Your gym has every feature for free. There is nothing to pay."];
+  if (p.standing === "trial") return ["Free trial", `You have every feature until ${planDay(p.trial_ends_at)}. You have ${people}.`];
+  if (p.standing === "ended") return ["Plan ended", "Coaches can see everything but not change the programming. Athletes can still open and log what is already planned. Nothing has been deleted."];
+  const name = `${PLAN_NAMES[p.plan] || "Your plan"}, up to ${p.size} active athletes`;
+  if (p.standing === "owing") return [name, `The last payment did not go through. Everything keeps working until ${planDay(p.locks_at)}.`];
+  const next = p.cancels_at ? `It ends on ${planDay(p.cancels_at)} and will not renew.` : p.renews_at ? `It renews on ${planDay(p.renews_at)}.` : "";
+  return [name, `You have ${people}. ${next}`.trim()];
+}
+function planOffersHtml() {
+  const page = state.planPage;
+  if (page.error) return `<div class="ui-banner warn">${esc(page.error)} <button class="btn btn-ghost btn-sm" type="button" onclick="loadPlanOptions()">Try again</button></div>`;
+  if (!page.offer) {
+    if (!page.loading) loadPlanOptions();
+    return `<section class="ui-card"><div class="ui-card-body"><p class="ui-hint">Loading plans…</p></div></section>`;
+  }
+  const offer = page.offer;
+  const sizes = [...new Set(offer.options.map((o) => o.size))].sort((a, b) => a - b);
+  const contact = offer.contact ? `<a href="mailto:${esc(offer.contact)}">${esc(offer.contact)}</a>` : "";
+  const bigger = `More than ${offer.biggest} active athletes?${contact ? " Email " + contact + " for a price." : " Get in touch for a price."}`;
+  if (!page.size) {
+    return `<div class="ui-banner warn">You have ${offer.active_athletes} active athletes, more than our plans cover. ${contact ? "Email " + contact + " and we will sort out a price." : "Get in touch and we will sort out a price."}</div>`;
+  }
+  const cards = Object.keys(PLAN_NAMES).map((plan) => {
+    const o = offer.options.find((row) => row.plan === plan && row.size === page.size);
+    if (!o) return "";
+    return `<section class="ui-card plan-card"><div class="ui-card-body">
+        <h2>${PLAN_NAMES[plan]}</h2>
+        <p class="plan-price"><b>${esc(planMoney(o.cents, o.currency))}</b> a month${offer.tax_added ? ", plus tax" : ""}</p>
+        <ul>${PLAN_FEATURES[plan].map((line) => `<li>${line}</li>`).join("")}</ul>
+        <button class="btn ${plan === "plus" ? "btn-primary" : "btn-secondary"}" type="button" ${page.busy ? "disabled" : ""} onclick="choosePlan('${plan}')">Choose ${PLAN_NAMES[plan]}</button>
+      </div></section>`;
+  }).join("");
+  return `<div class="plan-sizes" role="group" aria-label="Active athletes">
+      <span class="ui-label">Active athletes</span>
+      ${sizes.map((size) => {
+        const fits = offer.options.some((o) => o.size === size && o.fits);
+        return `<button type="button" class="btn btn-sm ${page.size === size ? "btn-primary" : "btn-secondary"}" aria-pressed="${page.size === size}" ${fits ? "" : `disabled title="You have ${offer.active_athletes}"`} onclick="pickPlanSize(${size})">Up to ${size}</button>`;
+      }).join("")}
+    </div>
+    <div class="plan-cards">${cards}</div>
+    <p class="ui-hint">${offer.charged_from ? `You will not be charged until your trial ends on ${esc(planDay(offer.charged_from))}. ` : ""}An athlete counts as active if they had a workout planned or logged in the last 30 days. You can change plan or cancel at any time. ${bigger}</p>`;
+}
+function planView() {
+  const p = planInfo();
+  if (!p) return uiPage(uiHead("Admin", "Plan", "", ""), "plan", true);
+  const [name, about] = planStandingText(p);
+  const pays = p.can_manage && p.standing !== "free" && !inPhoneApp();
+  const manage = pays && p.subscribed
+    ? `<button class="btn btn-primary" type="button" ${state.planPage.busy ? "disabled" : ""} onclick="manageBilling()">Manage billing</button>` : "";
+  return uiPage(`
+    ${uiHead("Admin", "Plan", "What your gym pays for wourkout. Athletes never pay.", manage)}
+    ${p.test_mode ? `<div class="ui-banner warn">Payments are in test mode. No real money moves.</div>` : ""}
+    <section class="ui-card plan-card"><div class="ui-card-body"><h2>${esc(name)}</h2><p class="ui-hint">${esc(about)}</p>
+      ${manage ? `<p class="ui-hint">Under Manage billing you can change plan or size, update your card, see receipts or cancel.</p>` : ""}</div></section>
+    ${pays && !p.subscribed ? planOffersHtml() : ""}`, "plan", true);
+}
+
 // ---- The app owner's switch ----
 async function openGymFeatures() {
   state.modal = { type: "gym-features", loading: true, gyms: [] };
@@ -14386,7 +14561,7 @@ async function openGymFeatures() {
   }
   render();
 }
-const GYM_FEATURES = { handouts_enabled: "Handouts", quick_add_enabled: "Quick add" };
+const GYM_FEATURES = { handouts_enabled: "Handouts", quick_add_enabled: "Quick add", free: "Free" };
 function setGymHandouts(gymId, on) { return setGymFeature(gymId, "handouts_enabled", on); }
 async function setGymFeature(gymId, field, on) {
   const m = state.modal;
@@ -14394,7 +14569,8 @@ async function setGymFeature(gymId, field, on) {
   try {
     const saved = await api("PUT", "/api/admin/gym-features/" + gymId, { [field]: !!on });
     m.gyms = m.gyms.map((g) => (g.id === saved.id ? saved : g));
-    if (state.gymContext && state.gymContext.gym_id === saved.id) {
+    if (state.gymContext && state.gymContext.gym_id === saved.id && saved.plans_on) await loadGymContext();
+    else if (state.gymContext && state.gymContext.gym_id === saved.id) {
       state.gymContext.handouts_enabled = saved.handouts_enabled;
       // Quick add also needs the AI service, which the gym's own context already knows about.
       state.gymContext.quick_add_enabled = !!saved.quick_add_enabled && !!state.gymContext.ai_drafts_ready;
@@ -14408,14 +14584,18 @@ async function setGymFeature(gymId, field, on) {
 }
 function gymFeaturesHtml(m) {
   const used = (n, word) => (n ? ` · ${n} ${word}${n === 1 ? "" : "s"} today` : "");
-  const rows = (m.gyms || []).map((g) => `<div class="ho-gym"><b>${esc(g.name)}</b>
+  const plansOn = (m.gyms || []).some((g) => g.plans_on);
+  const rows = (m.gyms || []).map((g) => g.plans_on ? `<div class="ho-gym"><b>${esc(g.name)}</b>
+      <label class="ns-check"><input type="checkbox" ${g.free ? "checked" : ""} onchange="setGymFeature(${g.id}, 'free', this.checked)"><span>Free, with everything</span></label>
+      <span class="ns-hint">${esc(gymStandingText(g))}${used(g.drafts_used, "AI draft")}${used(g.quick_adds_used, "quick add")}</span>
+    </div>` : `<div class="ho-gym"><b>${esc(g.name)}</b>
       <label class="ns-check"><input type="checkbox" ${g.handouts_enabled ? "checked" : ""} onchange="setGymFeature(${g.id}, 'handouts_enabled', this.checked)"><span>Printed handouts${used(g.drafts_used, "AI draft")}</span></label>
       <label class="ns-check"><input type="checkbox" ${g.quick_add_enabled ? "checked" : ""} onchange="setGymFeature(${g.id}, 'quick_add_enabled', this.checked)"><span>Quick add${used(g.quick_adds_used, "quick add")}</span></label>
     </div>`).join("");
   return `<div class="modal-back"><div class="modal ns-modal" role="dialog" aria-label="Gym features" onclick="event.stopPropagation()">
     <h3>Features, by gym</h3>
     <div class="modal-body">
-      <p class="ns-hint">Only you see this. A gym with handouts on can write and AI-draft exercise descriptions and print patient handouts. A gym with quick add on can say or type a day's plan on the build screen, read by the AI service, then approve the change plan.</p>
+      <p class="ns-hint">${plansOn ? "Only you see this. A free gym has every feature and is never charged. If you turn that off, the gym gets a 14-day trial to choose a plan." : `Only you see this. A gym with handouts on can write and AI-draft exercise descriptions and print patient handouts. A gym with quick add on can say or type a day's plan on the build screen, read by the AI service, then approve the change plan.`}</p>
       ${m.loading ? `<p class="hx-empty">Loading…</p>` : (rows || `<p class="hx-empty">No gyms yet.</p>`)}
     </div>
     <button class="full" type="button" onclick="state.modal=null;render()">Done</button>
@@ -15481,7 +15661,8 @@ async function createGym(e) {
     state.auth.user = user;
     land(user);
     if (!user.needs_onboarding) await loadGymContext();
-    toast("You're the admin of " + (user.gym_name || name));
+    const trial = planInfo() && planInfo().standing === "trial";
+    toast("You're the admin of " + (user.gym_name || name) + (trial ? ". Your free trial has started." : ""));
   } catch (err) {
     state.auth.error = err.message || "Could not create that gym";
   }
@@ -16042,6 +16223,7 @@ async function initAuth() {
   }
 
   await resumeStoredSession();
+  await returnFromPaying();
   render();
   watchForAppSignIn();
 }
