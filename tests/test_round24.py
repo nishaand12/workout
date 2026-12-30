@@ -217,6 +217,8 @@ class Round24Tests(unittest.TestCase):
             page = self.client.get("/privacy")
         self.assertEqual(page.status_code, 200)
         self.assertIn("mailto:privacy@example.com", page.text)
+        self.assertIn("cannot guarantee that AI providers will not use that data to train", page.text)
+        self.assertIn("not responsible for what a coach chooses to send", page.text)
         self.assertNotIn("{{", self.client.get("/privacy").text)
 
 
