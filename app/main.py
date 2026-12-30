@@ -31,12 +31,12 @@ from app.schemas import (
     PersonalRecordResponse, PersonalRecordCreate, PersonalRecordUpdate,
     CopyWeekRequest, RescheduleWorkoutRequest, CalendarDayResponse,
     AddWorkoutToDayRequest, SaveProgramTemplateRequest,
-    UserResponse, UserCreate, UserUpdate, ContactConsent,
+    UserResponse, UserCreate, UserUpdate, ContactConsent, DeleteAccount, HealthSharing, HealthUpload,
     GroupResponse, GroupCreate, GroupUpdate,
     WorkoutAssignmentResponse, WorkoutAssignmentCreate, ProgramAssignmentCreate,
     CoachComplianceReport,
     AuthConfigResponse, UserRegister, UserLogin, Token,
-    PasswordResetRequest, PasswordResetConfirm, PasswordChange, ProfileUpdate, SupabaseAuthSync,
+    PasswordResetRequest, PasswordResetConfirm, PasswordChange, ProfileUpdate, SupabaseAuthSync, LinkSignInRequest,
     ViewSwitch, GymCreate, JoinCodeCreate, JoinCodeRedeem, JoinCodeResponse,
     GymContext, GymMemberCreate, GymMemberCreated, MoveTeamRequest, ExerciseImportRequest, ExerciseImportResponse, LoginInviteRequest, LoginInviteResponse,
     GymSavedItem, GymItemCreate, GymItemUpdate, HideExerciseRequest, HideChainRequest,
@@ -58,6 +58,7 @@ from app import programs
 from app import handouts
 from app import quick_add
 from app import teambuildr
+from app import health_data
 from app import invoices
 from app.schemas import InvoiceSettingsWrite, InvoicePlanWrite, InvoiceSendWrite, InvoiceStatusWrite
 from app.schemas import HandoutDescription, HandoutDescriptions, HandoutDescriptionWrite, HandoutDraft, GymFeatures, GymFeaturesWrite, QuickAddAsk, QuickAddAnswer, DayProgress
@@ -422,10 +423,13 @@ PUBLIC_ROUTES = {
     ("GET", "/apple-touch-icon-{size}.png"),
     ("GET", "/favicon.png"),
     ("GET", "/robots.txt"),
+    ("GET", "/privacy"),
     ("GET", "/api/auth/config"),
     ("POST", "/api/auth/register"),
     ("POST", "/api/auth/login"),
     ("POST", "/api/auth/sync-supabase"),
+    # Takes a password and a login Supabase vouches for, like the sign-ins above.
+    ("POST", "/api/auth/link-supabase"),
     ("POST", "/api/auth/reset-password-request"),
     ("POST", "/api/auth/reset-password"),
     # A patient's emailed link is their sign-in, and asking for a new one needs no session.
@@ -436,6 +440,8 @@ PUBLIC_ROUTES = {
     ("POST", "/reminders/stop"),
     # The scheduler has no user. It carries CRON_SECRET in a header instead.
     ("POST", "/api/cron/reminders"),
+    # The iPhone app sends in the background with its own upload key, checked by the route.
+    ("POST", "/api/health-data/upload"),
 }
 
 async def require_sign_in(
@@ -1281,6 +1287,9 @@ async def sync_supabase_user(req: SupabaseAuthSync, db: Session = Depends(get_db
     uid = supa_user.get("id")
     email = supa_user.get("email")
     user = crud.get_user_by_supabase_uid(db, uid) or crud.get_user_by_email_or_username(db, email)
+    if not user and req.ask_first:
+        # The app offers to connect this login to the account they have, or to make a new one.
+        raise HTTPException(status_code=409, detail=f"No wourkout account uses {email or 'that sign-in'}.")
     if not user:
         name = (
             supa_user.get("user_metadata", {}).get("full_name") or
@@ -1299,6 +1308,21 @@ async def sync_supabase_user(req: SupabaseAuthSync, db: Session = Depends(get_db
 
     access_token = crud.create_session_token(user)
     return {"access_token": access_token, "token_type": "bearer", "user": user}
+
+@app.post("/api/auth/link-supabase", response_model=Token)
+async def link_supabase_user(req: LinkSignInRequest, db: Session = Depends(get_db)):
+    """Connect a Google or Apple login to the account its owner already has. It takes both: the
+    login, as Supabase vouches for it, and the account's own password."""
+    supa_user = await crud.verify_supabase_token(req.access_token)
+    if not supa_user or not supa_user.get("id"):
+        raise HTTPException(status_code=410, detail="That took too long. Sign in with Google again.")
+    user = crud.sign_in(db, req.identifier, req.password)
+    if not user:
+        raise HTTPException(status_code=400, detail="Invalid username/email or password.")
+    if not user.is_active:
+        raise HTTPException(status_code=403, detail="Account is disabled.")
+    crud.link_supabase_login(db, user, supa_user["id"])
+    return {"access_token": crud.create_session_token(user), "token_type": "bearer", "user": user}
 
 @app.post("/api/auth/reset-password-request")
 def reset_password_request(req: PasswordResetRequest, db: Session = Depends(get_db)):
@@ -1392,6 +1416,62 @@ def update_user(user_id: int, user_in: UserUpdate, db: Session = Depends(get_db)
         raise HTTPException(status_code=404, detail="User not found")
     access.check_user_changes(db, current_user, target, user_in.model_dump(exclude_unset=True))
     return crud.update_user(db, user_id, user_in)
+
+@app.post("/api/auth/delete-account")
+def delete_my_account(body: DeleteAccount, request: Request, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    """A person removes their own account and everything they logged."""
+    if _link_session(request):
+        raise HTTPException(status_code=403, detail="Sign in with your email and password to delete your account.")
+    if body.confirm.strip().upper() != "DELETE":
+        raise HTTPException(status_code=400, detail="Type DELETE to confirm.")
+    block = crud.last_admin_block(db, current_user)
+    if block:
+        raise HTTPException(status_code=409, detail=block)
+    logins = crud.supabase_logins(db, current_user)
+    result = crud.delete_user(db, current_user.id)
+    if result != "deleted":
+        raise HTTPException(status_code=409, detail=result)
+    for uid in logins:
+        crud.delete_supabase_login(uid)
+    return {"message": "Account deleted"}
+
+# -------------------------------------------------------------
+# Apple Health, from the iPhone app
+# -------------------------------------------------------------
+def _health_owner(request: Request, current_user: crud.User = Depends(require_auth)) -> crud.User:
+    # An emailed link opens workouts and can be forwarded, so it never reaches health data.
+    if _link_session(request):
+        raise HTTPException(status_code=403, detail="Sign in with your email and password to use Apple Health.")
+    return current_user
+
+@app.get("/api/health-data/me")
+def my_health_data(db: Session = Depends(get_db), me: crud.User = Depends(_health_owner)):
+    return health_data.summary(db, me.id)
+
+@app.post("/api/health-data/connect")
+def connect_health_data(body: HealthSharing, db: Session = Depends(get_db), me: crud.User = Depends(_health_owner)):
+    return {"token": health_data.connect(db, me, body.shared)}
+
+@app.put("/api/health-data/sharing")
+def share_health_data(body: HealthSharing, db: Session = Depends(get_db), me: crud.User = Depends(_health_owner)):
+    health_data.set_shared(db, me, body.shared)
+    return health_data.summary(db, me.id)
+
+@app.delete("/api/health-data/me")
+def erase_health_data(db: Session = Depends(get_db), me: crud.User = Depends(_health_owner)):
+    health_data.erase(db, me.id)
+    return {"message": "Disconnected"}
+
+@app.get("/api/health-data/users/{user_id}")
+def athlete_health_data(user_id: int, db: Session = Depends(get_db), viewer: crud.User = Depends(_health_owner)):
+    """What a coach or admin sees: only the kinds this athlete picked."""
+    target = access.require_staff_of(db, viewer, crud.get_user(db, user_id), "You cannot see that person.")
+    return health_data.summary(db, target.id, only_shared=True)
+
+@app.post("/api/health-data/upload")
+def upload_health_data(body: HealthUpload, cred: Optional[HTTPAuthorizationCredentials] = Depends(security), db: Session = Depends(get_db)):
+    health_data.receive(db, cred.credentials if cred else "", body)
+    return {"message": "Saved"}
 
 @app.delete("/api/users/{user_id}")
 def delete_user(
@@ -2350,6 +2430,15 @@ def serve_sized_touch_icon(size: str):
 @app.get("/robots.txt", include_in_schema=False)
 def serve_robots():
     return PlainTextResponse("User-agent: *\nDisallow: /api/\n")
+
+# The App Store and the sign-in screen both link here.
+@app.get("/privacy", include_in_schema=False)
+def serve_privacy():
+    with open(os.path.join(static_path, "privacy.html"), encoding="utf-8") as fh:
+        page = fh.read()
+    contact = html.escape(settings.PRIVACY_CONTACT_EMAIL)
+    line = f'Write to <a href="mailto:{contact}">{contact}</a>, or ask your coach.' if contact else "Ask your coach, who can reach us."
+    return HTMLResponse(page.replace("{{contact}}", line), headers={"Cache-Control": "no-cache"})
 
 @app.get("/favicon.png", include_in_schema=False)
 @app.get("/favicon.ico", include_in_schema=False)

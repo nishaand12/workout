@@ -14,9 +14,11 @@ import httpx
 from fastapi import HTTPException
 from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy import and_, or_, desc, asc, func
+from sqlalchemy.exc import IntegrityError
 
-from app.models import Exercise, ExerciseChain, ExerciseChainMember, Workout, WorkoutExercise, WorkoutSession, SetLog, PersonalRecord, User, Group, WorkoutAssignment, Gym, JoinCode, GymItem, GymHiddenExercise, CoachHiddenExercise, CoachHiddenChain, WeekNote, Calendar, Phase, Question, QuestionnaireItem
+from app.models import LinkedSignIn, Exercise, ExerciseChain, ExerciseChainMember, Workout, WorkoutExercise, WorkoutSession, SetLog, PersonalRecord, User, Group, WorkoutAssignment, Gym, JoinCode, GymItem, GymHiddenExercise, CoachHiddenExercise, CoachHiddenChain, WeekNote, Calendar, Phase, Question, QuestionnaireItem
 from app import access
+from app import health_data
 from app import library
 from app import recurring
 from app.schemas import (
@@ -314,7 +316,30 @@ def get_user_by_email_or_username(db: Session, identifier: str) -> Optional[User
 def get_user_by_supabase_uid(db: Session, uid: str) -> Optional[User]:
     if not uid:
         return None
-    return db.query(User).filter(User.supabase_uid == uid).first()
+    return (db.query(User).filter(User.supabase_uid == uid).first()
+            or db.query(User).join(LinkedSignIn, LinkedSignIn.user_id == User.id).filter(LinkedSignIn.supabase_uid == uid).first())
+
+def link_supabase_login(db: Session, user: User, uid: str) -> None:
+    """Let one more Google or Apple login open this account."""
+    owner = get_user_by_supabase_uid(db, uid)
+    if owner:
+        if owner.id != user.id:
+            raise HTTPException(status_code=409, detail="That sign-in already belongs to another account.")
+        return
+    if user.supabase_uid:
+        db.add(LinkedSignIn(supabase_uid=uid, user_id=user.id))
+    else:
+        user.supabase_uid = uid
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="That sign-in is already connected. Try signing in again.")
+
+def supabase_logins(db: Session, user: User) -> List[str]:
+    """Every outside login that opens this account."""
+    linked = [row[0] for row in db.query(LinkedSignIn.supabase_uid).filter(LinkedSignIn.user_id == user.id)]
+    return ([user.supabase_uid] if user.supabase_uid else []) + linked
 
 def create_auth_user(db: Session, user_in: UserRegister) -> User:
     role = (user_in.role or "athlete").lower()
@@ -2213,6 +2238,30 @@ def update_user(db: Session, user_id: int, user_in: UserUpdate):
     db.refresh(user)
     return user
 
+def last_admin_block(db: Session, user: User) -> Optional[str]:
+    """A gym with people in it must keep an admin."""
+    if not user.gym_id or not access.is_admin(user):
+        return None
+    others = db.query(User).filter(User.gym_id == user.gym_id, User.id != user.id).all()
+    if others and not any(access.is_admin(person) for person in others):
+        return "You are the only admin of your gym. Make someone else an admin first, then delete your account."
+    return None
+
+def delete_supabase_login(uid: Optional[str]) -> None:
+    """Remove the Google or emailed-link login that went with a deleted account. The account itself
+    is already gone, so a failure here is only logged."""
+    if not uid or not settings.SUPABASE_URL or not settings.SUPABASE_SERVICE_ROLE_KEY:
+        return
+    key = settings.SUPABASE_SERVICE_ROLE_KEY
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            res = client.delete(f"{settings.SUPABASE_URL}/auth/v1/admin/users/{uid}",
+                                headers={"apikey": key, "Authorization": f"Bearer {key}"})
+        if res.status_code not in (200, 204, 404):
+            logger.warning(f"Supabase login was not deleted ({res.status_code})")
+    except httpx.HTTPError as exc:
+        logger.warning(f"Supabase login was not deleted: {exc}")
+
 def delete_user(db: Session, user_id: int):
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
@@ -2222,6 +2271,8 @@ def delete_user(db: Session, user_id: int):
         return block
     # The calendar stays: athletes and calendars are separate, so removing a person never removes programming.
     user.calendar_id = None
+    health_data.erase(db, user.id, commit=False)
+    db.query(LinkedSignIn).filter(LinkedSignIn.user_id == user.id).delete(synchronize_session=False)
     db.delete(user)
     db.commit()
     return "deleted"
@@ -4907,11 +4958,13 @@ def person_payloads(db: Session, people: List[User]) -> List[dict]:
         WorkoutSession.athlete_note != "",
     ).group_by(WorkoutSession.user_id)
     notes = dict(db.query(WorkoutSession.user_id, WorkoutSession.athlete_note).filter(WorkoutSession.id.in_(newest)).all())
+    sharing = health_data.sharing_ids(db, ids)
     return [{
         "id": user.id,
         "name": user.name,
         "email": user.email,
         "roles": list(user.roles),
+        "shares_health": user.id in sharing,
         "team_id": user.team_id,
         "team_name": team_names.get(user.team_id),
         "load_unit": "lbs" if str(getattr(user, "load_unit", "") or "").lower() == "lbs" else "kg",

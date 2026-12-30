@@ -147,6 +147,7 @@ jobs:
             RESEND_API_KEY=${{ secrets.RESEND_API_KEY }}
             NOTIFY_FROM_EMAIL=${{ vars.NOTIFY_FROM_EMAIL }}
             APP_URL=${{ vars.APP_URL }}
+            PRIVACY_CONTACT_EMAIL=${{ vars.PRIVACY_CONTACT_EMAIL }}
             CRON_SECRET=${{ secrets.CRON_SECRET }}
             JWT_SECRET=${{ secrets.JWT_SECRET }}
             SUPER_ADMIN_EMAILS=${{ vars.SUPER_ADMIN_EMAILS }}

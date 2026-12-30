@@ -1294,6 +1294,7 @@ function land(user) {
   // Every way in passes through here: signing in, coming back with a saved sign-in, switching view.
   startNotifications();
   loadBrand(user);
+  loadHealth();
   if (state.role === "admin") state.view = "admin";
   else if (state.role === "coach") state.view = "squad";
   else {
@@ -2559,7 +2560,7 @@ function ownAthleteSession() {
 }
 
 function athletePages(view) {
-  return view === "mine" || view === "entry" || view === "whiteboard" || view === "maxes" || view === "journal";
+  return view === "mine" || view === "entry" || view === "whiteboard" || view === "maxes" || view === "journal" || view === "health";
 }
 function signedInName() {
   const user = state.auth && state.auth.user;
@@ -2591,7 +2592,7 @@ function drawerHtml(displayName, initial, roleClass, avatarBg, user) {
   const tool = (id, label) => `<button type="button" class="navbtn ${state.view === id || (id === "journal" && state.view === "feed") ? "active" : ""}" onclick="goTool('${id}')">${label}</button>`;
   let links = "";
   if (state.role === "athlete") {
-    links = [["mine", "MY SCHEDULE"], ["entry", "WORKOUT ENTRY"], ["whiteboard", "WHITEBOARD"], ["maxes", "MAXES / PRS"], ["journal", "JOURNAL"]]
+    links = [["mine", "MY SCHEDULE"], ["entry", "WORKOUT ENTRY"], ["whiteboard", "WHITEBOARD"], ["maxes", "MAXES / PRS"], ["journal", "JOURNAL"]].concat(healthInNav() ? [["health", "HEALTH"]] : [])
       .map(([id, label]) => link(id, label)).join("");
   } else if (state.role === "admin") {
     links = link("admin", "COACHES");
@@ -2614,7 +2615,7 @@ function drawerHtml(displayName, initial, roleClass, avatarBg, user) {
       </div>
       ${links}
       ${switcher}
-      ${state.role === "athlete" ? `<div class="drawer-label">App</div><button type="button" class="navbtn" onclick="openInstallHelp()">ADD TO HOME SCREEN</button>` : ""}
+      ${state.role === "athlete" && !inPhoneApp() ? `<div class="drawer-label">App</div><button type="button" class="navbtn" onclick="openInstallHelp()">ADD TO HOME SCREEN</button>` : ""}
       <div class="drawer-foot">
         <div class="nav-profile">
           <div class="nav-avatar" style="background:${avatarBg}">${initial}</div>
@@ -2635,7 +2636,7 @@ function nav() {
   const initial = (displayName[0] || "U").toUpperCase();
   const roleClass = state.role || "athlete";
   const avatarBg = roleClass === "athlete" ? "#22c55e" : roleClass === "admin" ? "#ef4444" : "#3b82f6";
-  const athleteNav = `${navItem("mine", "MY SCHEDULE")}${navItem("entry", "WORKOUT ENTRY")}${navItem("whiteboard", "WHITEBOARD")}${navItem("maxes", "MAXES / PRS")}${navItem("journal", "JOURNAL")}`;
+  const athleteNav = `${navItem("mine", "MY SCHEDULE")}${navItem("entry", "WORKOUT ENTRY")}${navItem("whiteboard", "WHITEBOARD")}${navItem("maxes", "MAXES / PRS")}${navItem("journal", "JOURNAL")}${healthInNav() ? navItem("health", "HEALTH") : ""}`;
   const coachNav = `${navItem("squad", "ATHLETES")}${navItem("build", "BUILD")}${navItem("workout", "WORKOUT TOOLS", true)}${navItem("coach", "COACH TOOLS", true)}`;
   const links = isAthlete ? athleteNav : (state.role === "admin" ? navItem("admin", "COACHES") : coachNav);
   const home = isAthlete ? "mine" : (state.role === "admin" ? "admin" : "squad");
@@ -2666,8 +2667,9 @@ const ATHLETE_TABS = [
   ["maxes", "PRs", '<path d="M7 4h10v5a5 5 0 0 1-10 0zM7 6H4v1.5A3.5 3.5 0 0 0 7.5 11M17 6h3v1.5a3.5 3.5 0 0 1-3.5 3.5M12 14v3.5M8.5 20h7M10 17.5h4"/>'],
   ["journal", "Journal", '<path d="M6.5 3.5h11a1.5 1.5 0 0 1 1.5 1.5v14a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 19V5a1.5 1.5 0 0 1 1.5-1.5zM9 8h6M9 12h6M9 16h3.5"/>']
 ];
+const HEALTH_TAB = ["health", "Health", '<path d="M12 20s-7.5-4.6-7.5-10A4.2 4.2 0 0 1 12 7.4 4.2 4.2 0 0 1 19.5 10c0 5.4-7.5 10-7.5 10z"/>'];
 function athleteTabsHtml() {
-  return `<nav class="athlete-tabs" aria-label="Athlete pages">${ATHLETE_TABS.map(([id, label, icon]) => {
+  return `<nav class="athlete-tabs" aria-label="Athlete pages">${ATHLETE_TABS.concat(healthInNav() ? [HEALTH_TAB] : []).map(([id, label, icon]) => {
     const on = state.view === id;
     return `<button type="button" class="athlete-tab${on ? " on" : ""}"${on ? ' aria-current="page"' : ""} onclick="go('${id}')"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icon}</svg><span>${label}</span></button>`;
   }).join("")}</nav>`;
@@ -2682,8 +2684,14 @@ function devicePlatform() {
   if (/android/i.test(ua)) return "android";
   return "";
 }
+// The iPhone app is this site inside a native shell, which adds window.Capacitor.
+function inPhoneApp() {
+  const cap = typeof window !== "undefined" && window.Capacitor;
+  return !!(cap && typeof cap.isNativePlatform === "function" && cap.isNativePlatform());
+}
 function isInstalledApp() {
   try {
+    if (inPhoneApp()) return true;
     if (typeof navigator !== "undefined" && navigator.standalone) return true;
     return typeof window.matchMedia === "function" && window.matchMedia("(display-mode: standalone)").matches;
   } catch (e) { return false; }
@@ -2774,6 +2782,7 @@ function appResumed() {
   if (todayIso() !== APP_TODAY) { window.location.reload(); return; }
   renewSession();
   const away = appHiddenAt ? Date.now() - appHiddenAt : 0;
+  if (away > 60 * 1000 && healthInNav()) loadHealth();
   if (state.role === "athlete" && state.view === "mine" && away > 5 * 60 * 1000) {
     loadMySchedule().then(render).catch((err) => console.error(err));
   }
@@ -3683,6 +3692,7 @@ function body() {
     case "squad": return squadView();
     case "entry": return entryView();
     case "journal": return journalView();
+    case "health": return healthView();
     case "feed": return state.role === "athlete" ? journalView() : feedView();
     case "users": return usersView();
     case "exercises": return liftsView();
@@ -9720,7 +9730,7 @@ function usersView() {
         <td>${assignedGroups(r.groups).map((g) => `<span class="ui-badge blue">${esc(g)}</span>`).join(" ") || `<span class="muted">—</span>`}</td>
         <td class="hide-sm">${r.role === "athlete" ? `<span class="ui-badge">${esc(r.cals || "—")}</span>` : `<span class="muted">${esc(r.cals || "—")}</span>`}</td>
         <td class="hide-sm">${active ? `<span class="ui-badge green">${esc(r.activity)}</span>` : `<span class="ui-badge amber">No activity</span>`}</td>
-        <td class="row-actions">${r.role === "athlete" && r.serverId && ctx && r.email && !/\.wourkout\.app$/i.test(r.email) ? `<button class="btn btn-ghost btn-sm" type="button" title="Email ${esc(r.email)} a temporary password to sign in with" onclick="sendAthleteInvite(${r.serverId})">Send invite</button>` : ""}${r.role === "athlete" && r.serverId && ctx ? `<button class="btn btn-ghost btn-sm" type="button" title="A link that opens their workouts with no password. It works for 72 hours." onclick="openProgramLink(${r.serverId})">Send program link</button>` : ""}<button class="btn btn-ghost btn-sm" type="button" onclick="editUser('${r.id}')">Edit</button><button class="btn btn-ghost btn-sm btn-danger" type="button" onclick="removeUser('${r.id}')">Remove</button></td>
+        <td class="row-actions">${r.role === "athlete" && r.serverId && ctx && r.email && !/\.wourkout\.app$/i.test(r.email) ? `<button class="btn btn-ghost btn-sm" type="button" title="Email ${esc(r.email)} a temporary password to sign in with" onclick="sendAthleteInvite(${r.serverId})">Send invite</button>` : ""}${r.role === "athlete" && r.serverId && ctx ? `<button class="btn btn-ghost btn-sm" type="button" title="A link that opens their workouts with no password. It works for 72 hours." onclick="openProgramLink(${r.serverId})">Send program link</button>` : ""}${sharesHealth(ctx, r.serverId) ? `<button class="btn btn-ghost btn-sm" type="button" title="What they share from Apple Health" onclick="openCoachHealth(${r.serverId})">Health</button>` : ""}<button class="btn btn-ghost btn-sm" type="button" onclick="editUser('${r.id}')">Edit</button><button class="btn btn-ghost btn-sm btn-danger" type="button" onclick="removeUser('${r.id}')">Remove</button></td>
       </tr>`;
     }).join("");
     main = `${uiHead("", coaches ? "Coaches" : "Athletes", coaches ? "Coaches in this gym." : "Athletes in this gym, unless another coach has hidden them.", "")}
@@ -9810,6 +9820,231 @@ function credentialsHtml(m) {
     <button class="full" type="button" onclick="state.modal=null;render()">Done</button>
   </div></div>`;
 }
+// ---- Apple Health ----
+// Only the iPhone app can read it. The app's own code reads and sends it, in the background too
+// (mobile/ios/App/App/HealthSync.swift); this page asks for it, shows it, and says who sees it.
+const HEALTH_KINDS = [
+  { id: "sleep", label: "Sleep", field: "sleep_minutes", show: healthSleep },
+  { id: "resting_hr", label: "Resting heart rate", short: "Resting HR", field: "resting_hr", show: (v) => v + " bpm" },
+  { id: "hrv", label: "Heart rate variability", short: "HRV", field: "hrv_ms", show: (v) => v + " ms" },
+  { id: "steps", label: "Steps", field: "steps", show: (v) => Number(v).toLocaleString("en-US") },
+  { id: "workouts", label: "Workouts", field: "" }
+];
+function freshHealth() {
+  return { data: null, phone: null, picked: [], busy: "", error: "" };
+}
+state.health = freshHealth();
+function healthSleep(minutes) {
+  return Math.floor(minutes / 60) + "h " + String(minutes % 60).padStart(2, "0") + "m";
+}
+function phoneHealth() {
+  return (inPhoneApp() && window.Capacitor.Plugins && window.Capacitor.Plugins.WourkoutHealth) || null;
+}
+// In a browser there is nothing to connect, so the page is offered once there is something to see.
+function healthInNav() {
+  return state.role === "athlete" && !!(phoneHealth() || (state.health.data && state.health.data.connected));
+}
+async function stopPhoneHealth() {
+  const phone = phoneHealth();
+  if (!phone) return;
+  try { await phone.stop(); } catch (e) { console.warn("Could not stop Apple Health:", e); }
+}
+async function loadHealth() {
+  if (state.role !== "athlete" || storedLink()) return;
+  const mine = state.health;
+  const me = state.auth.user && state.auth.user.id;
+  try {
+    const phone = phoneHealth();
+    if (phone) {
+      let status = await phone.status();
+      // Someone else's phone connection never carries on under this sign-in.
+      if (status.userId && status.userId !== me) { await phone.stop(); status = await phone.status(); }
+      mine.phone = status;
+    }
+    mine.data = await api("GET", "/api/health-data/me");
+    mine.picked = mine.data.shared || [];
+    mine.error = "";
+    // Disconnected on another device: this phone has nowhere to send to.
+    if (phone && mine.phone.userId && !mine.data.connected) { await phone.stop(); mine.phone = await phone.status(); }
+  } catch (err) {
+    mine.error = err.message || "Your health data could not be loaded.";
+  }
+  if (state.health === mine) render();
+}
+function healthPicksHtml() {
+  const h = state.health;
+  return `<div class="health-picks">${HEALTH_KINDS.map((k) => `<label class="health-pick"><input type="checkbox" ${h.picked.includes(k.id) ? "checked" : ""} ${h.busy ? "disabled" : ""} onchange="toggleHealthShare('${k.id}', this.checked)"><span>${k.label}</span></label>`).join("")}</div>`;
+}
+function healthFiguresHtml(data, kinds) {
+  const days = data.days || [];
+  const cols = HEALTH_KINDS.filter((k) => k.field && kinds.includes(k.id));
+  const weekAgo = addDays(APP_TODAY, -7);
+  const tiles = cols.map((k) => {
+    const rows = days.filter((d) => d[k.field] != null);
+    if (!rows.length) return `<div class="ui-stat"><div class="label">${k.label}</div><div class="value">—</div><div class="note">Nothing yet</div></div>`;
+    // Today's steps are still being counted, so today is left out of the average.
+    const week = rows.filter((d) => d.date >= weekAgo && d.date < APP_TODAY);
+    const mean = week.length ? Math.round(week.reduce((sum, d) => sum + d[k.field], 0) / week.length) : null;
+    const when = rows[0].date === APP_TODAY ? "Today" : fmtShortDate(rows[0].date);
+    return `<div class="ui-stat"><div class="label">${k.label}</div><div class="value">${esc(k.show(rows[0][k.field]))}</div><div class="note">${esc(when)}${mean == null ? "" : ` · 7-day average ${esc(k.show(mean))}`}</div></div>`;
+  }).join("");
+  const table = days.length && cols.length ? `<section class="ui-card">${uiCardHead("Each day", null, "")}<div class="ui-table-wrap"><table class="ui-table"><thead><tr><th>Day</th>${cols.map((k) => `<th class="num">${k.short || k.label}</th>`).join("")}</tr></thead><tbody>${days.map((d) => `<tr><td>${esc(fmtShortDate(d.date))}</td>${cols.map((k) => `<td class="num">${d[k.field] == null ? "—" : esc(k.show(d[k.field]))}</td>`).join("")}</tr>`).join("")}</tbody></table></div></section>` : "";
+  const list = (data.workouts || []);
+  const workouts = kinds.includes("workouts") ? `<section class="ui-card">${uiCardHead("Recorded workouts", list.length, "")}${list.length
+    ? `<div class="ui-table-wrap"><table class="ui-table"><tbody>${list.map((w) => `<tr><td>${esc(fmtShortDate(w.date))}, ${esc(w.started)}</td><td>${esc(w.name)}</td><td class="num">${w.minutes} min</td></tr>`).join("")}</tbody></table></div>`
+    : uiEmpty("None in the last 30 days", "")}</section>` : "";
+  return `${tiles ? `<div class="ui-stats health-stats">${tiles}</div>` : ""}${workouts}${table}`;
+}
+function healthWhen(iso) {
+  if (!iso) return "";
+  const at = new Date(/Z$|[+-]\d\d:?\d\d$/.test(iso) ? iso : iso + "Z");
+  return at.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+function healthView() {
+  const h = state.health;
+  const data = h.data;
+  const phone = phoneHealth();
+  let main = "";
+  if (h.error) {
+    main = `<section class="ui-card">${uiEmpty("Health did not load", h.error, `<button class="btn btn-primary" type="button" onclick="loadHealth()">Try again</button>`)}</section>`;
+  } else if (!data || (phone && !h.phone)) {
+    main = `<section class="ui-card">${uiEmpty("Loading…", "")}</section>`;
+  } else if (!data.connected) {
+    main = !phone
+      ? `<section class="ui-card">${uiEmpty("Apple Health is not connected", "Open wourkout's iPhone app to connect it.")}</section>`
+      : !h.phone.available
+        ? `<section class="ui-card">${uiEmpty("This device has no Apple Health", "Open wourkout on your iPhone.")}</section>`
+        : `<section class="ui-card"><div class="ui-card-body">
+          <h2 class="ui-card-title">Connect Apple Health</h2>
+          <p class="ui-prose">wourkout can read your sleep, resting heart rate, heart rate variability, steps and workouts, so your training can fit how you are recovering. It reads the last 30 days, then keeps up to date on its own. It never changes anything in Apple Health.</p>
+          <h3 class="health-sub">What may your coaches see?</h3>
+          <p class="ui-hint">Your gym's coaches and admins see only what you tick. You can change this at any time.</p>
+          ${healthPicksHtml()}
+          <button class="btn btn-primary" type="button" ${h.busy ? "disabled" : ""} onclick="connectHealth()">${h.busy ? "Connecting…" : "Connect Apple Health"}</button>
+          <p class="ui-hint">Apple asks next which of these to allow. <a href="/privacy" target="_blank" rel="noopener">Privacy policy</a></p>
+        </div></section>`;
+  } else {
+    const nothing = !data.days.length && !data.workouts.length;
+    main = `${phone && !h.phone.userId ? `<section class="ui-card"><div class="ui-card-body ui-inline" style="justify-content:space-between"><span>This iPhone is not sending your health data.</span><button class="btn btn-primary" type="button" ${h.busy ? "disabled" : ""} onclick="connectHealth()">Connect this iPhone</button></div></section>` : ""}
+      ${nothing ? `<section class="ui-card">${uiEmpty("Nothing has arrived yet", "If this stays empty, open the iPhone's Settings, then Health, then Data Access & Devices, then wourkout, and turn the switches on.")}</section>` : healthFiguresHtml(data, HEALTH_KINDS.map((k) => k.id))}
+      <section class="ui-card"><div class="ui-card-body">
+        <h2 class="ui-card-title">What your coaches see</h2>
+        <p class="ui-hint">Your gym's coaches and admins see only what you tick.</p>
+        ${healthPicksHtml()}
+        <button class="btn btn-secondary btn-danger" type="button" ${h.busy ? "disabled" : ""} onclick="disconnectHealth()">Disconnect and delete</button>
+        <p class="ui-hint">Stops sending and deletes everything wourkout holds from Apple Health.</p>
+      </div></section>`;
+  }
+  const updated = data && data.last_upload_at ? `Last updated ${healthWhen(data.last_upload_at)}.` : "From Apple Health.";
+  return uiPage(`${uiHead("", "Health", esc(updated), phone && h.phone && h.phone.userId ? `<button class="btn btn-secondary" type="button" ${h.busy ? "disabled" : ""} onclick="refreshHealth()">${h.busy === "sync" ? "Updating…" : "Update now"}</button>` : "")}${main}`, "health", true);
+}
+async function healthTask(name, work) {
+  const h = state.health;
+  if (h.busy) return;
+  h.busy = name;
+  render();
+  try { await work(h); } catch (err) { toast(err.message || "That did not work. Try again."); }
+  h.busy = "";
+  if (state.health === h) render();
+}
+function connectHealth() {
+  return healthTask("connect", async (h) => {
+    const phone = phoneHealth();
+    if (!phone) return;
+    const me = state.auth.user.id;
+    await phone.authorize();
+    const { token } = await api("POST", "/api/health-data/connect", { shared: h.picked });
+    // Signed out while Apple's screen was up: leave the phone sending nothing.
+    if (state.health !== h) return;
+    await phone.start({ token, userId: me });
+    try { await phone.sync(); } catch (err) { toast("Connected. Your data will arrive in a few minutes."); }
+    await loadHealth();
+  });
+}
+function refreshHealth() {
+  return healthTask("sync", async () => {
+    try { await phoneHealth().sync(); } finally { await loadHealth(); }
+  });
+}
+function toggleHealthShare(kind, on) {
+  const h = state.health;
+  const before = h.picked;
+  h.picked = before.filter((k) => k !== kind).concat(on ? [kind] : []);
+  if (!h.data || !h.data.connected) return;
+  return healthTask("share", async () => {
+    try { h.data = await api("PUT", "/api/health-data/sharing", { shared: h.picked }); } catch (err) { h.picked = before; throw err; }
+    toast(on ? "Your coaches can see this now" : "Your coaches can no longer see this");
+  });
+}
+function disconnectHealth() {
+  if (!confirm("Stop sending Apple Health data and delete what wourkout holds?")) return;
+  return healthTask("off", async () => {
+    await api("DELETE", "/api/health-data/me");
+    await stopPhoneHealth();
+    await loadHealth();
+    toast("Disconnected. Your Apple Health data was deleted.");
+  });
+}
+// A coach sees what the athlete ticked, and nothing about the rest.
+function sharesHealth(ctx, id) {
+  const person = ctx && id && (ctx.athletes || []).find((a) => a.id === id);
+  return !!(person && person.shares_health);
+}
+async function openCoachHealth(id) {
+  const person = ((state.gymContext && state.gymContext.athletes) || []).find((a) => a.id === id);
+  const m = state.modal = { type: "health", name: person ? person.name : "", data: null, error: "" };
+  render();
+  try { m.data = await api("GET", "/api/health-data/users/" + id); } catch (err) { m.error = err.message || "That did not load."; }
+  if (state.modal === m) render();
+}
+function coachHealthHtml(m) {
+  const d = m.data;
+  const body = m.error ? uiEmpty("Health did not load", m.error)
+    : !d ? uiEmpty("Loading…", "")
+      : !d.connected ? uiEmpty("Not shared any more", "This athlete has turned sharing off.")
+        : healthFiguresHtml(d, d.shared);
+  return `<div class="modal-back" onclick="if(event.target===this){state.modal=null;render()}"><div class="modal edit-modal wide health-modal" role="dialog" aria-label="Health" onclick="event.stopPropagation()">
+    <h3>${esc(m.name)}: Apple Health</h3>
+    <div class="modal-body">${d && d.last_upload_at ? `<div class="ui-hint">Last updated ${esc(healthWhen(d.last_upload_at))}. They choose what you see here.</div>` : ""}${body}</div>
+    <div class="modal-foot"><button class="full" type="button" onclick="state.modal=null;render()">Close</button></div>
+  </div></div>`;
+}
+// ---- Deleting your own account ----
+function openDeleteAccount() {
+  state.modal = { type: "deleteAccount", confirm: "", busy: false, error: "" };
+  state.pendingFocus = "delete-account";
+  render();
+}
+function deleteAccountHtml(m) {
+  return `<div class="modal-back"><div class="modal cred-modal" role="dialog" aria-label="Delete my account" onclick="event.stopPropagation()">
+    <h3>Delete my account</h3>
+    <div class="modal-body">
+      <div class="sub">This deletes your account and everything you have logged: workouts, notes, records and Apple Health data. It cannot be undone. Calendars and invoices already sent stay with the coach.</div>
+      <label class="edit-field"><span>Type DELETE to confirm</span><input class="field" data-focus="delete-account" autocomplete="off" autocapitalize="characters" value="${esc(m.confirm)}" oninput="state.modal.confirm=this.value"></label>
+      ${m.error ? `<div class="auth-error-banner">${esc(m.error)}</div>` : ""}
+    </div>
+    <button class="full danger" type="button" ${m.busy ? "disabled" : ""} onclick="deleteAccount()">${m.busy ? "Deleting…" : "Delete my account"}</button>
+    <button class="full" type="button" ${m.busy ? "disabled" : ""} onclick="state.modal=null;render()">Cancel</button>
+  </div></div>`;
+}
+async function deleteAccount() {
+  const m = state.modal;
+  if (!m || m.type !== "deleteAccount" || m.busy) return;
+  if (m.confirm.trim().toUpperCase() !== "DELETE") { m.error = "Type DELETE to confirm."; render(); return; }
+  m.busy = true;
+  m.error = "";
+  render();
+  try {
+    await api("POST", "/api/auth/delete-account", { confirm: m.confirm });
+    state.modal = null;
+    handleLogout();
+    state.auth.success = "Your account was deleted.";
+  } catch (err) {
+    m.busy = false;
+    m.error = err.message || "Your account could not be deleted.";
+  }
+  render();
+}
 // Profile: a person's own name, units and password in one place.
 function openProfile() {
   const user = state.auth && state.auth.user;
@@ -9840,6 +10075,7 @@ function profileHtml(m) {
       <label class="edit-field"><span>New password</span><input class="field" type="password" data-focus="profile-next" autocomplete="new-password" value="${esc(m.next)}" ${set("next")}><div class="hint">At least 6 characters.</div></label>
       <label class="edit-field"><span>New password again</span><input class="field" type="password" data-focus="profile-again" autocomplete="new-password" value="${esc(m.again)}" ${set("again")}></label>
       <div class="edit-field span profile-section"><span class="edit-label">Notifications</span><button type="button" class="pill" onclick="openNotificationSettings()">Notification settings</button></div>
+      <div class="edit-field span profile-section"><span class="edit-label">Your information</span><div class="profile-links">${healthInNav() ? `<button type="button" class="pill" onclick="state.modal=null;go('health')">Apple Health</button>` : ""}<a class="pill" href="/privacy" target="_blank" rel="noopener">Privacy policy</a><button type="button" class="pill danger" onclick="openDeleteAccount()">Delete my account</button></div></div>
     </div>
     <div class="modal-foot"><button class="full" type="button" onclick="state.modal=null;render()">Cancel</button><button class="full save" type="button" ${m.saving ? "disabled" : ""} onclick="saveProfile()">${m.saving ? "Saving…" : "Save"}</button></div>
   </div></div>`;
@@ -14696,6 +14932,8 @@ function modalHtml() {
   if (m.type === "bulk") return bulkEditHtml(m);
   if (m.type === "quick") return quickAddHtml(m);
   if (m.type === "notice") return noticeHtml(m);
+  if (m.type === "deleteAccount") return deleteAccountHtml(m);
+  if (m.type === "health") return coachHealthHtml(m);
   if (m.type === "program-link") return programLinkHtml(m);
   if (m.type === "profile") return profileHtml(m);
   if (m.type === "notif-detail") return notificationDetailHtml(m);
@@ -15527,7 +15765,9 @@ function renderLoginGate() {
   const errHtml = state.auth.error ? `<div class="auth-error-banner">${esc(state.auth.error)}</div>` : "";
   const succHtml = state.auth.success ? `<div class="auth-success-banner">${esc(state.auth.success)}</div>` : "";
   
-  const googleBtn = (mode === "login" || mode === "register") ? `
+  // Google refuses to sign anyone in inside an app's own web page. The iPhone app opens it in the
+  // system's sign-in window instead (phoneGoogleSignIn).
+  const googleBtn = (!inPhoneApp() || phoneSignIn()) && (mode === "login" || mode === "register") ? `
     <button type="button" class="google-btn" onclick="handleGoogleLogin()" ${state.auth.loading ? "disabled" : ""}>
       <svg viewBox="0 0 24 24">
         <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
@@ -15598,6 +15838,8 @@ function renderLoginGate() {
         </div>
       </form>
     `;
+  } else if (mode === "claim") {
+    content = claimHtml();
   } else if (mode === "link") {
     content = linkGateHtml();
   } else if (mode === "forgot") {
@@ -15660,6 +15902,7 @@ function renderLoginGate() {
         ${succHtml}
         ${googleBtn}
         ${content}
+        <div class="auth-footer-links" style="justify-content:center"><a class="auth-link" href="/privacy" target="_blank" rel="noopener">Privacy policy</a></div>
       </div>
     </div>
   `;
@@ -15756,6 +15999,96 @@ async function handleRegister(e) {
   }
 }
 
+// ---- Google in the iPhone app ----
+// The system's sign-in window shows Google, then hands its answer back to the app alone. What
+// comes back is a one-time code, useless without the secret made here (PKCE).
+const PHONE_SIGN_IN_SCHEME = "org.ceteasystems.wourkout";
+function phoneSignIn() {
+  return (inPhoneApp() && window.Capacitor.Plugins && window.Capacitor.Plugins.WourkoutSignIn) || null;
+}
+function base64Url(bytes) {
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+async function phoneGoogleSignIn(config) {
+  const secret = base64Url(crypto.getRandomValues(new Uint8Array(48)));
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret));
+  const ask = new URLSearchParams({
+    provider: "google", redirect_to: PHONE_SIGN_IN_SCHEME + "://signed-in",
+    code_challenge: base64Url(new Uint8Array(digest)), code_challenge_method: "s256"
+  });
+  let back;
+  try {
+    back = await phoneSignIn().open({ url: config.supabase_url + "/auth/v1/authorize?" + ask, scheme: PHONE_SIGN_IN_SCHEME });
+  } catch (err) {
+    if (err && err.code === "CANCELLED") return;
+    throw err;
+  }
+  const code = new URLSearchParams((String(back.url).split("?")[1] || "").split("#")[0]).get("code");
+  if (!code) throw new Error("Google sign-in did not finish. Try again.");
+  const res = await fetch(config.supabase_url + "/auth/v1/token?grant_type=pkce", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", apikey: config.supabase_anon_key },
+    body: JSON.stringify({ auth_code: code, code_verifier: secret })
+  });
+  const session = await res.json().catch(() => null);
+  if (!res.ok || !session || !session.access_token) throw new Error("Google sign-in did not finish. Try again.");
+  await syncSupabaseSession(session.access_token, true);
+}
+// A login nobody has used here before: it may belong to an account the coach already made under
+// another address, so ask before making a second one.
+function claimHtml() {
+  const busy = state.auth.loading ? "disabled" : "";
+  return `
+      <form class="auth-form" onsubmit="claimAccount(event); return false;">
+        <p class="auth-copy"><b>${esc(state.auth.claimNote || "")}</b> If your coach already set you up, sign in to that account once and we will connect the two.</p>
+        <div class="auth-input-group">
+          <label>Username or Email</label>
+          <input class="auth-input" id="claim-identity" value="${esc(state.auth.identityDraft || "")}" oninput="state.auth.identityDraft=this.value" autocomplete="username" autocapitalize="none" required>
+        </div>
+        <div class="auth-input-group">
+          <label>Password</label>
+          <input class="auth-input" id="claim-password" type="password" autocomplete="current-password" required>
+        </div>
+        <button class="auth-submit-btn" type="submit" ${busy}>${state.auth.loading ? "Connecting..." : "Connect and sign in"}</button>
+        <div class="auth-footer-links">
+          <button type="button" class="auth-link" onclick="setAuthMode('forgot')">Forgot password?</button>
+          <button type="button" class="auth-link" ${busy} onclick="claimNewAccount()">I am new, create an account</button>
+        </div>
+        <div class="auth-footer-links" style="justify-content:center"><button type="button" class="auth-link" onclick="dropClaim()">Back to Sign In</button></div>
+      </form>
+    `;
+}
+function dropClaim() {
+  state.auth.claimToken = null;
+  setAuthMode("login");
+}
+async function claimAccount(e) {
+  if (e) e.preventDefault();
+  if (state.auth.loading) return;
+  const identifier = (document.getElementById("claim-identity")?.value || "").trim();
+  const password = document.getElementById("claim-password")?.value || "";
+  state.auth.loading = true;
+  state.auth.error = "";
+  render();
+  try {
+    const data = await api("POST", "/api/auth/link-supabase", { access_token: state.auth.claimToken, identifier, password });
+    state.auth.claimToken = null;
+    await enterApp(data);
+    toast("Connected. Next time, just use Google.");
+  } catch (err) {
+    // Google's answer lasts an hour. After that it has to be asked again.
+    if (err.status === 410) { state.auth.claimToken = null; state.auth.mode = "login"; }
+    state.auth.error = err.message || "That did not work. Try again.";
+  } finally {
+    state.auth.loading = false;
+    render();
+  }
+}
+function claimNewAccount() {
+  if (state.auth.loading) return;
+  return syncSupabaseSession(state.auth.claimToken);
+}
+
 async function handleGoogleLogin() {
   if (state.auth.loading) return;
   state.auth.error = "";
@@ -15766,6 +16099,7 @@ async function handleGoogleLogin() {
     if (!config.allow_google_oauth) {
       throw new Error("Google sign-in is not available right now. Sign in with your email and password.");
     }
+    if (phoneSignIn()) { await phoneGoogleSignIn(config); return; }
     noteAppSignIn();
     const redirectTo = window.location.origin + window.location.pathname;
     if (window.supabaseClient) {
@@ -15785,20 +16119,28 @@ async function handleGoogleLogin() {
   }
 }
 
-async function syncSupabaseSession(accessToken) {
+async function syncSupabaseSession(accessToken, askFirst) {
   state.auth.loading = true;
   state.auth.error = "";
   render();
   try {
     const data = await api("POST", "/api/auth/sync-supabase", {
       access_token: accessToken,
-      role: state.auth.roleChoice || "athlete"
+      role: state.auth.roleChoice || "athlete",
+      ask_first: !!askFirst
     });
+    state.auth.claimToken = null;
     const sheet = inAppSignInSheet();
     await enterApp(data);
     if (sheet) state.auth.returnToApp = true;
     else toast("Welcome, " + (data.user.name || data.user.username));
   } catch (err) {
+    if (askFirst && err.status === 409) {
+      state.auth.claimToken = accessToken;
+      state.auth.claimNote = err.message;
+      state.auth.mode = "claim";
+      return;
+    }
     state.auth.error = err.message || "Failed to sync with Supabase session";
   } finally {
     state.auth.loading = false;
@@ -15819,7 +16161,7 @@ async function handleForgotPassword(e) {
     const sent = await api("POST", "/api/auth/reset-password-request", { email });
     state.auth.success = sent.message;
     state.auth.identityDraft = email;
-    state.auth.mode = "login";
+    state.auth.mode = state.auth.claimToken ? "claim" : "login";
   } catch (err) {
     state.auth.error = err.message || "Could not send that email. Try again in a few minutes.";
   } finally {
@@ -15947,6 +16289,9 @@ function handleLogout(reason) {
   localStorage.removeItem("wourkout_token");
   localStorage.removeItem("wourkout_token_at");
   localStorage.removeItem(APP_SIGN_IN_KEY);
+  // Signing out on purpose also stops this phone sending. A session that ran out does not.
+  if (!reason) stopPhoneHealth();
+  state.health = freshHealth();
   // Someone who came in by link and whose session has ended is offered a new link, not a
   // password box. Signing out on purpose forgets the link.
   const lapsedLink = reason ? storedLink() : "";

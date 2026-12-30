@@ -630,7 +630,7 @@
   /* Room for the tab bar, which sits above the phone's home indicator. */
   #app.is-athlete .shell { padding-bottom: calc(60px + env(safe-area-inset-bottom)); }
   #app.is-athlete .athlete-tabs {
-    display: grid; grid-template-columns: repeat(5, 1fr); position: fixed; left: 0; right: 0; bottom: 0; z-index: 45;
+    display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); position: fixed; left: 0; right: 0; bottom: 0; z-index: 45;
     background: #0e0e0e; border-top: 1px solid #262626;
     padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
   }
@@ -1023,3 +1023,17 @@ button.month-cell:hover { border-color: #555; }
 .quick-row .quick-warn { color: #fbbf24; }
 .quick-ask { margin: 10px 0 0; padding: 8px 10px; border: 1px solid #f59e0b; border-radius: 8px; }
 .quick-live { color: #b42318; border-color: #b42318; }
+
+/* Apple Health */
+.health-picks { display: grid; gap: 4px; margin: 10px 0 16px; }
+.health-pick { display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 15px; cursor: pointer; }
+.health-pick input { width: 20px; height: 20px; accent-color: var(--ui-accent, #c8102e); }
+.health-sub { margin: 18px 0 2px; font-size: 15px; font-weight: 600; }
+.health-stats .value { font-size: 24px; }
+.health-modal .modal-body { display: grid; gap: 14px; }
+.profile-links { display: flex; flex-wrap: wrap; gap: 8px; }
+.profile-links .pill { text-decoration: none; }
+.profile-links .danger { color: #c8102e; }
+.health-picks + .btn { margin-bottom: 10px; }
+.ui-hint a { color: var(--ui-accent); }
+#app .modal .full.danger { background: #c8102e; border-color: #c8102e; color: #fff; }

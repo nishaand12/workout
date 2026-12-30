@@ -39,6 +39,8 @@ class Settings:
     NOTIFY_FROM_EMAIL: str = os.getenv("NOTIFY_FROM_EMAIL", "").strip()
     # Where the app lives, for the link at the foot of each email.
     APP_URL: str = os.getenv("APP_URL", "").strip().rstrip("/")
+    # Who to write to about privacy, printed on the public /privacy page.
+    PRIVACY_CONTACT_EMAIL: str = os.getenv("PRIVACY_CONTACT_EMAIL", "").strip()
 
     # Exercise descriptions for printed handouts can be drafted by an OpenAI model. Leave the key
     # unset and coaches write them by hand; everything else about handouts still works.
