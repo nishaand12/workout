@@ -18,6 +18,7 @@ from sqlalchemy import and_, or_, desc, asc, func
 from app.models import Exercise, ExerciseChain, ExerciseChainMember, Workout, WorkoutExercise, WorkoutSession, SetLog, PersonalRecord, User, Group, WorkoutAssignment, Gym, JoinCode, GymItem, GymHiddenExercise, CoachHiddenExercise, CoachHiddenChain, WeekNote, Calendar, Phase, Question, QuestionnaireItem
 from app import access
 from app import library
+from app import plans
 from app import recurring
 from app.schemas import (
     ExerciseCreate, ExerciseUpdate, WorkoutCreate, WorkoutUpdate, PersonalRecordCreate,
@@ -2980,6 +2981,7 @@ def create_own_gym(db: Session, user: User, name: str) -> User:
     gym = Gym(name=name)
     db.add(gym)
     db.flush()
+    plans.start_trial(db, gym)
     user.gym_id = gym.id
     user.is_admin = True
     user.is_coach = False
@@ -3205,6 +3207,8 @@ def redeem_join_code(db: Session, user: User, raw_code: str) -> User:
                 team = db.query(Group).filter(Group.id == user.team_id).first() or team
         if user.team_id and user.team_id != team.id:
             raise HTTPException(status_code=409, detail="An athlete belongs to exactly one team.")
+        if user.gym_id != row.gym_id:
+            plans.require_room(db, row.gym_id, joining=True)
         already_here = user.gym_id == row.gym_id and (user.is_coach or user.is_admin)
         # Only a calendar's own code puts anyone on a calendar. After a team code, a coach does.
         if calendar:
@@ -3344,7 +3348,9 @@ def add_gym_athlete(db: Session, actor: User, name: str, email: str, team_id: in
         if existing.gym_id and existing.gym_id != actor.gym_id:
             raise HTTPException(status_code=403, detail="That person is already in another gym.")
         user = existing
-    else:
+    if not existing or not existing.gym_id:
+        plans.require_room(db, actor.gym_id)
+    if not existing:
         password = _temporary_password()
         username = email.split("@")[0]
         if db.query(User).filter(User.username == username).first():
@@ -3390,6 +3396,7 @@ def bulk_add_gym_athletes(db: Session, actor: User, team_id: int, items: list,
         access.assert_leads_team(db, actor, team)
     if calendar_id and not new_calendar:
         require_calendar(db, actor, calendar_id)
+    plans.require_room(db, actor.gym_id)
     created = []
     for raw in items:
         def _field(key: str) -> str:

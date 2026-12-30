@@ -7,7 +7,8 @@ Three rules hold everything together:
 
 * Handouts are a per-gym feature. The app owner (SUPER_ADMIN_EMAILS) turns it on for a gym;
   until then every route here answers 403. Quick add (app/quick_add.py) has its own switch,
-  kept here beside this one.
+  kept here beside this one. Once plans are switched on (app/plans.py) the gym's plan decides
+  both instead: handouts for everyone, AI drafts and quick add for Plus.
 * Only a description a coach saved prints. An AI draft is kept beside it and waits for a coach
   to read, change and save it.
 * A gym may ask for AI_DRAFTS_PER_DAY drafts a day. Each request counts when it is made, not
@@ -24,7 +25,7 @@ import httpx
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app import access, library
+from app import access, library, plans
 from app.config import settings
 from app.models import Exercise, ExerciseDescription, Gym, User
 
@@ -73,7 +74,7 @@ def _gym(db: Session, user: User) -> Gym:
 
 def require_enabled(db: Session, user: User) -> Gym:
     gym = _gym(db, user)
-    if not gym.handouts_enabled:
+    if not plans.has_handouts(db, gym):
         raise HTTPException(status_code=403, detail="Handouts are not turned on for this gym.")
     return gym
 
@@ -99,17 +100,18 @@ def _empty_payload(exercise_id: int) -> dict:
     return {"exercise_id": exercise_id, "text": "", "draft": "", "image_url": "", "image_mid_url": "", "image_end_url": "", "approved_at": None, "drafted_at": None}
 
 
-def _usage(gym: Gym) -> dict:
-    return {"ai_ready": ai_ready(), "drafts_used": drafts_used(gym), "drafts_cap": settings.AI_DRAFTS_PER_DAY}
+def _usage(db: Session, gym: Gym) -> dict:
+    return {"ai_ready": ai_ready() and plans.has_drafts(db, gym), "drafts_used": drafts_used(gym), "drafts_cap": settings.AI_DRAFTS_PER_DAY}
 
 
 def context_flags(db: Session, user: User) -> dict:
     """What the coach's screen needs to know up front."""
     gym = db.query(Gym).filter(Gym.id == user.gym_id).first() if user.gym_id else None
     return {
-        "handouts_enabled": bool(gym and gym.handouts_enabled),
-        "ai_drafts_ready": ai_ready(),
-        "quick_add_enabled": bool(gym and gym.quick_add_enabled) and ai_ready(),
+        "handouts_enabled": bool(gym and plans.has_handouts(db, gym)),
+        "ai_drafts_ready": ai_ready() and bool(gym and plans.has_drafts(db, gym)),
+        "quick_add_enabled": bool(gym and plans.has_quick_add(db, gym)) and ai_ready(),
+        "plan": plans.summary(db, user),
         "can_manage_features": library.is_super_admin(user),
     }
 
@@ -117,7 +119,7 @@ def context_flags(db: Session, user: User) -> dict:
 def list_descriptions(db: Session, user: User) -> dict:
     gym = require_enabled(db, user)
     rows = db.query(ExerciseDescription).filter(ExerciseDescription.gym_id == gym.id).all()
-    return {**_usage(gym), "rows": [_row_payload(row) for row in rows if row.text or row.draft or row.image_url or row.image_mid_url or row.image_end_url]}
+    return {**_usage(db, gym), "rows": [_row_payload(row) for row in rows if row.text or row.draft or row.image_url or row.image_mid_url or row.image_end_url]}
 
 
 def _exercise(db: Session, user: User, exercise_id: int) -> Exercise:
@@ -230,6 +232,8 @@ def draft_description(db: Session, user: User, exercise_id: int) -> dict:
     gym = require_enabled(db, user)
     if not ai_ready():
         raise HTTPException(status_code=503, detail="AI drafts are not set up. Write the description yourself.")
+    if not plans.has_drafts(db, gym):
+        raise HTTPException(status_code=403, detail="AI drafts are part of the Plus plan. Write the description yourself.")
     exercise = _exercise(db, user, exercise_id)
     if (exercise.category or "").strip().lower() in NOT_DESCRIBED:
         raise HTTPException(status_code=400, detail="Notes and questionnaires do not have a description.")
@@ -247,7 +251,7 @@ def draft_description(db: Session, user: User, exercise_id: int) -> dict:
     row.drafted_at = datetime.utcnow()
     db.commit()
     db.refresh(row)
-    return {**_row_payload(row), **_usage(gym)}
+    return {**_row_payload(row), **_usage(db, gym)}
 
 
 # ------------------------------------------------------------------ the app owner's switch
@@ -257,22 +261,23 @@ def _require_owner(user: User) -> None:
         raise HTTPException(status_code=403, detail="Only the app owner can do that.")
 
 
-def _features_payload(gym: Gym) -> dict:
+def _features_payload(db: Session, gym: Gym) -> dict:
     used = int(gym.ai_adds_count or 0) if gym.ai_adds_on == _today() else 0
     return {
         "id": gym.id, "name": gym.name,
         "handouts_enabled": bool(gym.handouts_enabled), "quick_add_enabled": bool(gym.quick_add_enabled),
         "drafts_used": drafts_used(gym), "quick_adds_used": used,
+        **plans.owner_view(db, gym),
     }
 
 
 def list_gym_features(db: Session, user: User) -> List[dict]:
     _require_owner(user)
-    return [_features_payload(gym) for gym in db.query(Gym).order_by(Gym.name.asc()).all()]
+    return [_features_payload(db, gym) for gym in db.query(Gym).order_by(Gym.name.asc()).all()]
 
 
 def set_gym_features(db: Session, user: User, gym_id: int, handouts_enabled: Optional[bool] = None,
-                     quick_add_enabled: Optional[bool] = None) -> dict:
+                     quick_add_enabled: Optional[bool] = None, free: Optional[bool] = None) -> dict:
     _require_owner(user)
     gym = db.query(Gym).filter(Gym.id == gym_id).first()
     if not gym:
@@ -282,4 +287,6 @@ def set_gym_features(db: Session, user: User, gym_id: int, handouts_enabled: Opt
     if quick_add_enabled is not None:
         gym.quick_add_enabled = bool(quick_add_enabled)
     db.commit()
-    return _features_payload(gym)
+    if free is not None:
+        plans.set_free(db, gym, free)
+    return _features_payload(db, gym)

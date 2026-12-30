@@ -1023,3 +1023,15 @@ button.month-cell:hover { border-color: #555; }
 .quick-row .quick-warn { color: #fbbf24; }
 .quick-ask { margin: 10px 0 0; padding: 8px 10px; border: 1px solid #f59e0b; border-radius: 8px; }
 .quick-live { color: #b42318; border-color: #b42318; }
+
+/* ---- What the gym pays for wourkout ---- */
+.plan-banner { flex: none; padding: 8px 16px; font-size: 14px; text-align: center; background: var(--ui-amber-soft); color: var(--ui-amber); }
+.plan-banner.warn { background: var(--ui-red-soft); color: var(--ui-red); }
+.plan-banner .btn { margin-left: 8px; }
+.plan-sizes { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.plan-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+.plan-card .ui-card-body { display: flex; flex-direction: column; gap: 12px; height: 100%; }
+.plan-card h2 { margin: 0; }
+.plan-card ul { margin: 0; padding-left: 18px; flex: 1; line-height: 1.6; }
+.plan-price { margin: 0; }
+.plan-price b { font-size: 26px; }

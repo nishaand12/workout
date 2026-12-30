@@ -56,11 +56,12 @@ from app import recurring
 from app import links
 from app import programs
 from app import handouts
+from app import plans
 from app import quick_add
 from app import teambuildr
 from app import invoices
 from app.schemas import InvoiceSettingsWrite, InvoicePlanWrite, InvoiceSendWrite, InvoiceStatusWrite
-from app.schemas import HandoutDescription, HandoutDescriptions, HandoutDescriptionWrite, HandoutDraft, GymFeatures, GymFeaturesWrite, QuickAddAsk, QuickAddAnswer, DayProgress
+from app.schemas import HandoutDescription, HandoutDescriptions, HandoutDescriptionWrite, HandoutDraft, GymFeatures, GymFeaturesWrite, PlanChoice, QuickAddAsk, QuickAddAnswer, DayProgress
 from app.schemas import GymBrand, GymBrandWrite, AthleteReminderUpdate, LinkSignIn, ProgramLinkRequest, ProgramLinkResponse, SavedProgramWrite, SavedProgramUpdate, SavedProgramResponse
 from app.schemas import RecurringWrite, RecurringResponse
 from app.schemas import ExerciseNoteWrite, SessionMessageWrite, NotificationsRead, NotificationSettingsWrite, QuestionFlagWrite, QuestionnaireNotifyWrite
@@ -436,6 +437,8 @@ PUBLIC_ROUTES = {
     ("POST", "/reminders/stop"),
     # The scheduler has no user. It carries CRON_SECRET in a header instead.
     ("POST", "/api/cron/reminders"),
+    # Stripe has no user either. It signs what it sends.
+    ("POST", "/api/stripe/webhook"),
 }
 
 async def require_sign_in(
@@ -446,8 +449,10 @@ async def require_sign_in(
     route = request.scope.get("route")
     if (request.method, getattr(route, "path", "")) in PUBLIC_ROUTES:
         return
-    if not await get_current_user(request, cred, db):
+    user = await get_current_user(request, cred, db)
+    if not user:
         raise HTTPException(status_code=401, detail="Authentication required")
+    plans.check_change(db, user, request.method, getattr(route, "path", ""))
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
@@ -1749,7 +1754,40 @@ def gym_features(db: Session = Depends(get_db), current_user: crud.User = Depend
 
 @app.put("/api/admin/gym-features/{gym_id}", response_model=GymFeatures)
 def set_gym_features(gym_id: int, body: GymFeaturesWrite, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
-    return handouts.set_gym_features(db, current_user, gym_id, body.handouts_enabled, body.quick_add_enabled)
+    return handouts.set_gym_features(db, current_user, gym_id, body.handouts_enabled, body.quick_add_enabled, body.free)
+
+# -------------------------------------------------------------
+# What a gym pays for wourkout. A gym admin pays, on Stripe's pages.
+# -------------------------------------------------------------
+@app.get("/api/plan")
+def my_plan(db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    if not _staff(current_user):
+        raise HTTPException(status_code=403, detail="Athlete accounts do not have coach tools.")
+    return plans.summary(db, current_user)
+
+@app.get("/api/plan/options")
+def plan_options(db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return plans.options(db, current_user)
+
+@app.post("/api/plan/checkout")
+def plan_checkout(body: PlanChoice, request: Request, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return plans.checkout(db, current_user, body.plan, body.size, str(request.base_url))
+
+@app.post("/api/plan/portal")
+def plan_portal(request: Request, db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    return plans.portal(db, current_user, str(request.base_url))
+
+@app.post("/api/plan/refresh")
+def plan_refresh(db: Session = Depends(get_db), current_user: crud.User = Depends(require_auth)):
+    """Read the plan from Stripe again, for an admin who has just come back from paying."""
+    return plans.refresh_for(db, current_user)
+
+async def _raw_body(request: Request) -> bytes:
+    return await request.body()
+
+@app.post("/api/stripe/webhook", include_in_schema=False)
+def stripe_webhook(request: Request, payload: bytes = Depends(_raw_body), db: Session = Depends(get_db)):
+    return plans.webhook(db, payload, request.headers.get("stripe-signature", ""))
 
 @app.get("/api/gym/items", response_model=List[GymSavedItem])
 def list_gym_items(
@@ -2220,6 +2258,11 @@ def send_workout_reminders(request: Request, db: Session = Depends(get_db)):
     except Exception as exc:
         db.rollback()
         logger.warning(f"Scheduled invoices failed: {exc}")
+    try:
+        result["plans"] = plans.run_notices(db)
+    except Exception as exc:
+        db.rollback()
+        logger.warning(f"Plan emails failed: {exc}")
     return result
 
 # -------------------------------------------------------------

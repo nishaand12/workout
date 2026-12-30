@@ -30,7 +30,7 @@ import httpx
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app import crud, handouts, library
+from app import crud, handouts, library, plans
 from app.config import settings
 from app.models import Exercise, ExerciseChain, ExerciseDescription, Gym, User
 
@@ -243,7 +243,7 @@ def _library_chains(db: Session, user: User) -> List[dict]:
 
 
 def _descriptions(db: Session, gym: Gym, exercises: List[dict]) -> Dict[int, str]:
-    if not gym.handouts_enabled:
+    if not plans.has_handouts(db, gym):
         return {}
     ids = [row["id"] for row in exercises]
     if not ids:
@@ -524,8 +524,8 @@ def _clean_items(parsed: dict, exercises: List[dict], chains: List[dict], descri
 
 def understand(db: Session, user: User, ask) -> dict:
     gym = handouts._gym(db, user)
-    if not gym.quick_add_enabled:
-        raise HTTPException(status_code=403, detail="Quick add is not turned on for this gym.")
+    if not plans.has_quick_add(db, gym):
+        raise HTTPException(status_code=403, detail="Quick add is part of the Plus plan." if plans.live() else "Quick add is not turned on for this gym.")
     if not handouts.ai_ready():
         raise HTTPException(status_code=503, detail="Quick add is not set up. Add the exercises by hand.")
     said = " ".join((ask.text or "").split())
