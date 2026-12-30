@@ -24,7 +24,7 @@ sandbox.globalThis = sandbox;
 vm.createContext(sandbox);
 
 const source = fs.readFileSync("app/static/js/build-order.js", "utf8") + "\n" + fs.readFileSync("app/static/js/wourkout.js", "utf8") + `
-globalThis.__lib = { state, planView, planBannerHtml, nav, choosePlan, manageBilling, pickPlanSize, loadPlanOptions, returnFromPaying, gymFeaturesHtml, coachToolList };
+globalThis.__lib = { state, planView, planBannerHtml, nav, choosePlan, manageBilling, pickPlanSize, loadPlanOptions, returnFromPaying, gymFeaturesHtml, coachToolList, quickAddHtml };
 globalThis.__setApi = (fn) => { api = fn; };
 `;
 vm.runInContext(source, sandbox, { filename: "wourkout.js" });
@@ -134,6 +134,10 @@ html = lib.gymFeaturesHtml({ gyms: [{ id: 1, name: "A", plans_on: true, free: tr
 assert.ok(/Free, with everything/.test(html) && /4 active athletes/.test(html) && !/Printed handouts/.test(html));
 html = lib.gymFeaturesHtml({ gyms: [{ id: 1, name: "A", plans_on: false, handouts_enabled: true }] });
 assert.ok(/Printed handouts/.test(html) && !/Free, with everything/.test(html));
+
+// Quick add says what may happen to what a coach sends, and whose responsibility it is.
+html = lib.quickAddHtml({ type: "quick", date: "2026-12-30", scope: "week", text: "", items: null, changes: null, refs: {} });
+assert.ok(/cannot guarantee that the AI provider will not train on it/.test(html) && /you are responsible for what you choose to send/.test(html));
 
 console.log("plans ui tests passed");
 })().catch((err) => { console.error(err); process.exit(1); });

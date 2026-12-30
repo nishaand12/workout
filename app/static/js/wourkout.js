@@ -7045,6 +7045,8 @@ function applyBulkEdit() {
 // A coach says or types what goes on a day ("back squat, 5 sets of 5 at 100"). The server asks
 // the AI to read it against the gym's library, the coach sees what was understood, and only
 // then is anything put on the day. The browser's own speech recognition does the listening.
+// Said wherever a coach sends something to the AI service. The privacy policy says the same.
+const AI_NOTICE = "We cannot guarantee that the AI provider will not train on it, and you are responsible for what you choose to send.";
 const QUICK_FIELDS = ["reps", "load", "rest", "time", "distance", "intensity", "tempo"];
 function quickAddOn() {
   return !!(state.gymContext && state.gymContext.quick_add_enabled) && state.role !== "athlete";
@@ -7721,7 +7723,7 @@ function quickAddHtml(m) {
       </div>
       ${m.question ? `<p class="quick-ask" role="status">${esc(m.question)}</p>` : ""}
       ${plan ? `<div class="quick-list">${titleRow}${changeRows}${rows}</div>` : ""}
-      <p class="ns-hint">What you say or type here, your library's exercise and chain names, and the dates chosen above (workout, chain and phase names, exercises, sets and reps, not notes) are sent to the AI service, so leave out athletes' names. Matching to the library happens here, after that.${canListen ? " Your browser may use its maker's speech service to hear you." : ""}${m.cap != null ? ` ${Math.max(0, m.cap - m.used)} of today's ${m.cap} quick adds left for this gym.` : ""}</p>
+      <p class="ns-hint">What you say or type here, your library's exercise and chain names, and the dates chosen above (workout, chain and phase names, exercises, sets and reps, not notes) are sent to the AI service, so leave out athletes' names, injuries and health details. ${AI_NOTICE} Matching to the library happens here, after that.${canListen ? " Your browser may use its maker's speech service to hear you." : ""}${m.cap != null ? ` ${Math.max(0, m.cap - m.used)} of today's ${m.cap} quick adds left for this gym.` : ""}</p>
     </div>
     ${plan ? `<button class="full primary" type="button" ${count || (m.applyTitle && m.title) ? "" : "disabled"} onclick="addQuickItems()">${applyLabel}</button>` : ""}
     <button class="full" type="button" onclick="closeQuickAdd()">Cancel</button>
@@ -14365,7 +14367,7 @@ function descriptionsHtml(m) {
     ? `<div class="ns-banner">Drafting ${Math.min(m.bulk.done + 1, m.bulk.total)} of ${m.bulk.total}… <button type="button" class="auth-link" onclick="state.modal.bulk.stop=true">Stop</button></div>`
     : "";
   const aiLine = d.aiReady
-    ? `${left} of today's ${d.cap} AI drafts left for this gym.`
+    ? `${left} of today's ${d.cap} AI drafts left for this gym. A draft sends the exercise's name, category and your cues to the AI service. ${AI_NOTICE}`
     : planInfo() ? "AI drafts are part of the Plus plan." : "AI drafts are not set up on the server, so descriptions are written by hand.";
   return `<div class="modal-back"><div class="modal ns-modal ho-modal" role="dialog" aria-label="Handout descriptions" onclick="event.stopPropagation()">
     <h3>Handout descriptions</h3>
